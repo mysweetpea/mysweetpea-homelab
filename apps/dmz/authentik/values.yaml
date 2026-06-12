@@ -3,15 +3,20 @@ authentik:
   image:
     repository: ghcr.io/goauthentik/server
     tag: "2026.5.2"
-  secret_key: ""
+  secret_key: "REDACTED-AUTHENTIK-SECRET-KEY="
   postgresql:
     enabled: true
-    host: "10.43.85.107"
-    port: 5432
-    name: authentik
-    user: authentik
-    password: "REDACTED-AUTHENTIK-DB-PASSWORD"
-    sslmode: disable
+    auth:
+      username: authentik
+      database: authentik
+      password: "REDACTED-AUTHENTIK-DB-PASSWORD"
+    volumePermissions:
+      enabled: true
+    primary:
+      persistence:
+        enabled: true
+        storageClass: longhorn
+        size: 8Gi
   redis:
     enabled: true
     architecture: standalone
