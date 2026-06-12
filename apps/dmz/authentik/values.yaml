@@ -1,4 +1,3 @@
----
 authentik:
   image:
     repository: ghcr.io/goauthentik/server
@@ -6,6 +5,12 @@ authentik:
   secret_key: "REDACTED-AUTHENTIK-SECRET-KEY="
   error_reporting:
     enabled: false
+  postgresql:
+    host: "authentik-postgresql.dmz.svc.cluster.local"
+    name: "authentik"
+    user: "authentik"
+    password: "REDACTED-AUTHENTIK-DB-PASSWORD"
+    port: 5432
   server:
     ingress:
       enabled: false
@@ -27,28 +32,21 @@ authentik:
         memory: "512Mi"
         cpu: "500m"
 
-# Bundled Bitnami PostgreSQL subchart — MUST be at ROOT level
 postgresql:
   enabled: true
   auth:
+    username: authentik
     password: "REDACTED-AUTHENTIK-DB-PASSWORD"
+    database: authentik
+    existingSecret: authentik-postgresql
   primary:
     persistence:
       enabled: true
       storageClass: longhorn
       size: 8Gi
 
-# Bundled Redis
 redis:
   enabled: true
   architecture: standalone
   auth:
     enabled: false
-
-postgresql:
-  enabled: true
-  auth:
-    username: authentik
-    password: REDACTED-AUTHENTIK-DB-PASSWORD
-    database: authentik
-    existingSecret: authentik-postgresql
