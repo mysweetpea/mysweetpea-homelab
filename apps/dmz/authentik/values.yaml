@@ -2,15 +2,14 @@ authentik:
   image:
     repository: ghcr.io/goauthentik/server
     tag: "2026.5.2"
-  existingSecret: authentik-secret-key
+  secret_key: "REDACTED-AUTHENTIK-SECRET-KEY="
   error_reporting:
     enabled: false
   postgresql:
     host: "authentik-postgresql.dmz.svc.cluster.local"
     name: "authentik"
     user: "authentik"
-    existingSecret: authentik-postgresql
-    passwordKey: password
+    password: "REDACTED-AUTHENTIK-DB-PASSWORD"
     port: 5432
   server:
     ingress:
