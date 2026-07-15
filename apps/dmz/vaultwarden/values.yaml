@@ -1,12 +1,16 @@
 persistence:
   existingClaim: vaultwarden
 
-controllers:
-  main:
-    containers:
-      main:
-        env:
-          DOMAIN: "https://vault.mysweetpea.cc"
-        envFrom:
-          - secretRef:
-              name: vaultwarden-sso
+vaultwarden:
+  domain: "https://vault.mysweetpea.cc"
+
+sso:
+  enabled: true
+  authority: "https://auth.mysweetpea.cc/application/o/vaultwarden/"
+  clientId: "IomC2F9mfPulTpE19LTm22AxdwyWwRkfDaKpLpMr"
+  clientSecret: "REDACTED-VAULTWARDEN-OIDC-SECRET"
+  scopes: "email profile offline_access"
+  only: false
+  signupsMatchEmail: true
+  allowUnknownEmailVerification: false
+  clientCacheExpiration: 0
