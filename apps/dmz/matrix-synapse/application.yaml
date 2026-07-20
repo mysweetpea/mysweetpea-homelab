@@ -31,6 +31,34 @@ spec:
             password: REDACTED-MATRIX-REDIS-PASSWORD
           extraConfig:
             max_upload_size: 50M
+            public_baseurl: "https://matrix.mysweetpea.cc/"
+            # --- OIDC Configuration (Authentik) ---
+            oidc_providers:
+              - idp_id: authentik
+                idp_name: authentik
+                discover: true
+                backchannel_logout_enabled: true
+                issuer: "http://auth.mysweetpea.cc/application/o/matrix-synapse/"
+                client_id: "OOCZ9OYQ4NknTxzzT2MzZBzEXDBs1bYrgvootaaw"
+                client_secret: "REDACTED-MATRIX-OIDC-SECRET"
+                scopes:
+                  - "openid"
+                  - "profile"
+                  - "email"
+                user_mapping_provider:
+                  config:
+                    localpart_template: "{{ user.preferred_username }}"
+                    display_name_template: "{{ user.preferred_username|capitalize }}"
+            # --- Disable password login ---
+            password_config:
+              enabled: false
+            # --- Disable registration ---
+            enable_registration: false
+            # --- JWT config for backchannel logout ---
+            jwt_config:
+              enabled: true
+              secret: "REDACTED-MATRIX-OIDC-SECRET"
+              algorithm: "RS256"
     - repoURL: https://github.com/mysweetpea/homelab-k8s.git
       path: apps/dmz/matrix-synapse
       targetRevision: HEAD
