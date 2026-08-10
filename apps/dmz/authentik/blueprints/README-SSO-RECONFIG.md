@@ -35,8 +35,8 @@ kubectl -n dmz get pod -l app.kubernetes.io/name=authentik \
 **Provider** (Applications → Providers → Create → OAuth2/OIDC Provider):
 - **Name:** `vaultwarden`
 - **Client Type:** Confidential
-- **Client ID:** `IomC2F9mfPulTpE19LTm22AxdwyWwRkfDaKpLpMr`
-- **Client Secret:** `REDACTED-VAULTWARDEN-OIDC-SECRET`
+- **Client ID:** `<from credentials note>`
+- **Client Secret:** `<from credentials note>`
 - **Redirect URIs:** `https://vault.mysweetpea.cc/identity/connect/oidc-signin`
 - **Signing Key:** (create a new RSA key, e.g. `vaultwarden-signing-key`)
 - **Access Code Validity:** 5 minutes (or longer — must be > 5 min for Vaultwarden)
@@ -56,8 +56,8 @@ kubectl -n dmz get pod -l app.kubernetes.io/name=authentik \
 **Provider:**
 - **Name:** `affine`
 - **Client Type:** Confidential
-- **Client ID:** `wnWQaSxzyuafhDDzklANZlrFkUP0pb32GX5Tsurb`
-- **Client Secret:** `REDACTED-AFFINE-OIDC-SECRET`
+- **Client ID:** `<from credentials note>`
+- **Client Secret:** `<from credentials note>`
 - **Redirect URIs:** `https://notes.mysweetpea.cc/oauth/callback`
 - **Signing Key:** new RSA key `affine-signing-key`
 - **Scopes:** `openid`, `email`, `profile`
@@ -77,8 +77,8 @@ kubectl -n dmz get pod -l app.kubernetes.io/name=authentik \
 **Provider:**
 - **Name:** `matrix-synapse`
 - **Client Type:** Confidential
-- **Client ID:** `OOCZ9OYQ4NknTxzzT2MzZBzEXDBs1bYrgvootaaw`
-- **Client Secret:** `REDACTED-MATRIX-OIDC-SECRET`
+- **Client ID:** `<from credentials note>`
+- **Client Secret:** `<from credentials note>`
 - **Redirect URIs:** `https://matrix.mysweetpea.cc/_synapse/client/oidc/callback`
 - **Signing Key:** new RSA key `matrix-signing-key`
 - **Scopes:** `openid`, `email`, `profile`
@@ -96,7 +96,7 @@ kubectl -n dmz get pod -l app.kubernetes.io/name=authentik \
 - **Server URI:** `ldap://authentik-ldap-outpost.dmz.svc.cluster.local:3389`
 - **Base DN:** `dc=mysweetpea,dc=cc`
 - **Bind DN:** `cn=ldap-service-account,ou=users,dc=mysweetpea,dc=cc`
-- **Bind Password:** `REDACTED-LDAP-BIND-PASSWORD`
+- **Bind Password:** `<from credentials note>`
 - **Search Group:** *(leave empty — no `all_users` group)*
 - **Search Mode:** `Cached querying`
 - **Bind Mode:** `Cached binding`
@@ -146,14 +146,14 @@ kubectl -n dmz get pod -l app.kubernetes.io/name=authentik \
 **LDAP Outpost** (Applications → Outposts → Create):
 - **Name:** `authentik-ldap-outpost`
 - **Type:** LDAP
-- **Token:** `REDACTED-OUTPOST-TOKEN-1`
+- **Token:** `<from credentials note>`
 - **Applications:** Jellyfin
 - **Protocol settings:** Base DN `dc=mysweetpea,dc=cc`, bind DN `cn=ldap-service-account,ou=users,dc=mysweetpea,dc=cc`
 
 **Proxy Outpost** (Applications → Outposts → Create):
 - **Name:** `authentik-proxy-outpost`
 - **Type:** Proxy
-- **Token:** `REDACTED-OUTPOST-TOKEN-2`
+- **Token:** `<from credentials note>`
 - **Applications:** KoalaSync
 
 > The outpost **Deployments already exist in the cluster** (pinned to k3s-master,
