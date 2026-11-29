@@ -32,7 +32,7 @@ import json, sqlite3
 db = sqlite3.connect('/app/backend/data/webui.db')
 users = [{"id": i, "email": e, "name": (n or e.split('@')[0]), "role": r}
          for i, e, n, r in db.execute("select id, email, name, role from user")]
-row = db.execute("select value from config where key='terminal_server.connections'").fetchone()
+row = db.execute("select value from config where key='machines.connections'").fetchone()
 models = []
 for mid, base, name, params, meta in db.execute(
         "select id, base_model_id, name, params, meta from model where base_model_id is null and is_active=1"):
@@ -65,7 +65,8 @@ WRITE_PY = r"""
 import json, sqlite3, sys
 conns = json.load(sys.stdin)
 db = sqlite3.connect('/app/backend/data/webui.db')
-db.execute("update config set value=? where key='terminal_server.connections'",
+db.execute("insert into config(key,value,updated_at) values('machines.connections',?,cast(strftime('%s','now') as integer)) "
+           "on conflict(key) do update set value=excluded.value, updated_at=excluded.updated_at",
            (json.dumps(conns),))
 db.commit()
 print(len(conns))
@@ -254,6 +255,16 @@ def install_doc_libs(slug):
     print(f"  doc libs {name}: {'ok' if res.returncode == 0 else 'deferred'}")
 
 
+def seed_folders(deploy, user_id):
+    """OWUI's file browser needs this dir inside the member's terminal PVC."""
+    path = f"/home/user/.open-webui/users/{user_id}/folders"
+    res = kubectl("exec", deploy, "--", "sh", "-c",
+                  f"[ -d {path} ] || mkdir -p {path} && chown user:user {path}",
+                  check=False)
+    if res.returncode != 0:
+        print(f"  WARN folders not seeded for {user_id[:8]}: {res.stderr[:160]}", file=sys.stderr)
+
+
 def main():
     state = read_state()
     members = [u for u in state["users"] if u["role"] == "user"]
@@ -328,6 +339,10 @@ def main():
             kubectl("rollout", "status", f"deploy/open-terminal-{slug}",
                     "--timeout=150s", check=False)
             install_doc_libs(slug)
+
+    if not DRY:
+        for user in members:
+            seed_folders(f"deploy/open-terminal-{slug_for(user['id'])}", user["id"])
 
 
 if __name__ == "__main__":
