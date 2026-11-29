@@ -28,17 +28,32 @@ DOC_LIBS = os.environ.get("DOC_LIBS", "reportlab python-pptx openpyxl python-doc
 DRY = "--dry-run" in sys.argv
 
 READ_PY = r"""
-import json, sqlite3
-db = sqlite3.connect('/app/backend/data/webui.db')
+import json, os, sqlite3
+db = sqlite3.connect(os.environ.get('OWUI_DB', '/app/backend/data/webui.db'))
 users = [{"id": i, "email": e, "name": (n or e.split('@')[0]), "role": r}
          for i, e, n, r in db.execute("select id, email, name, role from user")]
-row = db.execute("select value from config where key='machines.connections'").fetchone()
+# OWUI renamed this key once already. Find whichever key currently holds the
+# machine list instead of hardcoding a name; fail loudly if none/ambiguous.
+key, conns = None, []
+for k, raw in db.execute("select key,value from config where key like '%.connections'"):
+    try:
+        v = json.loads(raw)
+    except (ValueError, TypeError):
+        continue
+    if isinstance(v, list) and any(isinstance(c, dict) and 'url' in c and 'id' in c for c in v):
+        if key and key != k:
+            raise SystemExit('FATAL: ambiguous OWUI machine keys, refusing to guess')
+        key, conns = k, v
+if key is None:
+    if not db.execute("select 1 from config where key='machines.connections'").fetchone():
+        raise SystemExit('FATAL: no OWUI machine-connection key found - unsupported version')
+    key = 'machines.connections'
 models = []
 for mid, base, name, params, meta in db.execute(
         "select id, base_model_id, name, params, meta from model where base_model_id is null and is_active=1"):
     models.append({"id": mid, "name": name, "params": params, "meta": meta})
 print(json.dumps({"users": users, "models": models,
-                  "connections": json.loads(row[0]) if row and row[0] else []}))
+                  "conn_key": key, "connections": conns}))
 """
 
 MODEL_PY = r"""
@@ -62,13 +77,19 @@ print("models updated:", len(payload["model_ids"]))
 """
 
 WRITE_PY = r"""
-import json, sqlite3, sys
-conns = json.load(sys.stdin)
-db = sqlite3.connect('/app/backend/data/webui.db')
-db.execute("insert into config(key,value,updated_at) values('machines.connections',?,cast(strftime('%s','now') as integer)) "
+import json, os, sqlite3, sys
+payload = json.load(sys.stdin)
+conns, key = payload['conns'], payload['key']
+db = sqlite3.connect(os.environ.get('OWUI_DB', '/app/backend/data/webui.db'))
+db.execute("insert into config(key,value,updated_at) values(?,?,cast(strftime('%s','now') as integer)) "
            "on conflict(key) do update set value=excluded.value, updated_at=excluded.updated_at",
-           (json.dumps(conns),))
+           (key, json.dumps(conns)))
 db.commit()
+# A silent no-op here used to restart OWUI every cron tick. Verify the write
+# actually landed before the caller is allowed to restart anything.
+row = db.execute("select value from config where key=?", (key,)).fetchone()
+if not row or json.loads(row[0]) != conns:
+    raise SystemExit('FATAL: connection write did not persist to ' + key)
 print(len(conns))
 """
 
@@ -320,7 +341,7 @@ def main():
             print("would rewrite connections:", [c["id"] for c in merged])
         else:
             kubectl("exec", "-i", OWUI_DEPLOY, "--", "python", "-c", WRITE_PY,
-                    stdin=json.dumps(merged))
+                    stdin=json.dumps({"conns": merged, "key": state["conn_key"]}))
             print("connections rewritten:", [c["id"] for c in merged])
             print("restarting open-webui so it reloads the connection list")
             kubectl("rollout", "restart", "deploy/open-webui")
@@ -356,6 +377,30 @@ if __name__ == "__main__":
                        'value: "60m"', "cpu: 500m"):
             assert marker in rendered, marker
         assert slug_for("u1") == slug_for("u1") and slug_for("u1") != slug_for("u2")
+
+        # dynamic key discovery: current OWUI and a hypothetical future rename
+        import sqlite3, io, tempfile, contextlib
+        tdb = tempfile.mktemp(suffix='.db')
+        os.environ['OWUI_DB'] = tdb
+        c = sqlite3.connect(tdb)
+        c.execute('create table config("key" text primary key, value json, updated_at bigint)')
+        c.execute('create table user(id text, email text, name text, role text)')
+        c.execute('create table model(id text, base_model_id text, name text, params json, meta json, is_active int)')
+        c.execute("insert into config values('tool_server.connections','[]',0)")
+        c.execute('insert into config values(?,?,0)',
+                  ('machines.connections', json.dumps([{'id': 'term-1', 'url': 'u'}])))
+        c.commit(); c.close()
+        for expected in ('machines.connections', 'agent.connections'):
+            if expected == 'agent.connections':
+                c = sqlite3.connect(tdb)
+                c.execute("update config set key='agent.connections' where key='machines.connections'")
+                c.commit(); c.close()
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                exec(READ_PY, {})
+            assert json.loads(buf.getvalue())['conn_key'] == expected, expected
+        os.environ.pop('OWUI_DB', None)
+        os.unlink(tdb)
         print("selftest ok")
     else:
         main()
