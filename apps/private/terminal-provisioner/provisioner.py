@@ -299,7 +299,7 @@ def main():
     bases = state.get("models", [])
     target = f"term-{slug_for(members[0]['id'])}" if len(members) == 1 else ""
     if bodies_changed := [
-        b for b in bases if json.loads(b.get("meta") or "{}").get("terminalId") != target
+        b for b in bases if json.loads(b.get("meta") or "{}").get("terminalId") != (target or None)
     ]:
         if DRY:
             print(f"would set meta.terminalId={target or '(none)'} on {len(bodies_changed)} models")
