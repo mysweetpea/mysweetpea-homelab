@@ -1,0 +1,19 @@
+# ClusterIP only: the only caller is Open WebUI.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-open-webui-scrapling
+  namespace: private
+spec:
+  podSelector:
+    matchLabels:
+      app: scrapling-loader
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: open-webui
+      ports:
+        - protocol: TCP
+          port: 8000
