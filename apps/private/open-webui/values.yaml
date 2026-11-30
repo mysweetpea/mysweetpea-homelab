@@ -45,8 +45,13 @@ controllers:
           # ── Document extraction: Docling (private LB, /v1/convert verified) ──
           CONTENT_EXTRACTION_ENGINE: docling
           DOCLING_SERVER_URL: http://docling.private.svc.cluster.local:5001
-          # ── Web page loader: self-hosted Firecrawl (firecrawl ns LB) ──
-          WEB_LOADER_ENGINE: firecrawl
+          # ── Web page loader: Scrapling stealth fetcher (private ns) ──
+          # Firecrawl 500s on JS-heavy / anti-bot pages; Scrapling renders them
+          # with a stealth Chromium and returns markdown. App: scrapling-loader.
+          # Rollback = set engine back to firecrawl (URL line kept below).
+          WEB_LOADER_ENGINE: external
+          EXTERNAL_WEB_LOADER_URL: http://scrapling-loader.private.svc.cluster.local:8000/scrape
+          EXTERNAL_WEB_LOADER_API_KEY: internal-only
           FIRECRAWL_API_BASE_URL: http://firecrawl-api.firecrawl.svc.cluster.local:3002
           # ── Open Terminal as native tool server ──
           # TOOL_SERVER_CONNECTIONS (full JSON incl. Bearer key) is provided by

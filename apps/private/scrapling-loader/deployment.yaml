@@ -1,0 +1,59 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: scrapling-loader
+  namespace: private
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: scrapling-loader
+  template:
+    metadata:
+      labels:
+        app: scrapling-loader
+    spec:
+      # worker-b has the most RAM (24Gi) and the browser is the heaviest pod here.
+      nodeSelector:
+        kubernetes.io/hostname: k3s-worker-b
+      containers:
+        - name: loader
+          image: pyd4vinci/scrapling:0.5.2
+          command: ["/app/.venv/bin/python", "/app/loader/server.py"]
+          ports:
+            - containerPort: 8000
+          env:
+            - name: WORKERS
+              value: "2"
+            - name: TIMEOUT_MS
+              value: "25000"
+          volumeMounts:
+            - name: src
+              mountPath: /app/loader
+              readOnly: true
+            - name: dshm
+              mountPath: /dev/shm
+          resources:
+            requests:
+              cpu: 200m
+              memory: 512Mi
+            limits:
+              cpu: "2"
+              memory: 3Gi
+          readinessProbe:
+            httpGet:
+              path: /
+              port: 8000
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          securityContext:
+            allowPrivilegeEscalation: false
+      volumes:
+        - name: src
+          configMap:
+            name: scrapling-loader-src
+        # Chromium crashes with the default 64Mi /dev/shm.
+        - name: dshm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 512Mi
