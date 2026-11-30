@@ -50,10 +50,12 @@ def scrape(url):
             url,
             headless=True,
             network_idle=True,
+            wait=1000,
             timeout=TIMEOUT_MS,
             extra_flags=["--no-sandbox"],
         )
         md = getattr(page, "markdown", None)
+        md = md() if callable(md) else md
         text = md if isinstance(md, str) and md.strip() else page.get_all_text()
         if not (text or "").strip():
             return None

@@ -24,7 +24,7 @@ spec:
             - containerPort: 8000
           env:
             - name: WORKERS
-              value: "2"
+              value: "3"
             - name: TIMEOUT_MS
               value: "25000"
           volumeMounts:
