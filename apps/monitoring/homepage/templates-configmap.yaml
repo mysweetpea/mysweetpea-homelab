@@ -448,11 +448,6 @@ data:
           href: http://192.168.20.234:5001
           description: Document Conversion
           icon: mdi-file-convert-outline
-      - Firecrawl:
-          id: firecrawl
-          href: http://192.168.20.237:3002
-          description: Web Scraper API
-          icon: mdi-spider-web
       - MCP Server:
           id: mcp-server
           href: http://192.168.20.238:8080
