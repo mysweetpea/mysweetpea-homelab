@@ -9,6 +9,7 @@ import json
 import os
 import socket
 import sys
+import time
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
@@ -18,6 +19,12 @@ from scrapling.fetchers import StealthyFetcher
 WORKERS = int(os.environ.get("WORKERS", "2"))
 TIMEOUT_MS = int(os.environ.get("TIMEOUT_MS", "25000"))
 MAX_URLS = 20
+CHALLENGE_MARKERS = (
+    "just a moment",
+    "performing security verification",
+    "checking your browser",
+    "attention required",
+)
 
 
 def allowed(url):
@@ -45,24 +52,38 @@ def scrape(url):
     if not allowed(url):
         sys.stderr.write("blocked url: %s\n" % url)
         return None
-    try:
-        page = StealthyFetcher.fetch(
-            url,
-            headless=True,
-            network_idle=True,
-            wait=1000,
-            timeout=TIMEOUT_MS,
-            extra_flags=["--no-sandbox"],
-        )
-        md = getattr(page, "markdown", None)
-        md = md() if callable(md) else md
-        text = md if isinstance(md, str) and md.strip() else page.get_all_text()
-        if not (text or "").strip():
+    # ponytail: one retry on a CF interstitial; full turnstile solving takes
+    # ~190s, so we drop the page instead of burning the search request.
+    for attempt in (0, 1):
+        try:
+            page = StealthyFetcher.fetch(
+                url,
+                headless=True,
+                network_idle=True,
+                wait=1000,
+                timeout=TIMEOUT_MS,
+                extra_flags=["--no-sandbox"],
+            )
+            md = getattr(page, "markdown", None)
+            md = md() if callable(md) else md
+            text = md if isinstance(md, str) and md.strip() else page.get_all_text()
+            text = text or ""
+            if any(m in text[:400].lower() for m in CHALLENGE_MARKERS):
+                sys.stderr.write("challenge page %s (attempt %d)\n" % (url, attempt))
+                if attempt == 0:
+                    time.sleep(1)
+                    continue
+                return None
+            if not text.strip():
+                return None
+            return {"page_content": text, "metadata": {"source": url}}
+        except Exception as exc:  # noqa: BLE001 - one bad URL must not kill the batch
+            sys.stderr.write("scrape failed %s: %s\n" % (url, str(exc)[:200]))
+            if attempt == 0:
+                time.sleep(1)
+                continue
             return None
-        return {"page_content": text, "metadata": {"source": url}}
-    except Exception as exc:  # noqa: BLE001 - one bad URL must not kill the batch
-        sys.stderr.write("scrape failed %s: %s\n" % (url, str(exc)[:200]))
-        return None
+    return None
 
 
 class Handler(BaseHTTPRequestHandler):
