@@ -187,6 +187,16 @@ extraObjects:
                 helm:
                   name: controllers.main.containers.main.image.repository
                   tag: controllers.main.containers.main.image.tag
+        - namePattern: scrapling-loader
+          writeBackConfig:
+            method: git:secret:argocd/ssh-git-creds
+            gitConfig:
+              writeBackTarget: kustomization
+          images:
+            - alias: scrapling
+              imageName: pyd4vinci/scrapling:0.5.x
+              commonUpdateSettings:
+                updateStrategy: semver
         - namePattern: cloudflared
           writeBackConfig:
             method: git:secret:argocd/ssh-git-creds
