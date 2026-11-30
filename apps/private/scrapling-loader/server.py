@@ -99,13 +99,24 @@ class Handler(BaseHTTPRequestHandler):
         self._send(200, {"ok": True})
 
     def do_POST(self):
-        if self.path.rstrip("/") not in ("/scrape", ""):
+        path = self.path.rstrip("/")
+        if path not in ("", "/scrape", "/v1/scrape", "/v2/scrape"):
             return self._send(404, {"error": "not found"})
         try:
             length = int(self.headers.get("Content-Length") or 0)
             req = json.loads(self.rfile.read(length) or b"{}")
         except (ValueError, TypeError):
             return self._send(400, {"error": "bad request"})
+        if "url" in req and "urls" not in req:
+            # Firecrawl-compatible single scrape (OWUI firecrawl engine, Hermes).
+            url = req.get("url")
+            doc = scrape(url) if isinstance(url, str) else None
+            if not doc:
+                return self._send(500, {"success": False, "error": "scrape failed"})
+            return self._send(200, {"success": True, "data": {
+                "markdown": doc["page_content"],
+                "metadata": {"sourceURL": url, "url": url},
+            }})
         urls = [u for u in (req.get("urls") or []) if isinstance(u, str)][:MAX_URLS]
         with ThreadPoolExecutor(max_workers=WORKERS) as pool:
             results = [r for r in pool.map(scrape, urls) if r]
