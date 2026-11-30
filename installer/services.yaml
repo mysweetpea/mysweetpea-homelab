@@ -75,7 +75,7 @@ bundles:
     - open-webui
     - hindsight
     - docling
-    - firecrawl
+    - scrapling-loader
 
 secrets:
   decypharr:
@@ -523,7 +523,7 @@ apps:
     category: ai
     description: ChatGPT-style interface for your local AI
     ram_mb: 512
-    requires: postgresql
+    requires: postgresql,scrapling-loader
     use_cases: ai-chat
     subdomain: chat
     guided_default: true
@@ -546,13 +546,13 @@ apps:
     subdomain: docling
     guided_default: false
     risk: ""
-  firecrawl:
+  scrapling-loader:
     category: ai
-    description: Turns web pages into clean text for AI
+    description: Renders JS and anti-bot pages for AI web search
     ram_mb: 1024
     requires: ""
     use_cases: ai-tools
-    subdomain: firecrawl
+    subdomain: ""
     guided_default: false
     risk: ""
 
