@@ -4,7 +4,7 @@ controllers:
       main:
         image:
           repository: searxng/searxng
-          tag: 2026.12.3-e4b326b57
+          tag: 2026.12.3-44427d4a8
         env:
         - name: SEARXNG_SECRET
           valueFrom:
