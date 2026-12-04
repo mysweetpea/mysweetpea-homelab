@@ -457,6 +457,7 @@ extraObjects:
                   - '2\.50\.0'
                   - '2\.50\.6'
                   - '2026\.11\.0'
+                  - '2\.50\.7'
                 updateStrategy: semver
                 allowTags: "regexp:^v\\d+\\.\\d+\\.\\d+$"
               manifestTargets:
