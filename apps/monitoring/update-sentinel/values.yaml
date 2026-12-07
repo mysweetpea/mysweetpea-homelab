@@ -608,6 +608,10 @@ configMaps:
         PER_APP_COOLDOWN_H = float(os.environ.get("PER_APP_COOLDOWN_H", "24"))
         MAX_ROLLBACKS_24H = int(os.environ.get("MAX_ROLLBACKS_24H", "3"))
         ROLLBACK_EXCLUDE = {a.strip() for a in os.environ.get("ROLLBACK_EXCLUDE", "").split(",") if a.strip()}
+        # Applications that migrate their database schema on startup. A downgrade can
+        # strand the database on a newer schema, so these always require a human.
+        SCHEMA_MIGRATING = {a.strip() for a in os.environ.get(
+            "SCHEMA_MIGRATING", "authentik,nextcloud,immich,n8n,matrix-synapse,affine").split(",") if a.strip()}
         REPO_DIR = Path("/tmp/repo")
         HEALTH_MAP_PATH = Path(os.environ.get("HEALTH_MAP_PATH", "/config/health-map.json"))
 
@@ -934,6 +938,40 @@ configMaps:
             return False, f"http got {got!r}, expect {code}"
 
 
+        def find_unhealthy_shared_dbs(pods):
+            """Pure classifier: names of shared PostgreSQL pods that are not Ready."""
+            bad = []
+            for pod in pods:
+                md = pod.get("metadata", {})
+                name = md.get("name", "")
+                if not re.search(r"postgresql-\d+$", name):
+                    continue
+                status = pod.get("status", {})
+                statuses = status.get("containerStatuses", [])
+                ready = status.get("phase") == "Running" and bool(statuses) and all(
+                    cs.get("ready", False) for cs in statuses)
+                if not ready:
+                    bad.append(f"{md.get('namespace', '?')}/{name}")
+            return bad
+
+
+        def shared_db_outage():
+            """Return a short description when a shared PostgreSQL pod is not Ready.
+
+            A database/platform outage makes otherwise-good application images look
+            broken. Rolling those apps back cannot repair the dependency and may
+            downgrade a migrated schema, so callers must treat this as infrastructure.
+            """
+            r = sh(["kubectl", "get", "pods", "-A", "-o", "json"], timeout=30)
+            if r.returncode != 0:
+                return None
+            try:
+                bad = find_unhealthy_shared_dbs(json.loads(r.stdout).get("items", []))
+            except (json.JSONDecodeError, AttributeError):
+                return None
+            return ", ".join(bad) if bad else None
+
+
         def healthy(app, expect_tag=None):
             ok, why, cls = k8s_gate(app, expect_tag)
             if not ok:
@@ -993,25 +1031,43 @@ configMaps:
 
         def add_ignore_tags_repo(alias, bad_tag):
             """Sed-style minimal-diff insert into the ImageUpdater CR source. Full-file ruamel
-            re-serialization churns ~1200 lines of unrelated formatting — never dump this file."""
+            re-serialization churns ~1200 lines of unrelated formatting — never dump this file.
+
+            The alias block and its commonUpdateSettings block are bounded by indentation.
+            A naive "first commonUpdateSettings after the alias" search crosses into later
+            aliases and writes n8n/Authentik pins into an unrelated image (mcp-server).
+            """
             path = REPO_DIR / "apps/infra/argocd-image-updater/values.yaml"
             text = path.read_text()
             escaped = re.escape(bad_tag)
             m = re.search(rf"(?m)^([ \t]*)- alias: {re.escape(alias)}[ \t]*$\n?", text)
             if not m:
                 return False, f"alias {alias} not found in ImageUpdater CR source"
+            alias_indent = len(m.group(1))
             seg_end = m.end()
-            tail = text[seg_end:]
-            cm = re.search(r"(?m)^([ \t]*)commonUpdateSettings:[ \t]*$\n?", tail)
+
+            # End of this list item: next line at or left of the alias dash's indentation.
+            alias_end = len(text)
+            for nxt in re.finditer(r"(?m)^([ \t]*)(?:-[ \t]+)?[A-Za-z_][\w-]*[ \t]*:", text[seg_end:]):
+                if len(nxt.group(1)) <= alias_indent:
+                    alias_end = seg_end + nxt.start()
+                    break
+            alias_block = text[seg_end:alias_end]
+
+            cm = re.search(r"(?m)^([ \t]*)commonUpdateSettings:[ \t]*$\n?", alias_block)
             if not cm:
-                return False, "commonUpdateSettings not found after alias"
+                return False, f"commonUpdateSettings not found in alias {alias} block"
             cm_indent = len(cm.group(1))
             cm_abs_end = seg_end + cm.end()
-            after_cm = text[cm_abs_end:]
-            nxt = re.search(r"(?m)^([ \t]*)[A-Za-z-][\w-]*[ \t]*:", after_cm)
-            block_end = cm_abs_end + (nxt.start() if nxt and len(nxt.group(1)) <= cm_indent
-                                      else len(after_cm))
+
+            # End of commonUpdateSettings: next key at or left of its own indentation.
+            block_end = len(text)
+            for nxt in re.finditer(r"(?m)^([ \t]*)[A-Za-z_][\w-]*[ \t]*:", text[cm_abs_end:]):
+                if len(nxt.group(1)) <= cm_indent:
+                    block_end = cm_abs_end + nxt.start()
+                    break
             block = text[cm_abs_end:block_end]
+
             it = re.search(r"(?m)^([ \t]*)ignoreTags:[ \t]*$\n((?:[ \t]+-[^\n]*\n)*)", block)
             if re.search(rf"(?m)^[ \t]+-[ '\"]*{escaped}[ '\"]*\s*$", block):
                 return False, "tag already in ignoreTags"
@@ -1277,6 +1333,26 @@ configMaps:
                             "will re-verify if the update re-fires.", 5)
                 log("WARN", f"{alias}: rollout pending past grace, no rollback ({last_why})")
                 return
+            # Platform/database outages make good images look broken. Never roll back
+            # into that signal, and never auto-downgrade schema-migrating apps.
+            if last_cls in {"bad-image", "app-broken", "unknown"}:
+                deps = shared_db_outage()
+                if deps:
+                    notify_once(state, f"platform:{alias}", 6,
+                                f"🧱 {alias} unhealthy during a platform outage (NOT rolling back)",
+                                f"{last_why}\nShared PostgreSQL not Ready: {deps}\n"
+                                "Treat this as a platform incident; the image is not the root cause.", 8,
+                                sink=push)
+                    log("WARN", f"{alias}: platform outage ({deps}), no rollback ({last_why})")
+                    return
+                if alias in SCHEMA_MIGRATING:
+                    notify_once(state, f"schema:{alias}", 6,
+                                f"🧱 {alias} needs manual rollback review",
+                                f"{alias} {new_version} unhealthy: {last_why}\n"
+                                "This app migrates its database schema; automatic downgrade is blocked.", 8,
+                                sink=push)
+                    log("WARN", f"{alias}: schema-migrating app, no automatic rollback ({last_why})")
+                    return
             # last_cls in {bad-image, app-broken, unknown} → rollback is meaningful
 
             # still unhealthy -> rollback with breakers
@@ -1407,7 +1483,6 @@ configMaps:
 
         if __name__ == "__main__":
             main()
-
 rawResources:
   sentinel-sa:
     apiVersion: v1

@@ -72,6 +72,10 @@ extraObjects:
               imageName: n8nio/n8n
               commonUpdateSettings:
                 updateStrategy: semver
+                ignoreTags:
+                  - '2\.50\.0'
+                  - '2\.50\.6'
+                  - '2\.50\.7'
                 allowTags: "regexp:^2\\.\\d+\\.\\d+$"
               manifestTargets:
                 helm:
@@ -210,6 +214,8 @@ extraObjects:
               imageName: cloudflare/cloudflared
               commonUpdateSettings:
                 updateStrategy: semver
+                ignoreTags:
+                  - '2026\.10\.6'
                 allowTags: "regexp:^\\d{4}\\.\\d+\\.\\d+$"
               manifestTargets:
                 helm:
@@ -454,14 +460,8 @@ extraObjects:
               commonUpdateSettings:
                 ignoreTags:
                   - 'v0\.0\.69'
-                  - '2026\.10\.6'
                   - 'v0\.1\.1'
                   - 'v0\.1\.2'
-                  - '2\.50\.0'
-                  - '2\.50\.6'
-                  - '2026\.11\.0'
-                  - '2\.50\.7'
-                  - '2\.50\.8'
                 updateStrategy: semver
                 allowTags: "regexp:^v\\d+\\.\\d+\\.\\d+$"
               manifestTargets:
