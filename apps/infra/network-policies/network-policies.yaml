@@ -1011,3 +1011,26 @@ spec:
     ports:
     - port: 4000
       protocol: TCP
+---
+# n8n -> AIOStreams on the VPS over NetBird. Public DNS resolves to the VPS
+# NetBird address inside the cluster, and the shared internet-egress policy
+# excludes 100.64.0.0/10. Without this rule invite redemption reaches
+# Authentik but silently fails to provision the member's Moonfin persona.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-n8n-aiostreams-https
+  namespace: private
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: n8n
+  policyTypes:
+  - Egress
+  egress:
+  - to:
+    - ipBlock:
+        cidr: 100.82.13.16/32
+    ports:
+    - port: 443
+      protocol: TCP
