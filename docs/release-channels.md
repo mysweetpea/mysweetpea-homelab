@@ -44,6 +44,22 @@ auto-sync/ImageUpdater/sentinel rather than committing untested work to
   `stable` stays paused in `values.yaml` until the promotion workflow itself is
   proven.
 
+## Application ownership
+
+The root application is the sole owner of `apps/**/application.yaml`.
+
+A plain directory-source app whose source path contains its own
+`application.yaml` must set `directory.exclude: application.yaml`, or the
+child overwrites the root tracking label.
+
+Do not add a `directory:` block to a directory containing
+`kustomization.yaml`: ArgoCD treats it as a plain directory and tries to
+apply the `Kustomization` CR. Kustomize-native app directories
+(`holmes-dispatcher`, `scrapling-loader`, `terminal-provisioner`) already
+ignore `application.yaml`, because Kustomize only builds the resources
+listed in `kustomization.yaml`; leave those sources as auto-detected
+Kustomize.
+
 ## Canary mechanics
 
 Canary VM 404 has no production secrets and no production PVCs. It must never
