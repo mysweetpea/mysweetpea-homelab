@@ -739,12 +739,18 @@ is not part of the GitOps tree.
   existing secrets; their data hashes were unchanged and both report
   `Synced=True`. This cleared the two remaining Degraded application health
   statuses.
+- Scheduled `pg-backup.sh` run `20261208-020001` dumped 10 databases; scheduled
+  restic run `20261208-023001` completed as snapshot `e00003ad`. A targeted
+  restore of the fresh Authentik dump passed gzip validation and contained 230
+  Authentik tables. A manual post-run watchdog returned
+  `WATCHDOG ok (vps=2 pg=30 lh=33 target_free_kib=32241020)`.
 
 ### Open items after this addendum
 
 1. Complete a 72-hour normal-workload soak before any stable promotion.
-2. Read back the next scheduled 02:30 restic and 06:30 watchdog results, and
-   clean the restore-test directories when no longer needed.
+2. Observe the first scheduled 06:30 watchdog run. The 02:00 pg-backup and
+   02:30 restic completed, a targeted restore passed, and a manual post-run
+   watchdog returned ok.
 3. Validate the NFS shutdown guard on the next planned reboot; do not treat
    the current manual unmount/remount test as a substitute for a clean reboot.
 4. Perform a broader restore/DR drill and a fuller database/filesystem
