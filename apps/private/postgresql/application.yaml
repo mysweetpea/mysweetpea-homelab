@@ -20,10 +20,10 @@ spec:
       valueFiles:
       - $values/apps/private/postgresql/values.yaml
   - repoURL: https://github.com/mysweetpea/mysweetpea-homelab.git
-    targetRevision: HEAD
+    targetRevision: experimental
     ref: values
   - repoURL: https://github.com/mysweetpea/mysweetpea-homelab.git
-    targetRevision: HEAD
+    targetRevision: experimental
     path: apps/private/postgresql/manifests
   syncPolicy:
     automated:
