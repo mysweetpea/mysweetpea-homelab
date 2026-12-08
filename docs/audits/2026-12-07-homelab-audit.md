@@ -744,6 +744,9 @@ is not part of the GitOps tree.
   restore of the fresh Authentik dump passed gzip validation and contained 230
   Authentik tables. A manual post-run watchdog returned
   `WATCHDOG ok (vps=2 pg=30 lh=33 target_free_kib=32241020)`.
+- Website experimental version upload `f503b2d4` returned HTTP 200 at
+  `https://experimental-site.mysweetpea.workers.dev`; the Worker's public
+  `workers.dev` production route remains disabled.
 
 ### Open items after this addendum
 
@@ -761,9 +764,10 @@ is not part of the GitOps tree.
 5. Enable ImageUpdater/sentinel only for a genuine experimental write lane;
    stable remains review-only.
 6. Change Cloudflare Workers Builds production branch from `main` to
-   `stable`; verify the experimental preview/version lane before relying on
-   it. The Cloudflare dashboard was challenge-blocked and the existing
-   wrangler OAuth token lacks Builds Configuration write permission.
+   `stable`; the Builds settings API returned 403 and the dashboard was
+   challenge-blocked. The experimental version-URL lane is verified at
+   `https://experimental-site.mysweetpea.workers.dev` with the Worker's public
+   `workers.dev` production route disabled.
 7. Public browser verification remains limited by Cloudflare Managed
    Challenge. Origin-level health and workflow checks passed.
 8. HA work (control-plane, databases, stateless replicas, and storage) is
