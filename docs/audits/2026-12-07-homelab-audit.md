@@ -872,8 +872,9 @@ repository.
 ### Update lane re-enablement (December 8 late)
 
 The update lane was re-enabled in a deliberately narrow first cohort instead
-of a canary cluster: ImageUpdater and the sentinel now write to `main`, the
-CR tracks only stateless apps (homepage, gotify, flaresolverr, docling,
-open-terminal, element-web), and the sentinel runs with `DRY_RUN=1` for one
-week before enforce mode. The experimental branch therefore deploys nothing;
-open item 4 above is superseded by this cohort model.
+of a canary cluster: ImageUpdater and the sentinel write to `main` and the CR
+tracks only stateless apps (homepage, gotify, flaresolverr, docling,
+open-terminal, element-web). The planned one-week `DRY_RUN=1` burn-in was
+skipped at the owner's direction on 2026-12-08, so the sentinel enforces
+immediately. The `experimental` branch was deleted the same day; open item 4
+above is superseded by this cohort model.

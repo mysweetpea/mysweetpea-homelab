@@ -1,61 +1,55 @@
 # Release channels
 
-## Branches
+## Branch model
 
-- `experimental` — integration and canary lane. All changes land here first.
-  The disposable K3s canary (Proxmox VM 404) and validation scripts target this
-  branch.
-- `main` — production lane. The `root-homelab` Application and every production
-  Application/values reference use `main`. Merge into it only after the gates
-  below pass.
-
-The previous `stable` branch was retired on 2026-12-08. `main` is now the
-single production source of truth; there is no third release branch.
+- `main` is the only branch and the only deployable source of truth. The
+  `stable` branch was retired on 2026-12-08 and `experimental` was deleted the
+  same day; the homelab has no second branch.
+- A branch stages work only if something renders it. ArgoCD renders `main`;
+  nothing rendered `experimental`, so it was a holding pen, not a canary.
+  (The website keeps its own `experimental` branch because Cloudflare Workers
+  Builds deploys every non-production branch as a live preview.)
+- Host-level testing uses the disposable K3s canary VM (Proxmox VM 404), not a
+  branch. Application-level changes use render checks and the running cluster.
 
 ## Change flow
 
-1. Commit the change on `experimental` and push it.
-2. Verify on the canary:
+1. Make the change on `main` locally and validate:
    - render/validate every changed chart or kustomization;
    - run `python3 apps/monitoring/update-sentinel/test_sentinel.py`;
-   - run the relevant service checks in `scripts/canary/`;
-   - confirm zero relevant `cri-containerd.apparmor.d` denials and no restart
-     growth.
-3. Soak on `experimental` for **72 hours** under normal scheduled workloads.
-   A backup/restore check is required for changes touching storage, databases,
-   secrets, or the backup chain.
-4. Open a promotion PR from `experimental` to `main`. The PR must include the
-   exact commits, canary evidence, soak start/end, and rollback/forward-fix
-   plan. Promote application/config changes but keep production manifests on
-   `targetRevision: main`; never copy experimental branch references into
-   `main`. Schema-migrating applications are forward-fixed, never automatically
+   - run the relevant checks in `scripts/canary/` when host state is touched.
+2. For host, storage, database, secret, or backup-chain changes, prove it on
+   the canary VM first. A canary pass is not a production guarantee.
+3. Commit and push to `main`; ArgoCD converges automatically.
+4. Run the health sweep: workloads Ready at desired replica count, no restart
+   growth, zero relevant `cri-containerd.apparmor.d` denials, ArgoCD
+   Synced/Healthy, and service journeys green.
+5. If a change regresses, revert its commit on `main` and verify convergence.
+   Schema-migrating applications are forward-fixed, never automatically
    downgraded.
-5. Merge the PR, wait for ArgoCD to converge, and run the production health
-   sweep before declaring promotion complete.
 
 Emergency fixes use the same path with an abbreviated, explicitly recorded
 risk review. If production must be stopped from taking changes, pause ArgoCD
-auto-sync/ImageUpdater/sentinel rather than committing untested work to `main`.
+auto-sync/ImageUpdater/sentinel rather than committing untested work.
 
 ## Automation boundary
 
 - ImageUpdater and the sentinel write to `main` (cohort 1, 2026-12-08).
 - Cohort 1 is limited to stateless apps: homepage, gotify, flaresolverr,
   docling, open-terminal, element-web. Stateful apps (nextcloud, authentik,
-  immich, matrix, PostgreSQL, ...) stay hand-pinned until each is promoted.
-- The sentinel runs with `DRY_RUN=1` during the burn-in week: it health-checks
-  every bump and alerts, but writes nothing. Flip to `DRY_RUN=0` after a clean
-  week.
-- Everything else on `main` still arrives through reviewed promotion merges.
+  immich, matrix, PostgreSQL, ...) stay hand-pinned until each is promoted;
+  restore their `applicationRefs` from git history when that happens.
+- The sentinel enforces (`DRY_RUN=0`): it health-checks every bump and rolls
+  back a failed stateless update. Shared-database outages and schema-migrating
+  apps are classified as infra and never auto-downgraded.
+- Everything else on `main` arrives through reviewed human commits.
 
-## Application ownership and branch references
+## Application ownership and source references
 
 The root application is the sole owner of `apps/**/application.yaml`.
 
-Production manifests on `main` use `targetRevision: main`; the corresponding
-experimental manifests use `targetRevision: experimental`. Keep those
-branch-specific references intact when promoting so the two lanes remain
-isolated.
+Every manifest uses `targetRevision: main`. Do not reintroduce branch-specific
+revisions now that a single branch exists.
 
 A plain directory-source app whose source path contains its own
 `application.yaml` must set `directory.exclude: application.yaml`, or the
@@ -68,9 +62,6 @@ apply the `Kustomization` CR. Kustomize-native app directories
 ignore `application.yaml`, because Kustomize only builds the resources
 listed in `kustomization.yaml`; leave those sources as auto-detected
 Kustomize.
-
-Before deleting or renaming a release branch, search every `targetRevision`
-and verify live ArgoCD Applications no longer reference it.
 
 ## Canary mechanics
 
@@ -87,6 +78,6 @@ helm template <release> <chart> --version <version> \
 kubectl apply --dry-run=server -f /tmp/rendered.yaml
 ```
 
-A canary pass is not a production guarantee. The promotion gates still require
+A canary pass is not a production guarantee. The health gates still require
 workload readiness, deep service checks, complete signup/redemption, healthy
 storage, and a verified restore.
