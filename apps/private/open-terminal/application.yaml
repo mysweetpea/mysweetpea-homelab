@@ -18,7 +18,7 @@ spec:
         valueFiles:
           - $values/apps/private/open-terminal/values.yaml
     - repoURL: https://github.com/mysweetpea/mysweetpea-homelab.git
-      targetRevision: experimental
+      targetRevision: stable
       ref: values
   syncPolicy:
     automated:

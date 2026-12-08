@@ -14,7 +14,7 @@ spec:
     namespace: private
   sources:
   - repoURL: https://github.com/mysweetpea/mysweetpea-homelab.git
-    targetRevision: experimental
+    targetRevision: stable
     path: apps/private/media-storage
     directory:
       # Without this the app renders ITSELF (its own application.yaml lives in the path it

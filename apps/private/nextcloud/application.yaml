@@ -20,10 +20,10 @@ spec:
       valueFiles:
       - $values/apps/private/nextcloud/values.yaml
   - repoURL: https://github.com/mysweetpea/mysweetpea-homelab.git
-    targetRevision: experimental
+    targetRevision: stable
     ref: values
   - repoURL: https://github.com/mysweetpea/mysweetpea-homelab.git
-    targetRevision: experimental
+    targetRevision: stable
     path: apps/private/nextcloud/manifests
   syncPolicy:
     automated:

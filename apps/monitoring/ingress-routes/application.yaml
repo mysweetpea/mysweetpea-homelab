@@ -10,7 +10,7 @@ spec:
   project: default
   source:
     repoURL: https://github.com/mysweetpea/mysweetpea-homelab.git
-    targetRevision: experimental
+    targetRevision: stable
     path: apps/monitoring/ingress-routes
   destination:
     server: https://kubernetes.default.svc

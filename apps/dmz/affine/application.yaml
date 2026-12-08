@@ -27,7 +27,7 @@ spec:
       valueFiles:
       - $values/apps/dmz/affine/values.yaml
   - repoURL: https://github.com/mysweetpea/mysweetpea-homelab.git
-    targetRevision: experimental
+    targetRevision: stable
     ref: values
   syncPolicy:
     automated:
