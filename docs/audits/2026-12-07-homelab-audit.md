@@ -791,10 +791,12 @@ is not part of the GitOps tree.
   Kuma monitors up, 34 attached Longhorn volumes healthy, and no
   non-Running/non-Completed pods. The unattached `syncthing-config-restore`
   volume remains an ownership question, not a healthy production volume.
-- Cloudflare MCP remained enabled and connected with seven tools. Both
-  `https://mysweetpea.cc/` and
-  `https://experimental-site.mysweetpea.workers.dev` returned HTTP 200 from
-  the PC at this checkpoint.
+- Cloudflare MCP remained enabled and connected with seven tools. One PC
+  curl returned HTTP 200 for both `https://mysweetpea.cc/` and
+  `https://experimental-site.mysweetpea.workers.dev`; a later production
+  curl returned HTTP 403 Managed Challenge while the experimental alias
+  remained 200. This is challenge-limited client verification, not evidence
+  of an origin outage.
 
 ### Open items after this addendum
 
@@ -808,9 +810,9 @@ is not part of the GitOps tree.
 4. Enable ImageUpdater/sentinel only for a genuine experimental write lane;
    stable remains review-only.
 5. Exercise the complete public browser redemption flow through Cloudflare.
-   The production root and experimental alias returned HTTP 200 from the PC
-   at this checkpoint, but the full interactive redemption flow has only
-   been proven at origin/workflow level.
+   PC checks intermittently receive Managed Challenge (production returned
+   200 then 403; the experimental alias remained 200). The full interactive
+   redemption flow has only been proven at origin/workflow level.
 6. HA work (control-plane, databases, stateless replicas, and storage) is
    still required for higher availability; release channels alone do not
    provide it.
