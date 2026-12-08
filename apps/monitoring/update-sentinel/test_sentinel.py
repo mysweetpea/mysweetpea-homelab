@@ -112,7 +112,7 @@ class IgnoreTagsRegression(unittest.TestCase):
         # added without also updating the release doc and the promotion plan.
         refs = updater_refs((REPO / "apps/infra/argocd-image-updater/values.yaml").read_text())
         self.assertEqual(set(refs), {
-            "homepage", "gotify", "flaresolverr",
+            "homepage", "flaresolverr",
             "element-web", "docling", "open-terminal",
         })
         for name, ref in refs.items():
