@@ -84,21 +84,6 @@ extraObjects:
                 helm:
                   name: controllers.main.containers.main.image.repository
                   tag: controllers.main.containers.main.image.tag
-        - namePattern: gotify
-          writeBackConfig:
-            method: git:secret:argocd/ssh-git-creds
-            gitConfig:
-              writeBackTarget: helmvalues:apps/private/gotify/values.yaml
-          images:
-            - alias: gotify
-              imageName: gotify/server
-              commonUpdateSettings:
-                updateStrategy: semver
-                allowTags: "regexp:^\\d+\\.\\d+\\.\\d+$"
-              manifestTargets:
-                helm:
-                  name: controllers.main.containers.main.image.repository
-                  tag: controllers.main.containers.main.image.tag
         - namePattern: flaresolverr
           writeBackConfig:
             method: git:secret:argocd/ssh-git-creds
