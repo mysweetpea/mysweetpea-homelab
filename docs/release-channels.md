@@ -4,7 +4,7 @@
 
 - `experimental` — integration and canary lane. All changes land here first.
   The disposable K3s canary (Proxmox VM 404) and validation scripts target this
-  branch. ImageUpdater and the sentinel write here.
+  branch.
 - `main` — production lane. The `root-homelab` Application and every production
   Application/values reference use `main`. Merge into it only after the gates
   below pass.
@@ -39,13 +39,14 @@ auto-sync/ImageUpdater/sentinel rather than committing untested work to `main`.
 
 ## Automation boundary
 
-- ImageUpdater writes to `experimental`, never `main`.
-- The sentinel commits rollback pins to `experimental`, never `main`.
-- `main` changes arrive through reviewed promotion merges only.
-- ImageUpdater and the sentinel remain paused until their own canary tests pass.
-  Re-enable the writer/updater only in the experimental lane; production
-  `main` stays paused in `values.yaml` until the promotion workflow itself is
-  proven.
+- ImageUpdater and the sentinel write to `main` (cohort 1, 2026-12-08).
+- Cohort 1 is limited to stateless apps: homepage, gotify, flaresolverr,
+  docling, open-terminal, element-web. Stateful apps (nextcloud, authentik,
+  immich, matrix, PostgreSQL, ...) stay hand-pinned until each is promoted.
+- The sentinel runs with `DRY_RUN=1` during the burn-in week: it health-checks
+  every bump and alerts, but writes nothing. Flip to `DRY_RUN=0` after a clean
+  week.
+- Everything else on `main` still arrives through reviewed promotion merges.
 
 ## Application ownership and branch references
 

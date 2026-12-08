@@ -106,14 +106,19 @@ class IgnoreTagsRegression(unittest.TestCase):
             self.assertIn("alias first", msg)
             self.assertEqual(target.read_text(), fixture)
 
-    def test_real_values_have_no_cross_alias_pins(self):
+    def test_real_values_are_cohort_1(self):
+        # Cohort 1 is deliberately stateless-only. Stateful apps are restored to
+        # the CR from git history as each is promoted; this test fails if one is
+        # added without also updating the release doc and the promotion plan.
         refs = updater_refs((REPO / "apps/infra/argocd-image-updater/values.yaml").read_text())
-        mcp = refs["mcp-server"]["images"][0]["commonUpdateSettings"]["ignoreTags"]
-        self.assertEqual(set(mcp), {r"v0\.0\.69", r"v0\.1\.1", r"v0\.1\.2"})
-        n8n = refs["n8n"]["images"][0]["commonUpdateSettings"]["ignoreTags"]
-        self.assertNotIn(r"2\.50\.8", n8n)
-        authentik = refs["authentik"]["images"][0]["commonUpdateSettings"]
-        self.assertNotIn("ignoreTags", authentik)
+        self.assertEqual(set(refs), {
+            "homepage", "gotify", "flaresolverr",
+            "element-web", "docling", "open-terminal",
+        })
+        for name, ref in refs.items():
+            for image in ref.get("images", []):
+                tags = image.get("commonUpdateSettings", {}).get("ignoreTags", [])
+                self.assertIsInstance(tags, list, name)
 
 
 class PlatformGuardRegression(unittest.TestCase):
