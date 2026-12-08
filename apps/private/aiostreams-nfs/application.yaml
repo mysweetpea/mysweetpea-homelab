@@ -10,7 +10,7 @@ spec:
   project: default
   source:
     repoURL: https://github.com/mysweetpea/mysweetpea-homelab.git
-    targetRevision: HEAD
+    targetRevision: experimental
     path: apps/private/aiostreams-nfs/manifests
   destination:
     server: https://kubernetes.default.svc

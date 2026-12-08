@@ -16,7 +16,7 @@ spec:
           - $values/apps/private/docling/values.yaml
     - ref: values
       repoURL: https://github.com/mysweetpea/mysweetpea-homelab.git
-      targetRevision: HEAD
+      targetRevision: experimental
   destination:
     server: https://kubernetes.default.svc
     namespace: private

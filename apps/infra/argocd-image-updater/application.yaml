@@ -18,7 +18,7 @@ spec:
       valueFiles:
       - $values/apps/infra/argocd-image-updater/values.yaml
   - repoURL: https://github.com/mysweetpea/mysweetpea-homelab.git
-    targetRevision: HEAD
+    targetRevision: experimental
     ref: values
   syncPolicy:
     automated:
