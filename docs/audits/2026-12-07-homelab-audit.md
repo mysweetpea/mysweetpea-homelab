@@ -657,9 +657,9 @@ application-integrity audit.
 
 A full-system disaster-recovery exercise and a live-application restore
 have not been performed. A two-file/sample restore is not a complete DR
-proof. The scheduled 02:30 restic and 06:30 watchdog runs still need to be
-read back after this addendum; the earlier manual watchdog alert was only a
-pre-schedule timing artifact.
+proof. The scheduled 02:30 restic run was read back successfully; the first
+scheduled 06:30 watchdog run remains pending. The earlier manual watchdog
+alert was only a pre-schedule timing artifact.
 
 ### Release channels and GitOps ownership
 
@@ -683,9 +683,29 @@ documented in `docs/release-channels.md`.
 
 The website repository also has `experimental` and `stable` branches and a
 release-channel document. Its production Worker remains `workers/site`.
-Cloudflare Workers Builds still needs its production branch changed from
-`main` to `stable`; branch creation alone does not change deployment
-behavior.
+Cloudflare Workers Builds is now configured to build production from
+`stable`: the `Deploy default branch` trigger runs `npx wrangler deploy` from
+`/workers/site/`, while `Deploy non-production branches` covers all branches
+except `stable` and runs `npx wrangler versions upload`. Version URLs are
+enabled and the Worker's public `workers.dev` production route remains
+disabled.
+
+The Cloudflare agent setup was also completed. Cloudflare skills were
+installed with the Hermes-specific skills target, the `cloudflare` MCP server
+was added at `https://mcp.cloudflare.com/mcp`, and browser OAuth succeeded
+(`7` tools advertised). The server is enabled and `whoami` plus read-only
+Workers/Builds API calls were exercised. The optional `cf` CLI was not needed
+because wrangler and the MCP server provide the required access.
+
+A production build triggered from `stable` completed successfully in about
+49 seconds. A subsequent push-triggered build (`406d9ea`) also completed
+successfully. The first stable deploy exposed a preview-lane regression: the
+production config did not contain `preview_urls`, so the deploy turned
+`previews_enabled` off and the experimental aliases returned 404. The fix is
+`preview_urls: true` in both `stable` and `experimental`. Version URLs were
+re-enabled, experimental version `5682c570-e8ea-4c02-9704-0c76ad0436ac` was
+uploaded with alias `experimental`, and both the alias and version URL
+returned HTTP 200 with 72,810 bytes while `enabled` remained `false`.
 
 ### Production update set
 
@@ -744,9 +764,11 @@ is not part of the GitOps tree.
   restore of the fresh Authentik dump passed gzip validation and contained 230
   Authentik tables. A manual post-run watchdog returned
   `WATCHDOG ok (vps=2 pg=30 lh=33 target_free_kib=32241020)`.
-- Website experimental version upload `f503b2d4` returned HTTP 200 at
+- Website experimental version upload `5682c570` returned HTTP 200 at
   `https://experimental-site.mysweetpea.workers.dev`; the Worker's public
-  `workers.dev` production route remains disabled.
+  `workers.dev` production route remains disabled. Cloudflare Builds
+  production deploys from `stable` and both manual and push-triggered builds
+  completed successfully.
 
 ### Open items after this addendum
 
@@ -763,11 +785,9 @@ is not part of the GitOps tree.
    it recurs.
 5. Enable ImageUpdater/sentinel only for a genuine experimental write lane;
    stable remains review-only.
-6. Change Cloudflare Workers Builds production branch from `main` to
-   `stable`; the Builds settings API returned 403 and the dashboard was
-   challenge-blocked. The experimental version-URL lane is verified at
-   `https://experimental-site.mysweetpea.workers.dev` with the Worker's public
-   `workers.dev` production route disabled.
+6. Harden the invite-redemption workflow's failure semantics:
+   `media_ok=false` can still produce an apparent success response. Add an
+   explicit failure/alert path and test it without creating production users.
 7. Public browser verification remains limited by Cloudflare Managed
    Challenge. Origin-level health and workflow checks passed.
 8. HA work (control-plane, databases, stateless replicas, and storage) is
