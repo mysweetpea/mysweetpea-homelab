@@ -713,6 +713,18 @@ backup mount, detached it successfully, and a subsequent on-demand Longhorn
 backup completed and remounted the target. The unit uses the manager's mount
 namespace and does not alter Longhorn's persistent backup configuration.
 
+### Monitoring corrections
+
+Kuma's public Nextcloud probe began returning Cloudflare 403/429 after
+recovery, while the origin and a real browser path were healthy. The monitor
+now checks the internal Nextcloud service with the public Host header, so it
+measures service health rather than Cloudflare bot mitigation. The desktop
+restic heartbeat had the same failure mode: the backup completed, but its
+public `status.mysweetpea.cc` push returned 403. The desktop script now pushes
+through the internal Traefik route with the same Host header. Both heartbeat
+paths were exercised successfully; the desktop script is local to the PC and
+is not part of the GitOps tree.
+
 ### Final verification snapshot
 
 - All nodes Ready; all three report kernel 7.0.0-48, K3s v1.36.7+k3s1,
