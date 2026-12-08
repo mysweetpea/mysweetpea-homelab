@@ -750,7 +750,9 @@ is not part of the GitOps tree.
 1. Complete a 72-hour normal-workload soak before any stable promotion.
 2. Observe the first scheduled 06:30 watchdog run. The 02:00 pg-backup and
    02:30 restic completed, a targeted restore passed, and a manual post-run
-   watchdog returned ok.
+   watchdog returned ok. A `systemctl stop longhorn-nfs-shutdown-guard.service`
+   on worker-a also detached its real Longhorn NFS mount through the unit's
+   `ExecStop` path; the unit was started again and remains enabled on all nodes.
 3. Validate the NFS shutdown guard on the next planned reboot; do not treat
    the current manual unmount/remount test as a substitute for a clean reboot.
 4. Perform a broader restore/DR drill and a fuller database/filesystem
