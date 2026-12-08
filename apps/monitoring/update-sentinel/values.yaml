@@ -58,7 +58,7 @@ controllers:
           python3 /scripts/sentinel.py --once
         env:
         - name: DRY_RUN
-          value: "1"                 # cohort-1 burn-in: observe-only until one clean week
+          value: "0"                 # enforce: cohort-1 rollbacks are live
         - name: POD_NS
           valueFrom:
             fieldRef:
