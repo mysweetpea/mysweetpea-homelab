@@ -798,6 +798,32 @@ is not part of the GitOps tree.
   remained 200. This is challenge-limited client verification, not evidence
   of an origin outage.
 
+### Edge and VPS exposure corrections (December 8 late)
+
+A follow-up review confirmed that the home router has no destination-NAT
+port-forwarding rules and rejects unsolicited WAN input. Cloudflare Tunnel
+serves most application hostnames, but `media.mysweetpea.cc` and
+`aiostreams.mysweetpea.cc` are intentionally DNS-only to the VPS, so Cloudflare
+Access/WAF/bot controls do not protect those two paths. No additional Access
+applications were added: n8n remains the only public admin UI, while the other
+admin interfaces use private MetalLB addresses.
+
+Live Cloudflare state had drifted back to Bot Fight Mode enabled. The supported
+`PUT /zones/{zone}/bot_management` operation was used to set only
+`fight_mode=false`; a subsequent read confirmed it remained false and the
+other bot/AI settings were unchanged. Free-plan Bot Fight Mode is not skippable
+by WAF rules, so the Telegram/webhook skip and existing rate limits remain the
+compatibility/security posture. A scripted OIDC discovery request returned
+HTTP 200 without `cf-mitigated` after the change.
+
+LiteLLM host port 4000 was publicly reachable because Docker published it on
+all interfaces. The enabled `litellm-netbird-only.service` now drops TCP/4000
+arriving on the VPS public interface (`enp0s6`) in `DOCKER-USER`; its unit is
+tracked at `scripts/vps-security/litellm-netbird-only.service`. The container
+was not recreated. Public `129.213.11.104:4000` is blocked, NetBird
+`100.82.13.16:4000` remains reachable, loopback health returns 200, and the
+direct media/AIOStreams routes still return their expected 302/200 responses.
+
 ### Open items after this addendum
 
 1. Complete a 72-hour normal-workload soak before any stable promotion.

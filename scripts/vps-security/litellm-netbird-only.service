@@ -1,0 +1,13 @@
+[Unit]
+Description=Restrict LiteLLM host port 4000 to NetBird and loopback
+After=docker.service netbird.service
+PartOf=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c '/usr/sbin/iptables -C DOCKER-USER -i enp0s6 -p tcp --dport 4000 -j DROP 2>/dev/null || /usr/sbin/iptables -I DOCKER-USER 1 -i enp0s6 -p tcp --dport 4000 -j DROP'
+ExecStop=/bin/sh -c '/usr/sbin/iptables -D DOCKER-USER -i enp0s6 -p tcp --dport 4000 -j DROP 2>/dev/null || true'
+
+[Install]
+WantedBy=multi-user.target
