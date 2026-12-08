@@ -1,0 +1,16 @@
+[Unit]
+Description=Detach Longhorn NFS backup target before network shutdown
+DefaultDependencies=no
+Wants=network-online.target
+After=containerd.service network-online.target
+Before=umount.target
+Conflicts=umount.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/true
+ExecStop=/usr/local/sbin/longhorn-nfs-shutdown-guard --unmount
+
+[Install]
+WantedBy=multi-user.target
