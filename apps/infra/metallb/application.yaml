@@ -12,7 +12,7 @@ spec:
     namespace: metallb-system
   source:
     repoURL: https://github.com/mysweetpea/mysweetpea-homelab.git
-    targetRevision: stable
+    targetRevision: main
     path: apps/infra/metallb
     directory:
       exclude: application.yaml

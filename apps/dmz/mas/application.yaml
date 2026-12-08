@@ -12,7 +12,7 @@ spec:
     namespace: dmz
   source:
     repoURL: https://github.com/mysweetpea/mysweetpea-homelab.git
-    targetRevision: stable
+    targetRevision: main
     path: apps/dmz/mas
     directory:
       exclude: application.yaml

@@ -21,7 +21,7 @@ controllers:
     type: cronjob
     cronjob:
       schedule: "*/2 * * * *"       # updater reconciles every ~2min; 3min keeps up
-      suspend: true                   # incident freeze: no automated rollback until promoted via stable
+      suspend: true                   # incident freeze: no automated rollback until promoted via main
       concurrencyPolicy: Forbid
       startingDeadlineSeconds: 120
       successfulJobsHistory: 3
