@@ -705,6 +705,14 @@ the AppArmor profile, NetBird, all pods, and all 34 volumes recovered. This
 shutdown/NFS ordering issue is an open prevention item: the mount options
 and shutdown dependency must be fixed before the next maintenance reboot.
 
+A shutdown guard is now installed and enabled on all three nodes:
+`longhorn-nfs-shutdown-guard.service`. It detects the Longhorn manager's
+NFSv4 backup mount in the manager mount namespace and lazily detaches it
+before containerd/networking stop. The guard was verified against the real
+backup mount, detached it successfully, and a subsequent on-demand Longhorn
+backup completed and remounted the target. The unit uses the manager's mount
+namespace and does not alter Longhorn's persistent backup configuration.
+
 ### Final verification snapshot
 
 - All nodes Ready; all three report kernel 7.0.0-48, K3s v1.36.7+k3s1,
@@ -725,7 +733,8 @@ and shutdown dependency must be fixed before the next maintenance reboot.
 1. Complete a 72-hour normal-workload soak before any stable promotion.
 2. Read back the next scheduled 02:30 restic and 06:30 watchdog results, and
    clean the restore-test directories when no longer needed.
-3. Fix the master NFS backup mount's shutdown behavior before another reboot.
+3. Validate the NFS shutdown guard on the next planned reboot; do not treat
+   the current manual unmount/remount test as a substitute for a clean reboot.
 4. Perform a broader restore/DR drill and a fuller database/filesystem
    consistency review. Root-cause the earlier master replica I/O timeout if
    it recurs.
