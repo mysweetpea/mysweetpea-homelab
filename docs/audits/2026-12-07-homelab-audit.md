@@ -621,6 +621,17 @@ failure. It is monitored rather than answered with a broad ptrace grant.
   `allow-n8n-aiostreams-https` policy to `100.82.13.16/32:443`. The third
   synthetic journey produced `media_ok=true`. All synthetic users, codes,
   personas, executions, and scratch exports were removed.
+- Hardened the redemption failure path. `Extract PIN` now treats a PIN or an
+  intentional tier skip as handled; a real media error sets `media_ok=false`
+  and routes through an explicit failure branch. That branch deletes the
+  just-created Authentik user, sends a Gotify alert, returns HTTP 502, and
+  does not consume the invite code or send the welcome email. The initial
+  Delete URL had an extra `=` before `{{ ... }}` and returned 404; the
+  evaluated URI was captured and corrected. A synthetic media-invalid user
+  then returned 502, left zero Authentik users, and left the code unused;
+  a synthetic valid journey returned 200 with `media_ok=true`. The structural
+  regression test is `workflows/n8n/test-redemption-workflow.py`; the final
+  active workflow version is `96f87134-213a-463d-a04e-e7ce49b46764`.
 
 The dangerous storage incident was the Authentik volume
 `pvc-7e55a42b-44a4-451a-991e-b5a7018ba8c5`. It faulted with iSCSI/engine
@@ -769,6 +780,11 @@ is not part of the GitOps tree.
   `workers.dev` production route remains disabled. Cloudflare Builds
   production deploys from `stable` and both manual and push-triggered builds
   completed successfully.
+- Redemption failure semantics were exercised in both directions: a
+  media-invalid synthetic user returned HTTP 502 with no leftover Authentik
+  user or consumed code, and a valid synthetic user returned HTTP 200 with
+  `media_ok=true`. All synthetic users, codes, personas, and executions were
+  removed.
 
 ### Open items after this addendum
 
@@ -785,11 +801,8 @@ is not part of the GitOps tree.
    it recurs.
 5. Enable ImageUpdater/sentinel only for a genuine experimental write lane;
    stable remains review-only.
-6. Harden the invite-redemption workflow's failure semantics:
-   `media_ok=false` can still produce an apparent success response. Add an
-   explicit failure/alert path and test it without creating production users.
-7. Public browser verification remains limited by Cloudflare Managed
+6. Public browser verification remains limited by Cloudflare Managed
    Challenge. Origin-level health and workflow checks passed.
-8. HA work (control-plane, databases, stateless replicas, and storage) is
+7. HA work (control-plane, databases, stateless replicas, and storage) is
    still required for higher availability; release channels alone do not
    provide it.
