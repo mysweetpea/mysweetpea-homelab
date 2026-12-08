@@ -16,7 +16,7 @@ spec:
         valueFiles:
           - $values/apps/monitoring/loki/values.yaml
     - repoURL: https://github.com/mysweetpea/mysweetpea-homelab.git
-      targetRevision: stable
+      targetRevision: main
       ref: values
   syncPolicy:
     automated:

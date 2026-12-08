@@ -11,7 +11,7 @@ spec:
   source:
     repoURL: https://github.com/mysweetpea/mysweetpea-homelab.git
     path: apps
-    targetRevision: stable
+    targetRevision: main
     directory:
       recurse: true
       include: "**/application.yaml"

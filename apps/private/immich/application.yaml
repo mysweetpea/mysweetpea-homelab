@@ -18,9 +18,9 @@ spec:
           - $values/apps/private/immich/values.yaml
     - ref: values
       repoURL: https://github.com/mysweetpea/mysweetpea-homelab.git
-      targetRevision: stable
+      targetRevision: main
     - repoURL: https://github.com/mysweetpea/mysweetpea-homelab.git
-      targetRevision: stable
+      targetRevision: main
       path: apps/private/immich
       directory:
         include: '[il]*.yaml'

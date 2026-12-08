@@ -18,11 +18,11 @@ spec:
       valueFiles:
       - $values/apps/private/acestream/values.yaml
   - repoURL: https://github.com/mysweetpea/mysweetpea-homelab.git
-    targetRevision: stable
+    targetRevision: main
     ref: values
   # Playlist/EPG sync: CronJob + RBAC + the script (kustomize)
   - repoURL: https://github.com/mysweetpea/mysweetpea-homelab.git
-    targetRevision: stable
+    targetRevision: main
     path: apps/private/acestream/manifests
   syncPolicy:
     automated:
