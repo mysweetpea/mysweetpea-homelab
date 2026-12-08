@@ -16,7 +16,7 @@ spec:
         valueFiles:
           - $values/apps/monitoring/netdata/values.yaml
     - repoURL: https://github.com/mysweetpea/mysweetpea-homelab.git
-      targetRevision: experimental
+      targetRevision: stable
       ref: values
   syncPolicy:
     automated:

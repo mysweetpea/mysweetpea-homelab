@@ -28,10 +28,10 @@ spec:
       valueFiles:
       - $values/apps/dmz/authentik/values.yaml
   - repoURL: https://github.com/mysweetpea/mysweetpea-homelab.git
-    targetRevision: experimental
+    targetRevision: stable
     ref: values
   - repoURL: https://github.com/mysweetpea/mysweetpea-homelab.git
-    targetRevision: experimental
+    targetRevision: stable
     path: apps/dmz/authentik/manifests
   syncPolicy:
     automated:

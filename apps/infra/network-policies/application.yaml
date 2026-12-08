@@ -11,7 +11,7 @@ spec:
   source:
     repoURL: https://github.com/mysweetpea/mysweetpea-homelab.git
     path: apps/infra/network-policies
-    targetRevision: experimental
+    targetRevision: stable
   syncPolicy:
     automated:
       prune: false

@@ -15,7 +15,7 @@ spec:
     namespace: private
   source:
     repoURL: https://github.com/mysweetpea/mysweetpea-homelab.git
-    targetRevision: experimental
+    targetRevision: stable
     path: apps/private/immich-postgresql
     directory:
       # exclude this Application manifest itself — otherwise the app prunes
