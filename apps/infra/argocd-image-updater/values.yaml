@@ -60,7 +60,7 @@ extraObjects:
         method: git:secret:argocd/ssh-git-creds
         gitConfig:
           repository: git@github.com:mysweetpea/mysweetpea-homelab.git
-          branch: main
+          branch: experimental
       applicationRefs:
         - namePattern: n8n
           writeBackConfig:

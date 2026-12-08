@@ -13,7 +13,7 @@ metadata:
     argocd-image-updater.argoproj.io/authentik.helm.image-spec: authentik.image
     argocd-image-updater.argoproj.io/write-back-method: git
     argocd-image-updater.argoproj.io/git.repository: git@github.com:mysweetpea/mysweetpea-homelab.git
-    argocd-image-updater.argoproj.io/git.branch: main
+    argocd-image-updater.argoproj.io/git.branch: experimental
     argocd-image-updater.argoproj.io/write-back-target: helmvalues:apps/dmz/authentik/values.yaml
 spec:
   project: default
@@ -28,10 +28,10 @@ spec:
       valueFiles:
       - $values/apps/dmz/authentik/values.yaml
   - repoURL: https://github.com/mysweetpea/mysweetpea-homelab.git
-    targetRevision: HEAD
+    targetRevision: experimental
     ref: values
   - repoURL: https://github.com/mysweetpea/mysweetpea-homelab.git
-    targetRevision: HEAD
+    targetRevision: experimental
     path: apps/dmz/authentik/manifests
   syncPolicy:
     automated:

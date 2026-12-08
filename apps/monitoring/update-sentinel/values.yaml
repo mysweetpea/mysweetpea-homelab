@@ -756,9 +756,9 @@ configMaps:
 
         def ensure_repo():
             if (REPO_DIR / ".git").is_dir():
-                sh(["git", "-C", str(REPO_DIR), "fetch", "origin", "main", "--quiet"],
+                sh(["git", "-C", str(REPO_DIR), "fetch", "origin", "experimental", "--quiet"],
                    timeout=120, check=True)
-                sh(["git", "-C", str(REPO_DIR), "checkout", "--force", "origin/main",
+                sh(["git", "-C", str(REPO_DIR), "checkout", "--force", "origin/experimental",
                     "--quiet"], timeout=60, check=True)
             else:
                 REPO_DIR.parent.mkdir(parents=True, exist_ok=True)
@@ -1114,20 +1114,20 @@ configMaps:
                 return False
             msg = f"sentinel: rollback {alias} {new_version} -> {old_tag} (unhealthy past grace)"
             sh(["git", "-C", str(REPO_DIR), "commit", "-m", msg], timeout=30, check=True)
-            r = sh(["git", "-C", str(REPO_DIR), "push", "origin", "main"], timeout=90)
+            r = sh(["git", "-C", str(REPO_DIR), "push", "origin", "experimental"], timeout=90)
             if r.returncode != 0:
                 raise RuntimeError(f"push failed: {r.stderr[-300:]}")
             return True
 
 
         def git_log_scan(state, cr):
-            """Durable detection: scan origin/main git log for 'build: automatic update of <app>'
+            """Durable detection: scan origin/experimental git log for 'build: automatic update of <app>'
             commits since the cursor. Immune to recentUpdates per-pass eviction."""
             found = []
             if not (REPO_DIR / ".git").is_dir():
                 return found
             since = state.get("cursor")
-            args = ["git", "-C", str(REPO_DIR), "log", "origin/main", "--format=%H|%s|%cI", "-20"]
+            args = ["git", "-C", str(REPO_DIR), "log", "origin/experimental", "--format=%H|%s|%cI", "-20"]
             if since:
                 args += [f"--since={since}"]
             args += ["--"]
