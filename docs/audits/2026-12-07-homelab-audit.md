@@ -668,9 +668,9 @@ application-integrity audit.
 
 A full-system disaster-recovery exercise and a live-application restore
 have not been performed. A two-file/sample restore is not a complete DR
-proof. The scheduled 02:30 restic run was read back successfully; the first
-scheduled 06:30 watchdog run remains pending. The earlier manual watchdog
-alert was only a pre-schedule timing artifact.
+proof. The scheduled 02:30 restic run was read back successfully. The first
+scheduled 06:30 watchdog run was then observed at `20261208-063003`:
+`WATCHDOG ok (vps=2 pg=30 lh=33 target_free_kib=31566156)`.
 
 ### Release channels and GitOps ownership
 
@@ -785,24 +785,32 @@ is not part of the GitOps tree.
   user or consumed code, and a valid synthetic user returned HTTP 200 with
   `media_ok=true`. All synthetic users, codes, personas, and executions were
   removed.
+- The scheduled `20261208-063003` watchdog returned
+  `WATCHDOG ok (vps=2 pg=30 lh=33 target_free_kib=31566156)`.
+- A final sweep found all 53 ArgoCD applications Synced/Healthy, all 47 active
+  Kuma monitors up, 34 attached Longhorn volumes healthy, and no
+  non-Running/non-Completed pods. The unattached `syncthing-config-restore`
+  volume remains an ownership question, not a healthy production volume.
+- Cloudflare MCP remained enabled and connected with seven tools. Both
+  `https://mysweetpea.cc/` and
+  `https://experimental-site.mysweetpea.workers.dev` returned HTTP 200 from
+  the PC at this checkpoint.
 
 ### Open items after this addendum
 
 1. Complete a 72-hour normal-workload soak before any stable promotion.
-2. Observe the first scheduled 06:30 watchdog run. The 02:00 pg-backup and
-   02:30 restic completed, a targeted restore passed, and a manual post-run
-   watchdog returned ok. A `systemctl stop longhorn-nfs-shutdown-guard.service`
-   on worker-a also detached its real Longhorn NFS mount through the unit's
-   `ExecStop` path; the unit was started again and remains enabled on all nodes.
-3. Validate the NFS shutdown guard on the next planned reboot; do not treat
-   the current manual unmount/remount test as a substitute for a clean reboot.
-4. Perform a broader restore/DR drill and a fuller database/filesystem
+2. Validate the NFS shutdown guard on the next planned reboot; do not treat
+   the manual unmount/remount test, scheduled backups, or the observed
+   `systemctl stop` `ExecStop` path as a substitute for a clean reboot.
+3. Perform a broader restore/DR drill and a fuller database/filesystem
    consistency review. Root-cause the earlier master replica I/O timeout if
    it recurs.
-5. Enable ImageUpdater/sentinel only for a genuine experimental write lane;
+4. Enable ImageUpdater/sentinel only for a genuine experimental write lane;
    stable remains review-only.
-6. Public browser verification remains limited by Cloudflare Managed
-   Challenge. Origin-level health and workflow checks passed.
-7. HA work (control-plane, databases, stateless replicas, and storage) is
+5. Exercise the complete public browser redemption flow through Cloudflare.
+   The production root and experimental alias returned HTTP 200 from the PC
+   at this checkpoint, but the full interactive redemption flow has only
+   been proven at origin/workflow level.
+6. HA work (control-plane, databases, stateless replicas, and storage) is
    still required for higher availability; release channels alone do not
    provide it.
