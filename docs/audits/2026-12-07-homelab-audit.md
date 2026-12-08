@@ -816,3 +816,7 @@ is not part of the GitOps tree.
 6. HA work (control-plane, databases, stateless replicas, and storage) is
    still required for higher availability; release channels alone do not
    provide it.
+7. Rotate credentials exposed in diagnostic output. The VPS SSH key was
+   rotated; the n8n media admin token and PostgreSQL password also appeared
+   in tool output during debugging and need coordinated secret/credential
+   rotation. No secret values are recorded here.
