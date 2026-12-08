@@ -57,6 +57,11 @@ extraObjects:
     metadata:
       name: homelab-image-updater
       namespace: argocd
+      annotations:
+        # applicationRefs is a CRD list-map keyed by namePattern; a plain apply
+        # merges keyed items and never deletes removed apps. Replace makes the
+        # Git manifest authoritative for the cohort list.
+        argocd.argoproj.io/sync-options: Replace=true
     spec:
       writeBackConfig:
         method: git:secret:argocd/ssh-git-creds
