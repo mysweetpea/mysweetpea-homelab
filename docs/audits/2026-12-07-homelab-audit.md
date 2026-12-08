@@ -873,8 +873,10 @@ repository.
 
 The update lane was re-enabled in a deliberately narrow first cohort instead
 of a canary cluster: ImageUpdater and the sentinel write to `main` and the CR
-tracks only stateless apps (homepage, gotify, flaresolverr, docling,
-open-terminal, element-web). The planned one-week `DRY_RUN=1` burn-in was
+tracks only rollback-safe apps with no schema-migrating database (homepage,
+flaresolverr, docling, open-terminal, element-web). Gotify was removed from
+the cohort before enforcement because its 2 GiB volume holds a SQLite
+database, not a cache. The planned one-week `DRY_RUN=1` burn-in was
 skipped at the owner's direction on 2026-12-08, so the sentinel enforces
 immediately. The `experimental` branch was deleted the same day; open item 4
 above is superseded by this cohort model.
