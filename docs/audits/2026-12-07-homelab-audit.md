@@ -826,7 +826,8 @@ direct media/AIOStreams routes still return their expected 302/200 responses.
 
 ### Open items after this addendum
 
-1. Complete a 72-hour normal-workload soak before any stable promotion.
+1. Complete a 72-hour normal-workload soak before any production promotion to
+   `main`.
 2. Validate the NFS shutdown guard on the next planned reboot; do not treat
    the manual unmount/remount test, scheduled backups, or the observed
    `systemctl stop` `ExecStop` path as a substitute for a clean reboot.
@@ -834,7 +835,7 @@ direct media/AIOStreams routes still return their expected 302/200 responses.
    consistency review. Root-cause the earlier master replica I/O timeout if
    it recurs.
 4. Enable ImageUpdater/sentinel only for a genuine experimental write lane;
-   stable remains review-only.
+   `main` remains review-only.
 5. Exercise the complete public browser redemption flow through Cloudflare.
    PC checks intermittently receive Managed Challenge (production returned
    200 then 403; the experimental alias remained 200). The full interactive
@@ -846,3 +847,24 @@ direct media/AIOStreams routes still return their expected 302/200 responses.
    rotated; the n8n media admin token and PostgreSQL password also appeared
    in tool output during debugging and need coordinated secret/credential
    rotation. No secret values are recorded here.
+
+### Branch simplification (December 8 late)
+
+The separate `stable` branch was retired in both repositories. References to
+it above are historical; the current release model is `main` for production
+and `experimental` for preview/canary work.
+
+- Website: Cloudflare Builds targets `main` for production, and its
+  non-production trigger excludes `main`. The production config retains
+  `preview_urls: true`; the Worker's public `workers.dev` production route
+  remains disabled and Version URLs remain enabled. Production build
+  `6eb018cb-e195-429e-ae93-a3449722117f` and experimental build
+  `86cfddf2-f319-4ebd-8d24-0a85f9d645b8` succeeded. Apex, `www`, and the
+  experimental alias all returned HTTP 200 after the cutover.
+- Homelab: `bootstrap/root-application.yaml` and all 60 live Git source
+  references now use `main`; experimental manifests remain on
+  `experimental`. After the cutover, all 53 ArgoCD Applications were
+  Synced/Healthy. The `stable` branch was then deleted from both repositories.
+
+The current operational procedure is `docs/release-channels.md` in each
+repository.
