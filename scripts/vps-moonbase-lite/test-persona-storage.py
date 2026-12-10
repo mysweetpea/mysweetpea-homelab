@@ -81,4 +81,35 @@ m._aios_config_request = boom
 ok, msg = m._aios_persona_op("komal", "Komal", remove=False)
 assert ok is False and "config api failed" in str(msg), (ok, msg)
 print("ok  outage: a down config API reports failure and the stored PIN survives")
+
+# --- the tag signing key must survive being deployed after the service ------
+missing = os.path.join(os.path.dirname(m.DATA_DIR), "tag-missing.key")
+m._TAG_KEY_PATH = missing
+m._TAG_KEY = None
+assert m._tag_signing_key() == "", "a missing tag.key must yield no key"
+with open(missing, "w", encoding="utf-8") as fh:
+    fh.write("secret-key\n")
+assert m._tag_signing_key() == "secret-key", \
+    "a tag.key that appears later must be picked up — the miss was cached"
+print("ok  tag key: a miss is not cached, so a late deploy needs no restart")
+
+# --- an outage must not turn every request into an upstream retry -----------
+calls = {"n": 0}
+
+
+def down(*_a, **_k):
+    calls["n"] += 1
+    raise RuntimeError("aio down")
+
+
+m._service_token_get = lambda: "tok"
+m._http_get_json = down
+m._persona_dir.update(ts=0.0, fail_ts=0.0, primary="", map={})
+m.persona_directory()
+first = calls["n"]
+for _ in range(5):
+    m.persona_directory()
+assert calls["n"] == first, "a failed directory refresh re-hit upstream on every request"
+assert not m._persona_dir["primary"], "a failed refresh must fail closed"
+print("ok  directory: a failed refresh backs off instead of hammering AIOStreams")
 print("PASS persona storage")
