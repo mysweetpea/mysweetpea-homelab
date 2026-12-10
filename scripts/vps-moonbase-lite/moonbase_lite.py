@@ -976,14 +976,8 @@ def remove_avatar(slug: str) -> None:
 # --------------------------------------------------------------------------
 # AIOStreams config API: personas
 # --------------------------------------------------------------------------
-def pins_lookup(pid):
-    """Read a stored persona PIN back out of pins.json (0600).
-
-    The dashboard's "generate pin" button calls Provision on every visit, so
-    the shim must be able to hand back the PIN it already issued - otherwise
-    the second visit reports pin:None and the member is locked out of a
-    persona that still requires that PIN.
-    """
+def pins_record(pid):
+    """The pins.json record for a persona: {name, pin} or None."""
     try:
         pins = _read_json(os.path.join(DATA_DIR, "pins.json"), {})
         rec = pins.get(pid) if isinstance(pins, dict) else None
@@ -993,9 +987,20 @@ def pins_lookup(pid):
             k = str(pid or "").strip().lower()
             rec = next((v for v in pins.values() if isinstance(v, dict) and
                         str(v.get("name") or "").strip().lower() == k), None)
-        return (rec or {}).get("pin") if isinstance(rec, dict) else None
+        return rec if isinstance(rec, dict) else None
     except Exception:
         return None
+
+
+def pins_lookup(pid):
+    """Read a stored persona PIN back out of pins.json (0600).
+
+    The dashboard's "generate pin" button calls Provision on every visit, so
+    the shim must be able to hand back the PIN it already issued - otherwise
+    the second visit reports pin:None and the member is locked out of a
+    persona that still requires that PIN.
+    """
+    return (pins_record(pid) or {}).get("pin")
 
 
 def pins_file_ok():
@@ -1128,6 +1133,25 @@ def _aios_user_data(data):
     return user_data
 
 
+def _persona_list(user_data):
+    """Where THIS AIOStreams version keeps personas.
+
+    v2.38 and earlier: userData.jellyfin.personas
+    v2.39 and later:   userData.profiles — a TOP-LEVEL list. `lock` is still
+                       the plaintext PIN on write; the server bcrypt-hashes it.
+
+    A PUT that writes a key the running version does not own answers 200 and
+    then silently drops it. That is exactly how a version bump became "the PIN
+    card keeps showing a PIN that never works" (2026-12-10): the shim could not
+    see any personas, so it minted a fresh PIN on every load, overwrote
+    pins.json with it, and the server ignored the write. Read both keys, write
+    back to whichever one this version actually owns.
+    """
+    if isinstance(user_data.get("profiles"), list):
+        return user_data["profiles"]
+    return user_data.setdefault("jellyfin", {}).setdefault("personas", [])
+
+
 def aios_persona_op(pid: str, name: str, remove: bool, _valid_pin: str = None, rename: bool = False):
     # Whole GET->modify->PUT is a transaction: concurrent provisioning must not
     # drop personas or unrelated config changes.
@@ -1139,8 +1163,7 @@ def _aios_persona_op(pid: str, name: str, remove: bool, _valid_pin: str = None, 
     """Add, rename or remove a persona in the AIOStreams user config. -> (ok, dict)"""
     try:
         user_data = _aios_user_data(_aios_config_request("GET"))
-        jf = user_data.setdefault("jellyfin", {})
-        personas = jf.setdefault("personas", [])
+        personas = _persona_list(user_data)
         if not isinstance(personas, list):
             return False, "personas not a list"
         existing = next((p for p in personas if isinstance(p, dict) and p.get("id") == pid), None)
@@ -1194,7 +1217,10 @@ def _aios_persona_op(pid: str, name: str, remove: bool, _valid_pin: str = None, 
             else:
                 if rename:
                     return False, "persona not found"
-                pin = _valid_pin or "".join(secrets.choice("0123456789") for _ in range(6))
+                # A schema change that hides the persona list must never rotate a
+                # PIN the household already wrote down: reuse the durable one.
+                pin = _valid_pin or pins_lookup(pid) or "".join(
+                    secrets.choice("0123456789") for _ in range(6))
                 entry_name = (name or "").strip()[:32] or pid
                 # Never create a duplicate label: the second member would be
                 # unresolvable at sign-in. Fall back to the unique username.
@@ -1940,6 +1966,18 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, {"success": True, "skipped": "tier", "tier": tier})
             return
         ok, result = aios_persona_op(pid, name, remove, pin or None, bool(body.get("rename")))
+        if not ok and not remove:
+            # An AIOStreams update recreates the container, so the config API is
+            # unreachable for a few seconds. The persona and its PIN outlive the
+            # update in pins.json, so keep the address + PIN on the card instead
+            # of showing members an error page.
+            rec = pins_record(pid)
+            if rec and rec.get("pin"):
+                print("provision: config api unavailable (%s); serving stored pin for %s"
+                      % (result, pid), flush=True)
+                self._send(200, {"success": True, "persona": pid, "pin": rec["pin"],
+                                 "name": rec.get("name") or name, "stale": True})
+                return
         if ok and isinstance(result, dict):
             if remove:
                 pins_update(pid, None, None)
