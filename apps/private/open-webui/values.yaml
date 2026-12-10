@@ -21,6 +21,11 @@ defaultPodOptions:
 
 controllers:
   main:
+    # RWO Longhorn claim on a single replica: RollingUpdate creates the new pod
+    # first and it cannot attach the volume until the old one releases it — the
+    # new pod then waits forever on multi-attach and the app is down. Recreate
+    # is the only safe strategy here (same reason immich sets it).
+    strategy: Recreate
     containers:
       main:
         image:
@@ -84,10 +89,13 @@ controllers:
         - secretRef:
             name: open-webui-integrations
         # ── envFrom injected key fills TOOL_SERVER_CONNECTIONS bearer slot ──
-        # ⚠️ Probes REMOVED (Session 39): v0.11.0 bug — probe traffic deadlocks the
-        # event loop ~60s after startup (liveness fails → kubelet SIGKILLs, exit 137).
-        # Verified with 6 test pods: no probes = stable 4min+; probes = death at ~110s.
-        # Monitored externally by Uptime Kuma (monitor #9).
+        # ⚠️ READINESS ONLY — no liveness, no startup probe.
+        # The v0.11.0 deadlock (probe traffic froze the event loop ~60s after
+        # start, liveness SIGKILLed it, exit 137) was fixed by v0.13.x; /health
+        # is cheap and the readiness gate is what keeps members off a pod that
+        # is still booting. A genuinely hung backend is NOT auto-restarted —
+        # Uptime Kuma (monitor #9) pages instead. Re-add liveness only after
+        # re-testing that hang class against whatever image is pinned.
         probes:
           readiness:
             custom: true

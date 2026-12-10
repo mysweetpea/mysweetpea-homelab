@@ -121,6 +121,23 @@ def _write_json(path, data):
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(data, fh, ensure_ascii=False, separators=(",", ":"))
+    # _read_json returns a default for BOTH "missing" and "unreadable", so a
+    # transient read error makes load_user() hand back an empty doc and the next
+    # save would os.replace the real one away. Keep the unparseable file beside
+    # it instead of destroying it. ponytail: the member's settings still reset
+    # for that write; full recovery would mean refusing the write and needing
+    # every caller to handle it — upgrade path is a strict loader + 5xx.
+    if os.path.exists(path):
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                json.load(fh)
+        except Exception:
+            bak = "%s.corrupt-%d" % (path, int(time.time()))
+            try:
+                os.replace(path, bak)
+                print("WARN refusing to overwrite unparseable %s -> %s" % (path, bak), flush=True)
+            except Exception as exc:
+                raise RuntimeError("refusing to overwrite unparseable %s: %s" % (path, exc))
     os.replace(tmp, path)
 
 
@@ -1004,12 +1021,18 @@ def pins_lookup(pid):
 
 
 def pins_file_ok():
-    """True when pins.json parsed successfully (distinguishes 'no entry' from
-    'could not read'). Self-heal must never rotate a valid PIN on a transient
-    read/permission failure."""
+    """True when the PIN record is safe to act on.
+
+    A MISSING file means 'nothing recorded yet' — nothing to lose, so self-heal
+    must proceed (fresh deploy over personas that already exist in AIOStreams).
+    Only an existing-but-unreadable file blocks the write; that is the case
+    where rotating would destroy a PIN someone wrote down.
+    """
+    path = os.path.join(DATA_DIR, "pins.json")
+    if not os.path.exists(path):
+        return True
     try:
-        pins = _read_json(os.path.join(DATA_DIR, "pins.json"), None)
-        return isinstance(pins, dict)
+        return isinstance(_read_json(path, None), dict)
     except Exception:
         return False
 
