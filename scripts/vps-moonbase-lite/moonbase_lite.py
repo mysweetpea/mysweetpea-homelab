@@ -292,7 +292,7 @@ def whoami(auth_header: str):
 # --------------------------------------------------------------------------
 # persona directory: uid -> persona display name, primary uid, admin detection
 # --------------------------------------------------------------------------
-_persona_dir = {"ts": 0.0, "map": {}, "primary": ""}
+_persona_dir = {"ts": 0.0, "fail_ts": 0.0, "map": {}, "primary": ""}
 _service_token = {"ts": 0.0, "tok": ""}
 _pin_fails = {}
 
@@ -324,10 +324,16 @@ def persona_directory(force=False):
     now = time.time()
     if not force and now - _persona_dir["ts"] < 300 and _persona_dir["primary"]:
         return _persona_dir
+    # A failed refresh leaves primary=None, so the guard above never
+    # short-circuits — without this backoff EVERY request during an AIOStreams
+    # outage re-hits /Users and /Users/Me. Stay failed-closed, retry in 30s.
+    if not force and not _persona_dir["primary"] and now - _persona_dir["fail_ts"] < 30:
+        return _persona_dir
     try:
         tok = _service_token_get()
         if not tok:
             _persona_dir["primary"] = None  # fail closed: no stale admin
+            _persona_dir["fail_ts"] = now
             return _persona_dir
         auth = {"Authorization": 'MediaBrowser Token="%s"' % tok}
         base = CFG["aios_url"].rstrip("/")
@@ -344,6 +350,7 @@ def persona_directory(force=False):
         # Names may stay cached for display, but a failed refresh must not
         # retain admin privileges: fail closed until a fresh snapshot succeeds.
         _persona_dir["primary"] = None
+        _persona_dir["fail_ts"] = now
         print("persona directory refresh failed: %s" % exc, flush=True)
     return _persona_dir
 
@@ -679,7 +686,9 @@ def _tag_signing_key():
             with open(_TAG_KEY_PATH, "r", encoding="utf-8") as fh:
                 _TAG_KEY = fh.read().strip()
         except OSError:
-            _TAG_KEY = ""
+            # Do NOT cache the miss: tag.key is deployed after the service in a
+            # rebuild, and caching "" made every poster tag-less until a restart.
+            return ""
     return _TAG_KEY
 
 
@@ -1709,7 +1718,10 @@ class Handler(BaseHTTPRequestHandler):
             doc = {"schemaVersion": SCHEMA_VERSION}
             for scope in SCOPES:
                 doc[scope] = {}
-            save_user(uid, doc)
+            # Same lock as every other settings write: an unguarded reset can
+            # land between a concurrent POST's load and save and lose it.
+            with _settings_lock:
+                save_user(uid, doc)
             broadcast({"type": "settingsUpdated", "userId": uid, "scopes": list(SCOPES)})
             self._send(200, {"success": True})
             return
@@ -1972,6 +1984,12 @@ class Handler(BaseHTTPRequestHandler):
             self._send(403, {"error": "admin token required"})
             return
         body = self._read_body()
+        # _provision runs OUTSIDE the _dispatch try/except, so a non-object JSON
+        # body raised AttributeError here and dropped the connection instead of
+        # answering.
+        if not isinstance(body, dict):
+            self._send(400, {"error": "body must be a JSON object"})
+            return
         username = str(body.get("username") or "").strip().lower()
         name = str(body.get("name") or username).strip()
         remove = bool(body.get("remove"))
