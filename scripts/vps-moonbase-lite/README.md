@@ -30,14 +30,22 @@ sudo -S -p '' systemctl restart moonbase-lite   # after defaults.json change (no
 Data: `/opt/moonbase-lite/data/{defaults.json,users/,themes/,messages.json,notifications/,mdblist-cache.json}`
 
 ## Family personas (rollout)
-Personas live in the AIOStreams user config under `jellyfin.personas`
-(`{id, name, avatar?, history, hidden?, address?, lock}` — `lock` IS the PIN,
-6+ digits; `address` = own sign-in code for hidden users: `/jellyfin/p/<address>`).
-Add via the dashboard **Users** tab, or by merging into `config.jellyfin.personas`
-through `PUT /api/v1/user`. Instance setting `jellyfin.pinSignIn=true` is already
-enabled, so members sign in with their name + PIN (5 wrong tries = 15 min lockout);
-PINs must be 6+ digits. Vendor note: pin-only sign-in on a *public* instance leans
-on the unguessable config/address URLs — keep PINs long.
+Personas live in the AIOStreams user config — **`profiles` at the top level on
+v2.39+**, `jellyfin.personas` on v2.38 and earlier (`{id, name, avatar?,
+history, hidden?, address?, lock}` — `lock` IS the PIN, 6+ digits; the server
+bcrypt-hashes it on write, so the plaintext only ever lives in `pins.json`).
+`_persona_list()` reads both keys and writes back the one the running server
+owns, because a PUT at the wrong key answers 200 and is silently dropped — that
+is how the v2.39 bump made the dashboard mint a fresh PIN on every page load.
+Instance setting `jellyfin.pinSignIn=true` is enabled, so members sign in with
+their name + PIN (5 wrong tries = 15 min lockout); PINs must be 6+ digits.
+Vendor note: pin-only sign-in on a *public* instance leans on the unguessable
+config/address URLs — keep PINs long.
+
+**`pins.json` is the durable record and must never be rotated by a schema
+change.** `aios_persona_op` reuses `pins_lookup(pid)` before minting, so a
+persona hidden by a future version is re-created with the PIN the household
+already wrote down. `test-persona-storage.py` guards both rules.
 
 ## Known v1 limits
 - Admin checks (PushDefaults, Admin/Themes) are best-effort: treat any valid
