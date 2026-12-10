@@ -1,3 +1,24 @@
+# Pod-level defaults for the controller.
+#
+# ⚠️ NODE-FAILOVER (2026-12-10): Kubernetes gives every pod a default 300s
+# toleration for node.kubernetes.io/{not-ready,unreachable}. That means when a
+# worker node dies or reboots, the pod is NOT rescheduled for 5 minutes — the
+# replica just sits on the dead node. Measured 2026-12-07: k3s-worker-b rebooted
+# at 23:15Z, this pod hung in limbo, Cloudflare served 503 to members until
+# 23:21Z (6 minutes dark) even though the Longhorn volume has a second replica
+# on k3s-master that could have served it. Shortening the toleration to 60s
+# caps the dead window at ~60s eviction + ~40s attach + ~30s boot.
+defaultPodOptions:
+  tolerations:
+    - key: node.kubernetes.io/not-ready
+      operator: Exists
+      effect: NoExecute
+      tolerationSeconds: 60
+    - key: node.kubernetes.io/unreachable
+      operator: Exists
+      effect: NoExecute
+      tolerationSeconds: 60
+
 controllers:
   main:
     containers:
