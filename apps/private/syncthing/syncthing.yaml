@@ -18,6 +18,7 @@ metadata:
   namespace: private
 spec:
   storageClassName: longhorn
+  volumeName: pvc-syncthingconfig-restored   # pinned to the restored pre-2026-12-08 config volume (device identity + folders)
   accessModes: [ReadWriteOnce]
   resources:
     requests:
