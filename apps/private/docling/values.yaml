@@ -20,8 +20,10 @@ controllers:
           DOCLING_SERVE_MAX_SYNC_WAIT: "600"
           # Persist downloaded HF models across pod restarts (was re-downloading every boot)
           DOCLING_SERVE_ARTIFACTS_PATH: "/models"
-          # Guards for the CPU-only pod
-          DOCLING_SERVE_MAX_FILE_SIZE: "52428800"
+          # Guards for the CPU-only pod. 100 MiB = Cloudflare's request-body ceiling,
+          # so no upload Open WebUI can accept is ever rejected here.
+          # (50 MiB blocked a member's 69 MB scanned PDF)
+          DOCLING_SERVE_MAX_FILE_SIZE: "104857600"
           DOCLING_SERVE_MAX_NUM_PAGES: "300"
           DOCLING_SERVE_CUSTOM_PICTURE_DESCRIPTION_PRESETS: '{"mysweetpea_moondream":{"kind":"picture_description_vlm_engine","model_spec":{"name":"moondream","default_repo_id":"moondream","prompt":"Describe this image in a few sentences.","response_format":"plaintext","supported_engines":["api_ollama"],"api_overrides":{"api_ollama":{"params":{"model":"moondream","max_tokens":200}}}},"engine_options":{"engine_type":"api_ollama","url":"http://ollama.dmz.svc.cluster.local:11434/v1/chat/completions","params":{"model":"moondream"}},"prompt":"Describe this image in a few sentences.","generation_config":{"max_new_tokens":200,"do_sample":false}}}'
         resources:
