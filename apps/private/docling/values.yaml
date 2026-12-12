@@ -31,7 +31,9 @@ controllers:
             cpu: 250m
             memory: 1Gi
           limits:
-            cpu: "2"
+            # 2 cores took ~28 min to OCR a 28-page 600-dpi scan. 4 cores on an
+            # 8-core node (only ~3 cores of requests there) cuts the wall time.
+            cpu: "4"
             # 4Gi OOMKilled on a 28-page 69MB scanned PDF (RapidOCR rasterization).
             # 8Gi chosen for worker-b's 23.8GiB node with ~15GiB unrequested.
             memory: 8Gi
