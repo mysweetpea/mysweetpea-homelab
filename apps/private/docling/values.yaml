@@ -32,7 +32,9 @@ controllers:
             memory: 1Gi
           limits:
             cpu: "2"
-            memory: 4Gi
+            # 4Gi OOMKilled on a 28-page 69MB scanned PDF (RapidOCR rasterization).
+            # 8Gi chosen for worker-b's 23.8GiB node with ~15GiB unrequested.
+            memory: 8Gi
         probes:
           readiness:
             custom: true
