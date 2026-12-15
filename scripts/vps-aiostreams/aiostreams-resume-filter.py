@@ -19,6 +19,8 @@ import os
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import aios_enrich
+
 UPSTREAM = ("127.0.0.1", 3000)
 PORT = int(os.environ.get("PORT", "3005"))
 HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
@@ -43,21 +45,30 @@ def _dedupe(items):
     return out
 
 
-def _filter(data):
-    """Resume payload -> deduped payload. Returns (bytes, changed)."""
+def _filter(data, path="", auth=""):
+    """Resume payload -> deduped + hydrated payload. Returns (bytes, changed)."""
     try:
         j = json.loads(data)
     except Exception:
         return data, False
     if not (isinstance(j, dict) and isinstance(j.get("Items"), list) and j["Items"]):
         return data, False
+    changed = False
     try:
         items = _dedupe(j["Items"])
-        if len(items) == len(j["Items"]):
-            return data, False
-        j["Items"] = items
+        if len(items) != len(j["Items"]):
+            j["Items"] = items
+            changed = True
         # Keep the upstream TotalRecordCount: the dedupe is page-local, and
         # presenting the shortened page length as the total hides later series.
+    except Exception:
+        pass
+    # List payloads omit Overview/Genres/ratings; merge them back for the row.
+    if aios_enrich.hydrate_list(j, path, auth):
+        changed = True
+    if not changed:
+        return data, False
+    try:
         return json.dumps(j, ensure_ascii=False, separators=(",", ":")).encode(), True
     except Exception:
         return data, False
@@ -78,7 +89,8 @@ class Handler(BaseHTTPRequestHandler):
             data = resp.read()
             conn.close()
             if resp.status == 200:
-                data, changed = _filter(data)
+                data, changed = _filter(
+                    data, self.path, self.headers.get("Authorization", ""))
                 if changed:
                     sys.stderr.write("resume-filter: deduped %s\n" % self.path.split("?")[0])
             self.send_response(resp.status)

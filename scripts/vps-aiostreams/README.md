@@ -931,3 +931,29 @@ Moonfin maps 401 (or any "disabled" body) to `isQcDisabled` and calls
 `_selectPassword()` on first load (`lib/ui/screens/auth/login_screen.dart`), so
 the login lands on username + password. The "Quick Connect" tab still exists in
 the client (only a client patch removes it); tapping it now says it is disabled.
+
+### TV list metadata, Genres= filter, Tizen subtitle default (2026-12-15)
+
+Member report from the Samsung TV (Tizen 4.0): tiny titles/episodes, missing
+descriptions, wrong subtitle track, genre cards all the same, no Favorites tab.
+
+- **aios_enrich.py** (NEW, deploy to /usr/local/bin next to the filters): AIOStreams
+  list endpoints omit Overview/Genres/RunTimeTicks/ratings/PremiereDate even when
+  `Fields=` asks; only `/Items?Ids=` (and GenreIds/detail) are rich. The helper
+  batches ids to `/Items?Ids=` (6h cache) and merges the requested fields back.
+  Wired into pi-filter `_filter()` and resume-filter `_filter()`.
+- **nginx**: added `location ~* "^/jellyfin/(?:[^/]+/){0,2}Items$"` -> pi-filter.
+  Uppercase `/Items` list queries (home rows, media bar, genre sample) previously
+  fell through to `location /` -> :3000.
+- **pi-filter**: answers `/Items?Genres=` via `/Genres` name->id + `GenreIds=`
+  (single name = paged passthrough; multi = 8 per genre merged/tagged, 10-min
+  cache), because AIOStreams ignores the Genres param (all genres got the same
+  alphabetical catalog = same genre thumbnail).
+- **pi-filter**: on Tizen `/PlaybackInfo`, repoints `DefaultSubtitleStreamIndex`
+  to the best non-forced English TEXT track (AIOStreams was marking PGS or a
+  forced subrip default; Tizen cannot map PGS and forced subs show only signs).
+- **moonbase_lite.py**: `SCOPE_PINS['tv']` = navbarPosition top, topNavbarStyle
+  tabline, homeRowsStyle carousel, homeRowInfoOverlay true, showSyncPlayButton
+  false (TV-native layout; the phone v2 push was the 22px-title regression).
+  GET `/Moonfin/Settings` now merges PINS + SCOPE_PINS into each scope because the
+  Smart-TV auto-pull resolves the raw envelope itself (Resolved was manual Load).
