@@ -2325,6 +2325,15 @@ class Handler(BaseHTTPRequestHandler):
             tv_secs = _tv_home_sections(doc, row_server)
             if tv_secs:
                 doc["tv"]["homeSections"] = tv_secs
+                # Also give the device scopes the sections layout. A device whose
+                # sync profile was switched to Mobile/Desktop (Settings -> Sync
+                # profile) would otherwise resolve Home from that scope's
+                # homeRowOrder, which cannot name plugin rows (they come back as
+                # "none"), so the custom rows silently vanish on that device.
+                # homeRowsFromProfile() takes homeSections first when present.
+                for _sc in ("mobile", "desktop"):
+                    if not isinstance((doc.get(_sc) or {}).get("homeSections"), list) or not doc[_sc]["homeSections"]:
+                        doc[_sc]["homeSections"] = tv_secs
             self._send(200, doc)
             return
 
@@ -2386,9 +2395,10 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(400, {"error": "profile must be an object"})
                 return
             try:
-                print("PROFILE PUSH scope=%s genres=%r navpos=%r fav=%r keys=%d"
+                print("PROFILE PUSH scope=%s genres=%r navpos=%r fav=%r keys=%d %s"
                       % (scope, flat.get("showGenresButton"), flat.get("navbarPosition"),
-                         flat.get("showFavoritesButton"), len(flat)), flush=True)
+                         flat.get("showFavoritesButton"), len(flat),
+                         ",".join(sorted(flat.keys())[:12])), flush=True)
             except Exception:
                 pass
             with _settings_lock:
