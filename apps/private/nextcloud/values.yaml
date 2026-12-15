@@ -151,24 +151,33 @@ nextcloud:
       use OCP\WorkflowEngine\IManager;
       $manager = Server::get(Manager::class);
       $scope = new ScopeContext(IManager::SCOPE_ADMIN);
-      $name = 'MySweetPea: default folders/files read-only for members';
-      $checks = [
+      function mspUpsertFlow($manager, $scope, string $name, array $checks): void {
+          $args = [$name, $checks, json_encode(['permissions' => 1], JSON_THROW_ON_ERROR), $scope, File::class, []];
+          $existing = array_values(array_filter(
+              $manager->getOperations(Operation::class, $scope),
+              fn (array $operation): bool => $operation['name'] === $name
+          ));
+          if ($existing) {
+              $manager->updateOperation($existing[0]['id'], ...$args);
+              echo 'flow updated id=' . $existing[0]['id'] . ' ' . $name . PHP_EOL;
+          } else {
+              $created = $manager->addOperation(Operation::class, ...$args);
+              echo 'flow created id=' . $created['id'] . ' ' . $name . PHP_EOL;
+          }
+      }
+      mspUpsertFlow($manager, $scope, 'MySweetPea: default folders/files read-only for members', [
           ['class' => OCA\WorkflowEngine\Check\UserGroupMembership::class, 'operator' => '!is', 'value' => 'admin'],
           ['class' => OCA\WorkflowEngine\Check\FileName::class, 'operator' => 'matches', 'value' => '/^(?:README\.md|README\.txt|Immich Media)$/i'],
           ['class' => OCA\WorkflowEngine\Check\RequestURL::class, 'operator' => 'matches', 'value' => '~/remote\.php/dav/files/[^/]+/(?:.*/)?(?:README\.md|README\.txt|Immich(?:%20| |\+)Media)/?$~i'],
-      ];
-      $args = [$name, $checks, json_encode(['permissions' => 1], JSON_THROW_ON_ERROR), $scope, File::class, []];
-      $existing = array_values(array_filter(
-          $manager->getOperations(Operation::class, $scope),
-          fn (array $operation): bool => $operation['name'] === $name
-      ));
-      if ($existing) {
-          $manager->updateOperation($existing[0]['id'], ...$args);
-          echo 'defaults flow updated id=' . $existing[0]['id'] . PHP_EOL;
-      } else {
-          $created = $manager->addOperation(Operation::class, ...$args);
-          echo 'defaults flow created id=' . $created['id'] . PHP_EOL;
-      }
+      ]);
+      // Closes the chunked-upload MOVE bypass (upload a chunk, then MOVE it onto
+      // README.md). README names only: uploads inside Immich Media are the member
+      // photo workflow and must keep working.
+      mspUpsertFlow($manager, $scope, 'MySweetPea: chunked uploads cannot write README files for members', [
+          ['class' => OCA\WorkflowEngine\Check\UserGroupMembership::class, 'operator' => '!is', 'value' => 'admin'],
+          ['class' => OCA\WorkflowEngine\Check\FileName::class, 'operator' => 'matches', 'value' => '/^(?:README\.md|README\.txt)$/i'],
+          ['class' => OCA\WorkflowEngine\Check\RequestURL::class, 'operator' => 'matches', 'value' => '~/remote\.php/dav/uploads/~i'],
+      ]);
       PHP
         chown www-data:www-data /tmp/msp-defaults-flow.php
         php /tmp/msp-defaults-flow.php
