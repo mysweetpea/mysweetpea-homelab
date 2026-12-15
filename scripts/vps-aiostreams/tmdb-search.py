@@ -83,10 +83,12 @@ SERVICES = [
 ]
 
 CATALOG_DEFS = {}   # (stremio_type, catalog_id) -> (provider_id, region)
-# 16:9 brand tiles served by the VPS nginx (/var/www/aiostreams/logos/). aios
+# 2:3 brand tiles served by the VPS nginx (/var/www/aiostreams/logos/). aios
 # maps catalog.poster -> view ImageTags.Primary, which is what puts the logo
 # on the My Media row.
 LOGO_BASE = "https://aiostreams.mysweetpea.cc/logos/"
+# Bump when the tile art changes so clients (which cache images by URL) refetch.
+LOGO_VERSION = "?v=2"
 DEEP_CATALOGS = []
 for _k, _pid, _name, _region, _mv, _sh in SERVICES:
     for _kind, _suffix, _has in (("movie", "movies", _mv), ("series", "shows", _sh)):
@@ -98,7 +100,7 @@ for _k, _pid, _name, _region, _mv, _sh in SERVICES:
             "type": _kind, "id": _cid,
             "name": f"{_name} {'Movies' if _kind == 'movie' else 'Shows'}",
             "extra": [{"name": "skip"}],
-            "poster": f"{LOGO_BASE}{_k}.png",
+            "poster": f"{LOGO_BASE}{_k}.png{LOGO_VERSION}",
         })
 
 # ---------------------------------------------------------------------------

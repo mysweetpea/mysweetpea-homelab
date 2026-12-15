@@ -318,6 +318,37 @@ SCOPE_PINS = {
 }
 
 
+# Smart-TV matches a picked row's serverId against the server it is signed
+# into with plain string equality (utils/pickedRows.isActiveServerRow). The
+# TVs sign in at the short alias, while the layout written by Core stamps the
+# mount host on every plugin row, so the TV dropped all 18 playlist rows.
+# Pin the TV's view of the layout with plugin row serverIds rewritten to the
+# alias (derived from global/defaults on every read, so layout edits still
+# flow through).
+TV_ROW_SERVER = "https://moonfin.mysweetpea.cc"
+
+
+def _tv_alias_sections(sections):
+    if not isinstance(sections, list) or not sections:
+        return sections
+    out = []
+    for s in sections:
+        if isinstance(s, dict):
+            sid = s.get("serverId")
+            if isinstance(sid, str) and "aiostreams.mysweetpea.cc" in sid:
+                s = dict(s)
+                s["serverId"] = TV_ROW_SERVER
+        out.append(s)
+    return out
+
+
+def _tv_home_sections(doc: dict):
+    secs = (doc.get("global") or {}).get("homeSections")
+    if not isinstance(secs, list) or not secs:
+        secs = (load_defaults() or {}).get("homeSections")
+    return _tv_alias_sections(secs)
+
+
 def resolve_profile(uid: str, scope: str) -> dict:
     out: dict = {}
     merge_flat(out, load_defaults())
@@ -327,6 +358,8 @@ def resolve_profile(uid: str, scope: str) -> dict:
         merge_flat(out, doc.get(scope, {}))
     merge_flat(out, PINS)
     merge_flat(out, SCOPE_PINS.get(scope, {}))
+    if scope == "tv":
+        out["homeSections"] = _tv_alias_sections(out.get("homeSections"))
     return out
 
 
@@ -2153,6 +2186,9 @@ class Handler(BaseHTTPRequestHandler):
                 merge_flat(merged, PINS)
                 merge_flat(merged, SCOPE_PINS.get(sc, {}))
                 doc[sc] = merged
+            tv_secs = _tv_home_sections(doc)
+            if tv_secs:
+                doc["tv"]["homeSections"] = tv_secs
             self._send(200, doc)
             return
 
