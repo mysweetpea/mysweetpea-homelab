@@ -8,7 +8,9 @@ resources:
     memory: 256Mi
   limits:
     cpu: "2"
-    memory: 2Gi
+    # 4Gi: a 2Gi limit OOMKilled the container twice during the 12:52 UTC
+    # restart while the before-starting hook ran occ upgrade (exit 137).
+    memory: 4Gi
 nextcloud:
   host: cloud.mysweetpea.cc
   # ── Performance / previews ──
@@ -124,9 +126,10 @@ nextcloud:
       fi
       echo "==> mysweetpea: OIDC provider config OK"
       fi
-      # Long-lived sessions: 14d PHP session, 30d remember-me cookie (idempotent)
+      # Long-lived sessions: 14d PHP idle floor + 270d remember-me cookie
+      # (matches the 270d Authentik session; the refresh token rotates on use).
       php /var/www/html/occ config:system:set session_lifetime --value=1209600 >/dev/null
-      php /var/www/html/occ config:system:set remember_login_cookie_lifetime --value=7776000 >/dev/null
+      php /var/www/html/occ config:system:set remember_login_cookie_lifetime --value=23328000 >/dev/null
       # Needed for OIDC session revalidation and prompt revocation handling.
       php /var/www/html/occ config:system:set store_login_token --value=1 --type=integer >/dev/null
       # Memories 10.x reads this as a SYSTEM boolean, not an app-config value.
@@ -304,13 +307,16 @@ mariadb:
   enabled: false
 livenessProbe:
   enabled: true
-  initialDelaySeconds: 180
+  # The before-starting hook runs `occ upgrade`; a real upgrade took >6 min on
+  # the master HDD and the old 180+5x30s window killed it twice (restart loop).
+  # 600+10x30 = 15 min covers a slow upgrade without flapping on normal boots.
+  initialDelaySeconds: 600
   periodSeconds: 30
   timeoutSeconds: 10
-  failureThreshold: 5
+  failureThreshold: 10
 readinessProbe:
   enabled: true
-  initialDelaySeconds: 180
+  initialDelaySeconds: 300
   periodSeconds: 30
   timeoutSeconds: 10
   failureThreshold: 5

@@ -22,7 +22,7 @@ import sys
 NS = os.environ.get("NAMESPACE", "private")
 MEMBER_ID = re.compile(r"^term-[0-9a-f]{8}$")
 OWUI_DEPLOY = os.environ.get("OWUI_DEPLOY", "deploy/open-webui")
-IMAGE = os.environ.get("TERMINAL_IMAGE", "ghcr.io/open-webui/open-terminal:0.17.7")
+IMAGE = os.environ.get("TERMINAL_IMAGE", "ghcr.io/open-webui/open-terminal:0.19.3")
 SHARED_CONNECTION_ID = os.environ.get("SHARED_CONNECTION_ID", "term-1")
 DOC_LIBS = os.environ.get("DOC_LIBS", "reportlab python-pptx openpyxl python-docx")
 DRY = "--dry-run" in sys.argv

@@ -2072,6 +2072,22 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, {"enabled": False, "matched": False,
                              "episodes": {}, "seasons": {}})
             return
+        # Feature-off stubs for the Smart-TV extras (kill the 404 retry loops):
+        # WatchParty asks /Config before showing the party buttons; PosterBadges
+        # is read by Settings; the Seerr arr-calendar probes fire when a member
+        # opens a series page without a Seerr backend.
+        if method == "GET" and rel == "/WatchParty/Config":
+            self._send(200, {"enabled": False})
+            return
+        if method == "GET" and rel == "/PosterBadges/Items":
+            self._send(200, {"enabled": False, "version": "0", "items": {}})
+            return
+        if method == "GET" and rel in ("/Seerr/Sonarr/Calendar", "/Seerr/Radarr/Calendar"):
+            self._send(200, [])
+            return
+        if method == "GET" and rel in ("/Seerr/Api/settings/sonarr", "/Seerr/Api/settings/radarr"):
+            self._send(200, [])
+            return
 
         # ---- tmdb: next episode to air (needs tmdb.key or config tmdb_key) ---
         if method == "GET" and rel == "/Tmdb/NextEpisode":

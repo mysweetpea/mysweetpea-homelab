@@ -24,9 +24,13 @@ spec:
             - containerPort: 8000
           env:
             - name: WORKERS
-              value: "3"
+              value: "6"
+            - name: BROWSER_WORKERS
+              value: "2"
             - name: TIMEOUT_MS
               value: "25000"
+            - name: CACHE_TTL_S
+              value: "900"
           volumeMounts:
             - name: src
               mountPath: /app/loader

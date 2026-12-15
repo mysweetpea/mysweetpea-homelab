@@ -171,6 +171,9 @@ def lane_aiostreams():
         ok = code.strip() == "200"
     if ok:
         rotate_snapshots()
+        # Old AIOStreams images pile up after each pull/up (6.1G by Dec 15) and
+        # the root disk is 45G; drop the now-dangling previous image.
+        sh("docker image prune -f")
         notify(f"VPS: AIOStreams {cur} -> {latest}",
                f"Updated, healthy, public 200. Rollback snapshot: {snap}", 4)
         return f"AIOStreams updated {cur} -> {latest}"
