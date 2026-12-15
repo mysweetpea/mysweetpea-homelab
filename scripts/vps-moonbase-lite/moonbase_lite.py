@@ -226,6 +226,13 @@ SCOPE_PINS = {
         "homeRowsStyle": "carousel",
         "homeRowInfoOverlay": True,
         "showSyncPlayButton": False,
+        # All members are English speakers who want the anime sub experience:
+        # start on the title's original audio (AIOStreams flags the original
+        # track IsOriginal), fall back to English, subtitles English. Members
+        # can still switch to the English dub in the player's track menu.
+        "defaultAudioLanguage": "originallanguage",
+        "fallbackAudioLanguage": "eng",
+        "defaultSubtitleLanguage": "eng",
     },
     "mobile": {
         "navbarPosition": "bottom",
