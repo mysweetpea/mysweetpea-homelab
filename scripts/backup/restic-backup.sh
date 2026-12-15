@@ -233,7 +233,7 @@ restic unlock >/dev/null 2>&1 || true   # clear stale locks; repo-unreachable mu
 # monthly 2 bounds the repo at a handful of snapshots while still covering "deleted Monday,
 # noticed Friday". The old 7/4/6 kept month-old anchors that pinned ~2.4 GiB of dead blobs.
 if restic backup "$STAGE" --tag "$TAG" --exclude "*.log" >> "$LOG" 2>&1; then
-  restic forget --keep-daily 5 --keep-weekly 2 --keep-monthly 2 --prune >> "$LOG" 2>&1 || true
+  restic forget --group-by host --keep-daily 5 --keep-weekly 2 --keep-monthly 2 --prune >> "$LOG" 2>&1 || true
   echo "[$DATE] VPS backup OK" >> "$LOG"
   # Disk floor: the one thing that must not surprise us is a full VPS root disk.
   VPS_FREE_KB=$(ssh -o BatchMode=yes -o ConnectTimeout=10 "$VPS_USER" 'df --output=avail / | tail -1' 2>/dev/null | tr -d ' ' || true)
