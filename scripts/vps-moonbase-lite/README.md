@@ -325,3 +325,14 @@ approved and returns `true`. Errors: 404 unknown/expired, 403 no persona with
 approval) now shares `_qc_approver_name` and is idempotent on an already-approved
 record. E2E verified: Initiate → Authorize`true` → poll Authenticated → 
 AuthenticateWithQuickConnect minted Komal's session → `/Users/Me` 200.
+
+### TV audio default: original language + English (2026-12-15)
+
+`SCOPE_PINS['tv']` also sets `defaultAudioLanguage: "originallanguage"`,
+`fallbackAudioLanguage: "eng"` and `defaultSubtitleLanguage: "eng"` so every TV
+starts anime on the original (Japanese) audio track with English subtitles and
+falls back to English; members switch to the English dub from the player's
+audio menu. AIOStreams marks the original audio stream `IsOriginal`, which the
+TV's `selectPreferredAudioStream` ("originallanguage") and Moonfin-Core's
+`audio_track_logic.dart` both match. Delivered via the same GET `/Settings` +
+Resolved pin merge as the other TV pins.
