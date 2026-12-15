@@ -336,3 +336,28 @@ audio menu. AIOStreams marks the original audio stream `IsOriginal`, which the
 TV's `selectPreferredAudioStream` ("originallanguage") and Moonfin-Core's
 `audio_track_logic.dart` both match. Delivered via the same GET `/Settings` +
 Resolved pin merge as the other TV pins.
+
+### Fleet design pins per scope (2026-12-15)
+
+`SCOPE_PINS` now carries all three device scopes (merged after the user file
+and exposed through GET `/Settings`, so device pushes cannot undo them):
+
+- **tv** — Netflix-style home: `mediaBarMode: banner` (wide banner card across
+  the top, first row visible below — replaces the full-screen hero),
+  `homeRowsStyle: carousel`, `topNavbarStyle: tabline`, `posterSize: large`,
+  `homeRowInfoOverlay: true`; audio `originallanguage` + English fallback/subs.
+- **desktop** — AIOStreams-style: `navbarPosition: left` + `sidebarStyle:
+  classic` (collapsing labelled rail), `posterSize: extraLarge`,
+  `desktopUiScale: large`, `homeRowsStyle: v2`, `fullScreenRows: true`,
+  Obsidian glass theme, indigo 85% navbar / 80% media bar.
+- **mobile** — Netflix-style phone home: `navbarPosition: bottom` +
+  `bottomNavbarStyle: dock`, `homeRowsStyle: v2`, `mediaBarMode: moonfin`,
+  `posterSize: large`, `mergeContinueWatchingNextUp: true` (one Continue
+  Watching row), Obsidian glass.
+- **All three scopes**: `mediaPreviewMode: trailer` + `episodePreviewEnabled:
+  true`. AIOStreams does no HLS transcode (`/Videos/<id>/master.m3u8` → 501),
+  which is what Smart-TV and iOS card previews request; the item's
+  `RemoteTrailers` (YouTube, populated by AIOStreams from TMDB) play through the
+  client's trailer path instead. `/Videos/<id>/stream` is a 302 direct-play
+  redirect (Core desktop media previews can use it), so trailer mode is the one
+  preview that works on every platform.

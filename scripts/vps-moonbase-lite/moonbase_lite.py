@@ -219,6 +219,16 @@ PINS = {
 # bar (Home/Genres/Favorites/Libraries/Settings + Search) because the icon-only
 # top pill is tiny and pushes Favorites out of view. Watch Parties is hidden on
 # TV to keep the tab row short.
+# 2026-12-15 fleet design pass (owner direction):
+#   TV      Netflix-style home: the banner media bar (wide card across the top,
+#           rows visible below) instead of the full-screen hero everyone asked
+#           to shrink; hover/focus preview = trailer (media clips hit AIOStreams'
+#           501 master.m3u8 because it does no HLS transcode).
+#   Desktop AIOStreams-style: labelled left sidebar; larger home-row artwork
+#           (extraLarge); Obsidian glass; hover preview = trailer.
+#   Mobile  Netflix-style phone home: full-bleed billboard (moonfin bar ~55% of
+#           the screen), portrait poster rows, one merged Continue Watching row,
+#           bottom dock pill; preview = trailer (iOS uses master.m3u8 -> 501).
 SCOPE_PINS = {
     "tv": {
         "navbarPosition": "top",
@@ -226,6 +236,13 @@ SCOPE_PINS = {
         "homeRowsStyle": "carousel",
         "homeRowInfoOverlay": True,
         "showSyncPlayButton": False,
+        "posterSize": "large",
+        # Netflix-style home: wide banner card, first row visible underneath.
+        "mediaBarMode": "banner",
+        # Focus/hover preview plays the title's YouTube trailer; the media
+        # preview path (master.m3u8) is 501 on the AIOStreams mount.
+        "mediaPreviewMode": "trailer",
+        "episodePreviewEnabled": True,
         # All members are English speakers who want the anime sub experience:
         # start on the title's original audio (AIOStreams flags the original
         # track IsOriginal), fall back to English, subtitles English. Members
@@ -234,8 +251,39 @@ SCOPE_PINS = {
         "fallbackAudioLanguage": "eng",
         "defaultSubtitleLanguage": "eng",
     },
+    "desktop": {
+        # AIOStreams-style labelled sidebar instead of the icon-only top bar.
+        "navbarPosition": "left",
+        "sidebarStyle": "classic",
+        # Home-row artwork was too small on desktop scopes (owner report).
+        "posterSize": "extraLarge",
+        "desktopUiScale": "large",
+        "homeRowsStyle": "v2",
+        "fullScreenRows": True,
+        "visualTheme": "glass",
+        "customThemeId": "mysweetpea_obsidian",
+        # Focus/hover preview = the title's trailer; media clips are 501 here.
+        "mediaPreviewMode": "trailer",
+        "episodePreviewEnabled": True,
+        # Normalise stale desktop scopes back to the family look.
+        "mediaBarMode": "moonfin",
+        "mediaBarOpacity": 80,
+        "mediaBarIntervalMs": 12000,
+        "mediaBarSourceType": "recentlyReleased",
+        "mediaBarRowPeek": False,
+        "navbarOpacity": 85,
+        "navbarColor": "indigo",
+        "homeRowInfoOverlay": False,
+        "hideHomeMediaDescription": False,
+        "displayGenresRows": True,
+        "displayPlaylistsRows": True,
+        "displayRewatchRow": True,
+        "displayFavoritesRows": False,
+        "displaySinceYouWatchedRows": True,
+    },
     "mobile": {
         "navbarPosition": "bottom",
+        "bottomNavbarStyle": "dock",
         "showGenresButton": True,
         # 2.5.x has no "server" option for recommendationSystemSource (enum is
         # local|online), so the server pin is silently skipped and the Similar
@@ -243,6 +291,29 @@ SCOPE_PINS = {
         # Seerr/TMDb (both absent -> empty) and fall through to
         # /Items/{id}/Similar, which is the shim's v4 list. 2.7.x keeps "server".
         "recommendationSystemSource": "online",
+        # Netflix-style phone home: billboard hero (~55% of the screen),
+        # portrait poster rows, one merged Continue Watching row, bottom dock.
+        "homeRowsStyle": "v2",
+        "mediaBarMode": "moonfin",
+        "posterSize": "large",
+        "desktopUiScale": "large",
+        "mergeContinueWatchingNextUp": True,
+        "homeImageTypeContinueWatching": "thumb",
+        "homeRowInfoOverlay": False,
+        "visualTheme": "glass",
+        "customThemeId": "mysweetpea_obsidian",
+        # iOS preview uses HLS (master.m3u8 -> 501 on AIOStreams); trailers work.
+        "mediaPreviewMode": "trailer",
+        "episodePreviewEnabled": True,
+        "mediaBarOpacity": 80,
+        "mediaBarIntervalMs": 12000,
+        "navbarOpacity": 85,
+        "navbarColor": "indigo",
+        "displayGenresRows": True,
+        "displayPlaylistsRows": True,
+        "displayRewatchRow": True,
+        "displayFavoritesRows": False,
+        "displaySinceYouWatchedRows": True,
     },
 }
 
