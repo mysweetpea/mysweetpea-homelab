@@ -213,7 +213,20 @@ PINS = {
 # Phones get the bottom nav bar: the top pill is a horizontally scrolling row,
 # so on a narrow screen Genres/Favorites sit off-screen (owner report 2026-10-17).
 # Bottom bar fits Home/Search/Genres/Favorites/Settings inline (maxInline = 5).
+# TVs get the TV-native layout: carousel rows (66px focused title, 26px
+# episode name, overview panel) because the phone's v2 modern rows draw 22px
+# titles the Samsung TV member could not read at 10ft, and a labelled text tab
+# bar (Home/Genres/Favorites/Libraries/Settings + Search) because the icon-only
+# top pill is tiny and pushes Favorites out of view. Watch Parties is hidden on
+# TV to keep the tab row short.
 SCOPE_PINS = {
+    "tv": {
+        "navbarPosition": "top",
+        "topNavbarStyle": "tabline",
+        "homeRowsStyle": "carousel",
+        "homeRowInfoOverlay": True,
+        "showSyncPlayButton": False,
+    },
     "mobile": {
         "navbarPosition": "bottom",
         "showGenresButton": True,
@@ -312,6 +325,130 @@ def _service_token_get():
         tok = json.loads(resp.read().decode())["AccessToken"]
     _service_token.update(ts=time.time(), tok=tok)
     return tok
+
+
+# --------------------------------------------------------------------------
+# Quick Connect — TV sign-in without typing a PIN on a remote.
+# Flow: the TV POSTs Initiate and shows the Code; a signed-in device POSTs
+# Connect with that code; the TV polls Authenticate and gets a session.
+# Pending requests live in memory only, expire in 5 minutes and are single-use,
+# so a shim restart just invalidates them (nothing worth persisting).
+_QC = {}
+_QC_LOCK = threading.Lock()
+_QC_TTL = 600
+
+
+def _qc_purge():
+    now = time.time()
+    for k in [k for k, v in _QC.items() if v["exp"] < now]:
+        _QC.pop(k, None)
+
+
+def _qc_new():
+    with _QC_LOCK:
+        _qc_purge()
+        # ponytail: one pending request per server, not per Initiate. A household
+        # has one TV on the code screen; two would share a code. Split by device
+        # if that ever matters.
+        for s, v in _QC.items():
+            if not v.get("uid") and v["exp"] > time.time() + 60:
+                v["exp"] = time.time() + _QC_TTL
+                print("qc initiate REUSED secret=%s code=%s" % (s[:8], v["code"]), flush=True)
+                return s, v["code"]
+        taken = set(v["code"] for v in _QC.values())
+        code = None
+        for _ in range(50):
+            c = "%06d" % secrets.randbelow(1000000)
+            if c not in taken:
+                code = c
+                break
+        code = code or "%06d" % secrets.randbelow(1000000)
+        secret = secrets.token_hex(16)
+        _QC[secret] = {"code": code, "uid": None, "name": None,
+                       "exp": time.time() + _QC_TTL, "born": time.time()}
+        return secret, code
+
+
+def _qc_find(key):
+    """Look a pending request up by secret, or by the code the TV displays."""
+    if not key:
+        return None, None
+    with _QC_LOCK:
+        _qc_purge()
+        if key in _QC:
+            return key, _QC[key]
+        for s, v in _QC.items():
+            if v["code"] == key:
+                return s, v
+    return None, None
+
+
+def _http_post_json(url, payload, headers=None, timeout=8):
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(url, data=data, method="POST")
+    req.add_header("Content-Type", "application/json")
+    for k, v in (headers or {}).items():
+        req.add_header(k, v)
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8") or "{}")
+
+
+def _qc_session(name):
+    """Mint a Jellyfin session for an approved Quick Connect request.
+
+    The primary account reuses the service token. A persona authenticates with
+    its PIN on the MOUNT lane — the bare lane rejects persona+PIN, the same rule
+    Moonfin's own PIN screen follows — so the shim reproduces exactly what the
+    TV would have sent, minus the typing.
+    """
+    base = CFG["aios_url"].rstrip("/")
+    if not name:
+        tok = _service_token_get()
+        if not tok:
+            return None
+        me = _http_get_json(base + "/jellyfin/Users/Me",
+                            {"Authorization": 'MediaBrowser Token="%s"' % tok})
+        return {"AccessToken": tok, "User": me}
+    pin = str((pins_record(name) or {}).get("pin") or "")
+    if not pin:
+        print("quickconnect: no PIN on file for %r" % name, flush=True)
+        return None
+    uuid_seg = str(CFG.get("config_uuid") or "")
+    tok_seg = str(CFG.get("mount_token") or "")
+    lane = base + ("/jellyfin/%s/%s" % (uuid_seg, tok_seg)
+                   if (uuid_seg and tok_seg) else "/jellyfin")
+    hdr = ('MediaBrowser Token="", Client="Moonfin", Device="Quick Connect", '
+           'DeviceId="quickconnect", Version="1"')
+    # AIOStreams rate-limits logins per source IP, and every persona sign-in
+    # arrives from this host, so a 429 here is normal traffic — retry briefly
+    # instead of failing the member's approval.
+    for attempt in range(3):
+        try:
+            return _http_post_json(lane + "/Users/AuthenticateByName",
+                                   {"Username": name, "Pw": pin},
+                                   {"Authorization": hdr})
+        except urllib.error.HTTPError as exc:
+            if exc.code == 429 and attempt < 2:
+                time.sleep(2 + attempt * 3)
+                continue
+            print("quickconnect: mint failed: HTTP %s" % exc.code, flush=True)
+            return None
+        except Exception as exc:
+            print("quickconnect: mint failed: %s" % exc, flush=True)
+            return None
+
+
+def _avatar_slug(name):
+    return re.sub(r"[^a-z0-9_-]+", "_", (name or "").strip().lower()).strip("_")
+
+
+def _avatar_name_for_uid(uid):
+    """uid -> display name, straight out of the persona directory."""
+    d = persona_directory()
+    for v in d.values():
+        if isinstance(v, dict) and uid in v:
+            return str(v[uid] or "")
+    return ""
 
 
 def persona_directory(force=False):
@@ -1459,6 +1596,38 @@ class Handler(BaseHTTPRequestHandler):
         self._send(200, {"Items": items, "TotalRecordCount": len(items),
                          "StartIndex": 0})
 
+    def _avatar_route(self, uid):
+        name = _avatar_name_for_uid(uid)
+        slug = _avatar_slug(name)
+        for ext, ctype in (("png", "image/png"), ("jpg", "image/jpeg"),
+                           ("webp", "image/webp")):
+            if slug:
+                path = os.path.join(BASE, "data", "avatars", slug + "." + ext)
+                if os.path.isfile(path):
+                    with open(path, "rb") as fh:
+                        data = fh.read()
+                    self._send(200, data, ctype=ctype,
+                               cache="private, max-age=300")
+                    return
+        # No dashboard picture yet: hand the request to AIOStreams, which
+        # serves its own generated avatar (initials on a gradient). Falling back
+        # to a generic logo here would *replace* a working picture with the same
+        # one for everyone - that regression is why this passthrough exists.
+        try:
+            req = urllib.request.Request(CFG["aios_url"].rstrip("/") + self.path)
+            for h in ("Authorization", "Accept"):
+                v = self.headers.get(h)
+                if v:
+                    req.add_header(h, v)
+            with urllib.request.urlopen(req, timeout=15) as r:
+                body = r.read()
+                ctype = r.headers.get("content-type") or "application/octet-stream"
+            self._send(200, body, ctype=ctype, cache="private, max-age=300")
+        except urllib.error.HTTPError as exc:
+            self._send(exc.code, {"error": "no image"})
+        except Exception:
+            self._send(404, {"error": "no image"})
+
     def _playlist_list(self):
         caller, ok = self._caller()
         if not ok:
@@ -1494,6 +1663,12 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith("/SimilarPlus/"):
             self._similar_plus_route(path, query)
             return
+        # Profile pictures. AIOStreams 404s for every persona (it only has an
+        # image for the config account), which is why TV avatars came out blank.
+        m = re.search(r"/Users/([^/]+)/Images/Primary$", path)
+        if m:
+            self._avatar_route(m.group(1))
+            return
         m = _PLAYLIST_ITEMS_RE.search(path)
         if m:
             self._playlist_items(m.group(1), query)
@@ -1511,9 +1686,149 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, b"/* moonbase-lite: no web runtime customization */\n",
                        ctype="application/javascript")
             return
+        # Rating/provider logos (tmdb.svg, imdb.svg, rt-fresh.svg ...). Clients
+        # paint these as <img>, which sends no Authorization header — that is why
+        # they used to 401 and the badges came out blank.
+        if rel.startswith("/Assets/") and method == "GET":
+            name = os.path.basename(rel[len("/Assets/"):])
+            path = os.path.join(BASE, "assets", name)
+            if re.fullmatch(r"[A-Za-z0-9_-]+\.svg", name) and os.path.isfile(path):
+                with open(path, "rb") as fh:
+                    data = fh.read()
+                self._send(200, data, ctype="image/svg+xml",
+                           cache="public, max-age=604800, immutable")
+            else:
+                self._send(404, {"error": "no such asset"})
+            return
+
+        # Dashboard pushes a member's picture here; keyed by display name so
+        # neither side needs a persona-id map.
+        if rel == "/Admin/Avatar" and method == "POST":
+            if (self.headers.get("X-Admin-Token") or "") != str(CFG.get("admin_token") or ""):
+                self._send(401, {"error": "admin token required"})
+                return
+            try:
+                ln = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(ln) or b"{}") if ln else {}
+            except Exception:
+                self._send(400, {"error": "invalid JSON"})
+                return
+            name = str((body or {}).get("username") or "").strip()
+            b64 = str((body or {}).get("data") or "")
+            ext = {"image/png": "png", "image/jpeg": "jpg", "image/jpg": "jpg",
+                   "image/webp": "webp"}.get(str((body or {}).get("mime") or "image/png"))
+            # Land the file on the right persona even when the dashboard's
+            # display name is a variant: "Faraz Khan" vs persona "Faraz".
+            names = {}
+            for v in persona_directory().values():
+                if isinstance(v, dict):
+                    names.update(v)
+            low = name.lower()
+            resolved = ""
+            for pname in names.values():
+                if str(pname).lower() == low:
+                    resolved = str(pname)
+                    break
+            if not resolved:
+                head = low.split(" ")[0]
+                for pname in names.values():
+                    if str(pname).lower().split(" ")[0] == head:
+                        resolved = str(pname)
+                        break
+            slug = _avatar_slug(resolved or name)
+            if not slug or not b64 or not ext:
+                self._send(400, {"error": "username, data and mime are required"})
+                return
+            try:
+                raw = base64.b64decode(b64, validate=False)
+            except Exception:
+                self._send(400, {"error": "invalid image data"})
+                return
+            if not raw or len(raw) > 512 * 1024:
+                self._send(413, {"error": "image too large (max 512KB)"})
+                return
+            adir = os.path.join(BASE, "data", "avatars")
+            os.makedirs(adir, exist_ok=True)
+            for old in ("png", "jpg", "webp"):
+                try:
+                    os.remove(os.path.join(adir, slug + "." + old))
+                except OSError:
+                    pass
+            with open(os.path.join(adir, slug + "." + ext), "wb") as fh:
+                fh.write(raw)
+            self._send(200, {"ok": True, "name": resolved or name,
+                             "bytes": len(raw)})
+            return
+
         if rel == "/Web/config.json":
             self._send(200, {"defaultServerUrl": CFG["server_url"],
                              "forcedServerUrl": None})
+            return
+
+        if rel == "/QuickConnect/Enabled":
+            self._send(200, b"true", ctype="application/json")
+            return
+        if rel == "/QuickConnect/Initiate" and method == "POST":
+            secret, code = _qc_new()
+            print("qc initiate secret=%s code=%s pending=%d"
+                  % (secret[:8], code, len(_QC)), flush=True)
+            self._send(200, {"Secret": secret, "Code": code,
+                             "Authenticated": False, "AppName": None})
+            return
+        if rel == "/QuickConnect/Connect" and method == "GET":
+            key = (query.get("Secret") or query.get("secret") or [""])[0]
+            found, rec = _qc_find(key)
+            if rec is None:
+                # Unknown/expired (shim restarted, window passed): telling the
+                # client Expired makes it mint a fresh code by itself instead of
+                # polling a dead secret forever.
+                print("qc poll %s unknown -> expired" % (key or "?")[:8], flush=True)
+                self._send(200, {"Authenticated": False, "Expired": True})
+                return
+            rec["exp"] = min(rec.get("born", time.time()) + 3600,
+                             time.time() + _QC_TTL)
+            rec["polls"] = rec.get("polls", 0) + 1
+            if rec["polls"] % 6 == 1:
+                print("qc poll %s approved=%s code=%s"
+                      % (key[:8], bool(rec.get("uid")), rec["code"]), flush=True)
+            self._send(200, {"Authenticated": bool(rec.get("uid"))})
+            return
+
+        if rel == "/QuickConnect/AuthenticateWithSecret" and method == "POST":
+            # POST /Users/AuthenticateWithQuickConnect {Secret} — Jellyfin's
+            # hand-off. Mints the session once, then the record is gone.
+            body = self._read_body() or {}
+            key = str(body.get("Secret") or body.get("secret") or "")
+            found, rec = _qc_find(key)
+            if not rec or not rec.get("uid"):
+                print("qc authenticate %s REFUSED (approved=%s)"
+                      % (key[:8], bool(rec and rec.get("uid"))), flush=True)
+                self._send(401, {"error": "not approved"})
+                return
+            sess = _qc_session(rec.get("name") or "")
+            if not sess:
+                print("qc authenticate %s mint failed" % key[:8], flush=True)
+                self._send(401, {"error": "sign-in failed"})
+                return
+            with _QC_LOCK:
+                _QC.pop(found, None)
+            print("qc authenticate %s OK name=%s" % (key[:8], rec.get("name")), flush=True)
+            self._send(200, sess)
+            return
+
+        if rel == "/QuickConnect/Authenticate" and method == "GET":
+            key = (query.get("secret") or query.get("Secret") or [""])[0]
+            found, rec = _qc_find(key)
+            if not rec or not rec.get("uid"):
+                self._send(404, {})
+                return
+            sess = _qc_session(rec.get("name") or "")
+            if not sess:
+                self._send(404, {})
+                return
+            with _QC_LOCK:
+                _QC.pop(found, None)
+            self._send(200, sess)
             return
 
         # token-authenticated provisioning (called by n8n during account creation)
@@ -1535,6 +1850,35 @@ class Handler(BaseHTTPRequestHandler):
     def _dispatch(self, method, rel, query, caller):
         uid = caller["id"]
 
+        # ---- Quick Connect: approval from a signed-in device ----------------
+        if rel == "/QuickConnect/Connect" and method == "POST":
+            key = (query.get("secret") or query.get("Secret") or [""])[0]
+            found, rec = _qc_find(key)
+            if not rec:
+                return self._send(404, {"error": "unknown or expired code"})
+            rec["uid"] = uid
+            name = caller.get("persona") or ""
+            if not name:
+                # A caller that resolves to the PRIMARY account has no persona
+                # name; falling back to the service token would sign the TV in as
+                # 'AIOStreams' (wrong library, wrong history). Look the persona up
+                # by uid and refuse rather than hand out the wrong identity.
+                try:
+                    d = persona_directory(force=True)
+                    for puid, pname in (d.get("map") or {}).items():
+                        if puid == uid:
+                            name = pname
+                            break
+                except Exception:
+                    name = ""
+            if not name:
+                print("qc approve %s REFUSED: approver has no persona" % key, flush=True)
+                return self._send(403, {"error": "no media profile for this account"})
+            rec["name"] = name
+            print("qc approve in=%s matched_secret=%s matched_code=%s name=%s"
+                  % (key, (found or "")[:8], rec["code"], rec["name"]), flush=True)
+            return self._send(200, {"Authenticated": True})
+
         # ---- server-side PINs (Moonfin 3.0 ServerPinService) --------------
         if rel in ("/Pin", "/Pin/Verify") or re.fullmatch(r"/Users/[^/]+/Pin", rel):
             self._pin_routes(method, rel, caller)
@@ -1553,8 +1897,9 @@ class Handler(BaseHTTPRequestHandler):
                 "jellyseerrEnabled": False,
                 "jellyseerrUrl": None,
                 "mdblistAvailable": bool(CFG.get("mdblist_key")),
-                "tmdbAvailable": False,
+                "tmdbAvailable": bool(tmdb_key()),
                 "tmdbThumbsSupported": False,
+                "tmdbDetailsSupported": False,
                 "tmdbPersonLinksSupported": bool(tmdb_key()),
                 "tmdbReviewsSupported": bool(tmdb_key()),
                 "messagesSupported": True,
@@ -1690,7 +2035,19 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if rel == "/Settings" and method == "GET":
-            self._send(200, load_user(uid))
+            # Expose the effective per-scope profiles: device/fleet pins win over
+            # the stored scope, exactly as resolve_profile() does. Clients that
+            # auto-pull Settings (the Smart-TV app's syncOnLogin) read these
+            # scopes directly instead of /Settings/Resolved/<scope>, so without
+            # this merge SCOPE_PINS never reached them.
+            doc = load_user(uid)
+            for sc in SCOPES:
+                base = doc.get(sc) if isinstance(doc.get(sc), dict) else {}
+                merged = dict(base)
+                merge_flat(merged, PINS)
+                merge_flat(merged, SCOPE_PINS.get(sc, {}))
+                doc[sc] = merged
+            self._send(200, doc)
             return
 
         if rel in ("/Settings", "/settings") and method == "POST":

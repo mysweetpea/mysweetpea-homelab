@@ -12,9 +12,21 @@
    Jellyfin semantics are ChildCount = number of seasons (Moonfin renders it as
    "N Seasons"). For single-Series item responses we replace it with the real
    season count from /Shows/{id}/Seasons (6h cache).
+4. List metadata hydration (aios_enrich): list endpoints omit Overview, Genres,
+   RunTimeTicks, ratings and PremiereDate even when the client asks for them
+   via Fields; the filter merges them from /Items?Ids= (cached 6h). This is
+   what makes the TV's home-row descriptions, genre chips and ratings appear.
+5. Genres= filter for /Items: AIOStreams ignores the Genres query parameter
+   (returns the same alphabetical catalog for every genre). Resolve each name
+   through /Genres, query by GenreIds, tag Genres=[name] and (for the TV's
+   multi-genre sample request) merge the per-genre results.
+6. Tizen subtitle default: AIOStreams' DefaultSubtitleStreamIndex is often an
+   image PGS track or a forced track, which the TV app can't draw (sidecar
+   404s and AVPlay ignores PGS). Point it at a full English TEXT track.
 
-JSON is space-padded back to its original byte length so Content-Length stays
-valid; any parse/upstream issue passes through byte-for-byte.
+JSON is space-padded back to its original byte length when it shrinks so
+Content-Length stays valid; any parse/upstream issue passes through
+byte-for-byte.
 """
 import http.client
 import json
@@ -22,7 +34,11 @@ import re
 import sys
 import threading
 import time
+import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import aios_enrich
 
 UPSTREAM = ("127.0.0.1", 3000)
 BROWSER = re.compile(r"Mozilla/5\.0")
@@ -175,6 +191,216 @@ def _limited(ua):
     return bool(BROWSER.search(ua)) and not NATIVE.search(ua)
 
 
+# --------------------------------------------------------------------------
+# Genres= filter (AIOStreams ignores Genres on /Items)  +  genre sample merge
+# --------------------------------------------------------------------------
+TEXT_SUB_CODECS = {"srt", "subrip", "vtt", "webvtt", "ass", "ssa", "sub",
+                   "smi", "sami", "mov_text"}
+TEXT_SUB_RANK = {"subrip": 0, "srt": 0, "vtt": 1, "webvtt": 1, "ass": 2, "ssa": 2}
+TIZEN_UA = re.compile(r"SMART-TV|Tizen", re.I)
+
+_GENRE_MAPS = {}        # (auth, includeItemTypes) -> (ts, {name.low: genre id})
+_GENRE_MAP_TTL = 21600
+_GENRE_MAP_LOCK = threading.Lock()
+_GENRE_SAMPLES = {}     # (auth, names, inc, sort, fields, per) -> (ts, response)
+_GENRE_SAMPLE_TTL = 600
+_GENRE_SAMPLE_LOCK = threading.Lock()
+
+
+def _qget(q, key):
+    for k, v in q.items():
+        if k.lower() == key:
+            return v[0] if v else ""
+    return ""
+
+
+def _genre_map(path, auth, q):
+    inc = _qget(q, "includeitemtypes")
+    ck = (auth, inc)
+    now = time.time()
+    with _GENRE_MAP_LOCK:
+        hit = _GENRE_MAPS.get(ck)
+        if hit and now - hit[0] < _GENRE_MAP_TTL:
+            return hit[1]
+    extra = {"UserId": _qget(q, "userid"), "IncludeItemTypes": inc,
+             "Recursive": "true"}
+    data = aios_enrich.upstream_json(
+        aios_enrich.mount_prefix(path) + "Genres?" + urllib.parse.urlencode(extra),
+        auth, timeout=20)
+    out = {}
+    for it in (data or {}).get("Items") or []:
+        nm = it.get("Name")
+        gid = it.get("Id")
+        if isinstance(nm, str) and nm and gid and nm.lower() not in out:
+            out[nm.lower()] = str(gid)
+    if out:
+        with _GENRE_MAP_LOCK:
+            if len(_GENRE_MAPS) > 50:
+                _GENRE_MAPS.clear()
+            _GENRE_MAPS[ck] = (now, out)
+    return out
+
+
+def _tag_genre(it, name, gid):
+    if not isinstance(it, dict):
+        return
+    genres = it.get("Genres")
+    if not isinstance(genres, list):
+        genres = []
+    if not any(str(x).lower() == name.lower() for x in genres):
+        genres = genres + [name]
+    it["Genres"] = genres
+    items = it.get("GenreItems")
+    if not isinstance(items, list):
+        items = []
+    if not any(isinstance(x, dict) and str(x.get("Name", "")).lower() == name.lower()
+               for x in items):
+        items = items + [{"Name": name, "Id": gid}]
+    it["GenreItems"] = items
+
+
+def _has_genre_query(path):
+    u = urllib.parse.urlparse(path)
+    if not u.path.lower().endswith("/items"):
+        return False
+    q = urllib.parse.parse_qs(u.query)
+    return bool(q.get("Genres"))
+
+
+def _genre_items_response(path, auth):
+    """Answer a /Items?Genres=... request through GenreIds= (None -> fall back)."""
+    if not auth:
+        return None
+    u = urllib.parse.urlparse(path)
+    q = urllib.parse.parse_qs(u.query, keep_blank_values=True)
+    names = []
+    for raw in q.get("Genres", []):
+        for nm in raw.replace(",", "|").split("|"):
+            nm = nm.strip()
+            if nm and nm.lower() not in [x.lower() for x in names]:
+                names.append(nm)
+    if not names:
+        return None
+    try:
+        gm = _genre_map(path, auth, q)
+    except Exception:
+        return None
+    if not gm:
+        return None
+    if len(names) == 1:
+        gid = gm.get(names[0].lower())
+        if not gid:
+            return None
+        qq = {k: list(v) for k, v in q.items() if k.lower() != "genres"}
+        qq["GenreIds"] = [gid]
+        data = aios_enrich.upstream_json(
+            u.path + "?" + urllib.parse.urlencode(qq, doseq=True), auth, timeout=30)
+        if not isinstance(data, dict) or not isinstance(data.get("Items"), list):
+            return None
+        for it in data["Items"]:
+            _tag_genre(it, names[0], gid)
+        return data
+    # The TV's genre-row sample request: many names, one Limit for the pool.
+    # Fetch a handful of titles per genre in parallel and merge them, tagging
+    # each with the genre it came from so pickRepresentative can match it.
+    try:
+        lim = int(_qget(q, "limit") or "8")
+    except Exception:
+        lim = 8
+    per = 8 if lim >= 8 else max(1, lim)
+    ck = (auth, tuple(n.lower() for n in names),
+          _qget(q, "includeitemtypes"), _qget(q, "sortby"),
+          _qget(q, "fields"), per)
+    now = time.time()
+    with _GENRE_SAMPLE_LOCK:
+        hit = _GENRE_SAMPLES.get(ck)
+        if hit and now - hit[0] < _GENRE_SAMPLE_TTL:
+            return hit[1]
+    base = {k: list(v) for k, v in q.items()
+            if k.lower() not in ("genres", "limit", "startindex", "genreids")}
+
+    def fetch(name):
+        gid = gm.get(name.lower())
+        if not gid:
+            return name, gid, []
+        qq = {k: list(v) for k, v in base.items()}
+        qq["GenreIds"] = [gid]
+        qq["Limit"] = [str(per)]
+        qq["StartIndex"] = ["0"]
+        data = aios_enrich.upstream_json(
+            u.path + "?" + urllib.parse.urlencode(qq, doseq=True), auth, timeout=30)
+        return name, gid, (data or {}).get("Items") or []
+
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        results = list(ex.map(fetch, names))
+    merged, by_id = [], {}
+    for name, gid, items in results:
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            iid = it.get("Id")
+            if isinstance(iid, str) and iid in by_id:
+                _tag_genre(by_id[iid], name, gid)
+            else:
+                if isinstance(iid, str) and iid:
+                    by_id[iid] = it
+                _tag_genre(it, name, gid)
+                merged.append(it)
+    res = {"Items": merged, "TotalRecordCount": len(merged), "StartIndex": 0}
+    with _GENRE_SAMPLE_LOCK:
+        if len(_GENRE_SAMPLES) > 100:
+            _GENRE_SAMPLES.clear()
+        _GENRE_SAMPLES[ck] = (now, res)
+    return res
+
+
+def _fix_tv_subtitles(j, path, ua):
+    """Tizen: pick a full English TEXT subtitle as the default track.
+
+    AIOStreams marks the PGS track (or a forced track) default; Moonfin's
+    Tizen player maps tracks by position after dropping image codecs, so a PGS
+    default cannot resolve (it asks for a .sup sidecar that 404s) and a forced
+    default only shows signs/foreign lines. Prefer subrip/srt, then vtt, then
+    ass; never a forced track while a full one exists.
+    """
+    if not isinstance(j, dict) or not TIZEN_UA.search(ua or ""):
+        return False
+    if not urllib.parse.urlparse(path).path.lower().endswith("/playbackinfo"):
+        return False
+    changed = False
+    for ms in j.get("MediaSources") or []:
+        if not isinstance(ms, dict):
+            continue
+        streams = ms.get("MediaStreams")
+        if not isinstance(streams, list):
+            continue
+        subs = [s for s in streams
+                if isinstance(s, dict) and s.get("Type") == "Subtitle"]
+        if not subs:
+            continue
+        cands = []
+        for s in subs:
+            codec = str(s.get("Codec") or "").strip().lower()
+            if codec not in TEXT_SUB_CODECS:
+                continue
+            lang = str(s.get("Language") or "").strip().lower()
+            if lang not in ("eng", "en", "english"):
+                continue
+            cands.append((bool(s.get("IsForced")), TEXT_SUB_RANK.get(codec, 3), s))
+        if not cands:
+            continue
+        cands.sort(key=lambda x: (x[0], x[1]))
+        best = cands[0][2]
+        if ms.get("DefaultSubtitleStreamIndex") != best.get("Index") or not best.get("IsDefault"):
+            ms["DefaultSubtitleStreamIndex"] = best.get("Index")
+            for s in subs:
+                want = s is best
+                if bool(s.get("IsDefault")) != want:
+                    s["IsDefault"] = want
+            changed = True
+    return changed
+
+
 def _filter(data, ua, path, auth):
     try:
         j = json.loads(data)
@@ -188,6 +414,10 @@ def _filter(data, ua, path, auth):
     for _it in (j.get("Items") or []) if isinstance(j, dict) else []:
         if _fix_view_ar(_it):
             changed = True
+    if _fix_tv_subtitles(j, path, ua):
+        changed = True
+    if aios_enrich.hydrate_list(j, path, auth):
+        changed = True
     require_h264 = _limited(ua)
     max_br = BITRATE_CAP          # every client: see (3) in the header
     if require_h264 or max_br:
@@ -204,9 +434,8 @@ def _filter(data, ua, path, auth):
     if not changed:
         return data, False
     out = json.dumps(j, ensure_ascii=False, separators=(",", ":")).encode()
-    if len(out) > len(data):
-        return data, False          # safety: never emit a mismatched Content-Length
-    out += b" " * (len(data) - len(out))
+    if len(out) < len(data):
+        out += b" " * (len(data) - len(out))
     return out, True
 
 
@@ -221,6 +450,20 @@ class Handler(BaseHTTPRequestHandler):
             n = int(self.headers.get("Content-Length") or 0)
             body = self.rfile.read(n) if n else None
             hdrs = {k: v for k, v in self.headers.items() if k.lower() not in HOP}
+            auth = self.headers.get("Authorization", "")
+            if self.command == "GET" and _has_genre_query(self.path):
+                # AIOStreams ignores ?Genres= on /Items; answer via GenreIds=.
+                gj = _genre_items_response(self.path, auth)
+                if gj is not None:
+                    data = json.dumps(gj, ensure_ascii=False,
+                                      separators=(",", ":")).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
             conn = http.client.HTTPConnection(*UPSTREAM, timeout=60)
             conn.request(self.command, self.path, body=body, headers=hdrs)
             resp = conn.getresponse()
@@ -231,7 +474,7 @@ class Handler(BaseHTTPRequestHandler):
                     data,
                     self.headers.get("User-Agent", ""),
                     self.path,
-                    self.headers.get("Authorization", ""),
+                    auth,
                 )
                 if changed:
                     sys.stderr.write("pi-filter: rewrote %s\n" % self.path.split("?")[0])
@@ -297,6 +540,30 @@ def _selftest():
     ]}).encode()
     out4, ch4 = _filter(only_big, "Lavf/62.12.100", "/x", "")
     assert not ch4 and out4 == only_big
+    # genre tagging (Genres= filter response items)
+    g = {"Name": "X"}
+    _tag_genre(g, "Action", "g1")
+    _tag_genre(g, "Action", "g1")
+    assert g["Genres"] == ["Action"] and g["GenreItems"] == [{"Name": "Action", "Id": "g1"}]
+    assert _has_genre_query("/jellyfin/u/t/Items?Genres=Action|Horror&userId=x")
+    assert not _has_genre_query("/jellyfin/u/t/Items?Genres=&userId=x")
+    assert not _has_genre_query("/jellyfin/u/t/Items/Latest?Genres=Action")
+    # Tizen PlaybackInfo: PGS default is repointed at the English text track
+    tizen = "Mozilla/5.0 (SMART-TV; LINUX; Tizen 4.0) AppleWebKit/537.36"
+    pi = {"MediaSources": [{"DefaultSubtitleStreamIndex": 4, "MediaStreams": [
+        {"Type": "Subtitle", "Index": 4, "Codec": "pgssub", "Language": "eng", "IsDefault": True},
+        {"Type": "Subtitle", "Index": 5, "Codec": "ass", "Language": "eng", "IsForced": True},
+        {"Type": "Subtitle", "Index": 6, "Codec": "ass", "Language": "eng", "IsForced": False},
+        {"Type": "Subtitle", "Index": 7, "Codec": "subrip", "Language": "eng", "IsForced": False},
+        {"Type": "Subtitle", "Index": 8, "Codec": "subrip", "Language": "spa", "IsForced": False},
+    ]}]}
+    assert _fix_tv_subtitles(pi, "/jellyfin/u/t/Items/x/PlaybackInfo", tizen) is True
+    ms = pi["MediaSources"][0]
+    assert ms["DefaultSubtitleStreamIndex"] == 7
+    assert [bool(s.get("IsDefault")) for s in ms["MediaStreams"]].count(True) == 1
+    # other UAs / other endpoints are untouched
+    assert _fix_tv_subtitles(pi, "/jellyfin/u/t/Items/x/PlaybackInfo", "Mozilla/5.0") is False
+    assert _fix_tv_subtitles(pi, "/jellyfin/u/t/Items", tizen) is False
     print("selftest ok")
 
 
