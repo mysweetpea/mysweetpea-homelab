@@ -383,6 +383,24 @@ def _qc_find(key):
     return None, None
 
 
+def _qc_approver_name(caller, uid):
+    """The persona that will own the session an approval mints."""
+    name = caller.get("persona") or ""
+    if name:
+        return name
+    # A token that resolves to the PRIMARY account has no persona; check the
+    # directory by uid (covers a persona provisioned since the cached snapshot).
+    # Refuse rather than sign the new device in as the service account.
+    try:
+        d = persona_directory(force=True)
+        for puid, pname in (d.get("map") or {}).items():
+            if puid == uid:
+                return str(pname or "")
+    except Exception:
+        pass
+    return ""
+
+
 def _http_post_json(url, payload, headers=None, timeout=8):
     data = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(url, data=data, method="POST")
@@ -1856,28 +1874,38 @@ class Handler(BaseHTTPRequestHandler):
             found, rec = _qc_find(key)
             if not rec:
                 return self._send(404, {"error": "unknown or expired code"})
-            rec["uid"] = uid
-            name = caller.get("persona") or ""
-            if not name:
-                # A caller that resolves to the PRIMARY account has no persona
-                # name; falling back to the service token would sign the TV in as
-                # 'AIOStreams' (wrong library, wrong history). Look the persona up
-                # by uid and refuse rather than hand out the wrong identity.
-                try:
-                    d = persona_directory(force=True)
-                    for puid, pname in (d.get("map") or {}).items():
-                        if puid == uid:
-                            name = pname
-                            break
-                except Exception:
-                    name = ""
+            if rec.get("uid"):
+                return self._send(200, {"Authenticated": True})
+            name = _qc_approver_name(caller, uid)
             if not name:
                 print("qc approve %s REFUSED: approver has no persona" % key, flush=True)
                 return self._send(403, {"error": "no media profile for this account"})
+            rec["uid"] = uid
             rec["name"] = name
             print("qc approve in=%s matched_secret=%s matched_code=%s name=%s"
                   % (key, (found or "")[:8], rec["code"], rec["name"]), flush=True)
             return self._send(200, {"Authenticated": True})
+
+        # Moonfin apps (Core desktop/mobile) approve with
+        # POST /QuickConnect/Authorize?code=<6 digits>&userId=<their uid> and
+        # require the bare boolean answer. The token picks the persona; the
+        # userId parameter is ignored.
+        if rel == "/QuickConnect/Authorize" and method == "POST":
+            code = str((query.get("code") or query.get("Code") or [""])[0]).strip()
+            found, rec = _qc_find(code)
+            if not rec or str(rec.get("code")) != code:
+                return self._send(404, {"error": "unknown or expired code"})
+            if rec.get("uid"):
+                return self._send(200, True)
+            name = _qc_approver_name(caller, uid)
+            if not name:
+                print("qc authorize %s REFUSED: approver has no persona" % code, flush=True)
+                return self._send(403, {"message": "This account cannot authorize Quick Connect"})
+            rec["uid"] = uid
+            rec["name"] = name
+            print("qc authorize code=%s name=%s caller=%s"
+                  % (code, name, uid[:8]), flush=True)
+            return self._send(200, True)
 
         # ---- server-side PINs (Moonfin 3.0 ServerPinService) --------------
         if rel in ("/Pin", "/Pin/Verify") or re.fullmatch(r"/Users/[^/]+/Pin", rel):
