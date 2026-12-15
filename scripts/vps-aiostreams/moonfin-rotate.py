@@ -412,6 +412,21 @@ def main():
         return 1
     subprocess.run(["systemctl", "reload", "nginx"], check=True)
 
+    # New rows must reach devices on their next launch: the nginx row micro-cache
+    # (aios_api, 3600s per device) would otherwise keep serving yesterday's row
+    # bodies until the TTL runs out.
+    try:
+        out = subprocess.run(["grep", "-rl", "Playlists/", "/var/cache/nginx/aios_api"],
+                             capture_output=True, text=True).stdout.split()
+        for f in out:
+            try:
+                os.remove(f)
+            except OSError:
+                pass
+        log("row cache purge: %d playlist entries" % len(out))
+    except Exception as exc:
+        log("row cache purge skipped: %s" % exc)
+
     json.dump({"seed": seed,
                "slots": [{k: v for k, v in r.items() if k != "items"} for r in rows],
                "counts": {r["id"]: len(r["items"]) for r in rows}, "ts": time.time()},
