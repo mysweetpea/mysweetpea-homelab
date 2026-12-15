@@ -467,6 +467,20 @@ def run(dry_run=False):
             write_layout(uid, rows)
         except Exception as exc:
             log("  %-18s FAILED: %s: %s" % (name, type(exc).__name__, exc))
+    # Drop the nginx row micro-cache (aios_api, 3600s per device) so members see
+    # today's rows on their next launch instead of yesterday's cached bodies.
+    try:
+        import subprocess
+        out = subprocess.run(["grep", "-rl", "Playlists/", "/var/cache/nginx/aios_api"],
+                             capture_output=True, text=True).stdout.split()
+        for f in out:
+            try:
+                os.remove(f)
+            except OSError:
+                pass
+        log("row cache purge: %d playlist entries" % len(out))
+    except Exception as exc:
+        log("row cache purge skipped: %s" % exc)
     log("run done")
 
 

@@ -276,9 +276,36 @@ def lane_report():
     return f"apt {apt.strip() or '?'} pending, {reboot}, disk {disk.strip()}"
 
 
+def refresh_logo_map():
+    """Keep the brand-view nginx map in sync with the live catalog ids.
+
+    The map (msp-view-logos-gen.py) keys on AIOStreams view ids, which carry
+    the tmdb-search preset's instanceId - re-adding the addon changes them.
+    Rewrites the map + snippet from the live userData and reloads nginx only
+    when the files actually changed.
+    """
+    gen = "/opt/aiostreams/msp-view-logos-gen.py"
+    files = ("/etc/nginx/conf.d/msp-view-logos-map.conf",
+             "/etc/nginx/snippets/msp-view-logos.conf")
+    if not os.path.exists(gen):
+        return "logo map: generator missing"
+    if CHECK:
+        return "logo map: check mode, not run"
+    before = {p: readf(p) for p in files}
+    rc, out = sh("/usr/bin/python3 %s" % gen, timeout=120)
+    if rc != 0:
+        return "logo map: generator failed: %s" % out[-200:]
+    if all(readf(p) == before[p] for p in files):
+        return "logo map: unchanged"
+    rc, out = sh("nginx -t && systemctl reload nginx", timeout=60)
+    if rc != 0:
+        return "logo map: nginx reload failed: %s" % out[-200:]
+    return "logo map: refreshed (nginx reloaded)"
+
+
 def main():
     results = []
-    for name, fn in (("AIOStreams", lane_aiostreams), ("llm-proxy", lane_llm), ("report", lane_report)):
+    for name, fn in (("AIOStreams", lane_aiostreams), ("llm-proxy", lane_llm), ("logo-map", refresh_logo_map), ("report", lane_report)):
         try:
             r = fn()
             log(f"{name}: {r}")
