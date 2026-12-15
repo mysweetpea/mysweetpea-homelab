@@ -13,6 +13,7 @@ aiostreams-resume-filter.py (Continue Watching).
 """
 import http.client
 import json
+import os
 import re
 import threading
 import time
@@ -31,6 +32,60 @@ CACHE_MAX = 20000
 
 _cache = {}
 _lock = threading.Lock()
+
+# Playable-trailer overrides: {itemId: "https://www.youtube.com/watch?v=..."}
+# built by moonfin-trailer-fix (trailer_fix_build.py) — TMDB's first trailer is
+# often one Moonfin's YouTube resolver cannot play (VISIONOS refuses kids
+# uploads, ANDROID then answers adaptive-only), and some items have none.
+TRAILER_FIX_PATH = "/usr/local/share/moonfin/trailer_fix.json"
+_trailer = {"mtime": None, "map": {}}
+_trailer_lock = threading.Lock()
+
+
+def _trailer_map():
+    try:
+        st = os.stat(TRAILER_FIX_PATH)
+    except OSError:
+        return {}
+    with _trailer_lock:
+        if _trailer["mtime"] != st.st_mtime:
+            try:
+                with open(TRAILER_FIX_PATH) as fh:
+                    _trailer["map"] = json.load(fh) or {}
+            except Exception:
+                _trailer["map"] = {}
+            _trailer["mtime"] = st.st_mtime
+        return _trailer["map"]
+
+
+def _apply_trailer_map(payload, fmap):
+    if not fmap:
+        return False
+    items = _items_of(payload)
+    if not items and isinstance(payload, dict) and isinstance(payload.get("Id"), str):
+        items = [payload]
+    if not items:
+        return False
+    changed = False
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        url = fmap.get(it.get("Id"))
+        if not url:
+            continue
+        want = [{"Name": "Trailer", "Url": url}]
+        if it.get("RemoteTrailers") != want:
+            it["RemoteTrailers"] = want
+            changed = True
+    return changed
+
+
+def apply_trailer_fix(payload):
+    """Replace a missing/unplayable RemoteTrailers with the known-good one."""
+    try:
+        return _apply_trailer_map(payload, _trailer_map())
+    except Exception:
+        return False
 
 
 def mount_prefix(path):
@@ -195,6 +250,15 @@ def selftest():
     assert not _needs({"ProviderIds": {"Tmdb": "1", "Imdb": "tt1"}}, {"providerids"})
     # no auth -> no-op, never raises
     assert hydrate_list({"Items": [{"Id": "x"}]}, "/Items?Fields=Overview", "") is False
+    # trailer fix: list item, single-item detail, untouched when absent
+    m = {"a": "https://www.youtube.com/watch?v=AAAAAAAAAAA"}
+    pay = {"Items": [{"Id": "a", "RemoteTrailers": [{"Name": "Trailer", "Url": "bad"}]}, {"Id": "b"}]}
+    assert _apply_trailer_map(pay, m) is True
+    assert pay["Items"][0]["RemoteTrailers"] == [{"Name": "Trailer", "Url": m["a"]}]
+    assert _apply_trailer_map(pay, m) is False
+    single = {"Id": "a", "Type": "Movie"}
+    assert _apply_trailer_map(single, m) is True and single["RemoteTrailers"][0]["Url"] == m["a"]
+    assert _apply_trailer_map({"Items": [{"Id": "b"}]}, m) is False
     print("aios_enrich selftest OK")
 
 

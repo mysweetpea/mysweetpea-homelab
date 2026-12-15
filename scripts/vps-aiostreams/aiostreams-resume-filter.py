@@ -66,6 +66,8 @@ def _filter(data, path="", auth=""):
     # List payloads omit Overview/Genres/ratings; merge them back for the row.
     if aios_enrich.hydrate_list(j, path, auth):
         changed = True
+    if aios_enrich.apply_trailer_fix(j):
+        changed = True
     if not changed:
         return data, False
     try:

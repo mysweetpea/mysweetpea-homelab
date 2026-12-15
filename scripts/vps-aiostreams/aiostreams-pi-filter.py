@@ -47,6 +47,12 @@ ROKU = re.compile(r"Roku", re.I)
 # Phones/TVs stream over the same usenet pipe as everyone else; measured cold
 # throughput is ~1.5-2.3 MB/s, so a 19 Mbps 4K source can never feed them.
 MOBILE_TV = re.compile(r"Roku|CFNetwork|Darwin|Dalvik|okhttp", re.I)
+# Moonfin Core's phone apps. Their UA is the same "compatible; Moonfin/x.y.z"
+# on every platform, so the client name in the Jellyfin Authorization header is
+# what tells them apart. Phones get the same H.264-only lane as browsers and
+# Roku: x265 BluRay rips restart playback far more often than H.264 (41% vs 27%
+# of episode groups in the stream log), and every phone decodes H.264.
+MOONFIN_PHONE = re.compile(r'Client="Moonfin for (?:iOS|Android)"', re.I)
 BITRATE_CAP = 12_000_000
 UID_RE = re.compile(r"/Users/([0-9a-fA-F]{32})/Items/")
 HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
@@ -181,12 +187,16 @@ def _fix_view_ar(j):
     return True
 
 
-def _limited(ua):
+def _limited(ua, auth=""):
     """Players that must not be handed a source they cannot decode.
 
     Roku (DVP) chokes on 4K HEVC 10-bit MKV; browsers cannot decode HEVC at all.
+    Moonfin's phone apps get the same lane: their x265 sources are the ones
+    that keep restarting mid-playback on the fleet's stream log.
     """
     if ROKU.search(ua):
+        return True
+    if MOONFIN_PHONE.search(auth or ""):
         return True
     return bool(BROWSER.search(ua)) and not NATIVE.search(ua)
 
@@ -485,7 +495,9 @@ def _filter(data, ua, path, auth):
         changed = True
     if aios_enrich.hydrate_list(j, path, auth):
         changed = True
-    require_h264 = _limited(ua)
+    if aios_enrich.apply_trailer_fix(j):
+        changed = True
+    require_h264 = _limited(ua, auth)
     max_br = BITRATE_CAP          # every client: see (3) in the header
     if require_h264 or max_br:
         if isinstance(j, dict):
@@ -592,6 +604,16 @@ def _selftest():
     assert not MOBILE_TV.search("Mozilla/5.0 (compatible; Moonfin/2.7.0)")
     assert not _limited("Mozilla/5.0 (compatible; Moonfin/2.7.0)")
     assert not _limited("Lavf/62.12.100")
+    # Moonfin phones (Core iOS/Android) are limited by client name, not UA;
+    # Windows/TV Core builds and Tizen keep HEVC-capable sources.
+    ios_hdr = 'MediaBrowser Client="Moonfin for iOS", Device="iPhone", DeviceId="x", Version="3.1.1", Token="t"'
+    and_hdr = 'MediaBrowser Client="Moonfin for Android", Device="Pixel", DeviceId="x", Version="3.1.1", Token="t"'
+    win_hdr = 'MediaBrowser Client="Moonfin for Windows", Device="PC", DeviceId="x", Version="3.1.1", Token="t"'
+    core_ua = "Mozilla/5.0 (compatible; Moonfin/3.1.1)"
+    assert _limited(core_ua, ios_hdr) and _limited(core_ua, and_hdr)
+    assert not _limited(core_ua, win_hdr)
+    # The Tizen TV's WebKit UA is a browser UA, so it was already limited.
+    assert _limited("Mozilla/5.0 (SMART-TV; LINUX; Tizen 4.0)")
     # native UA keeps sources that carry no Bitrate
     out2, ch2 = _filter(body, "Moonfin/2.7.0", "/x", "")
     assert not ch2 and out2 == body
