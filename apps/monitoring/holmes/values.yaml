@@ -1,5 +1,5 @@
 # HolmesGPT — homelab autopilot
-# Model: deepseek-v4.1-flash:1017 via the LiteLLM proxy on the VPS (NetBird).
+# Model: deepseek-v4.1-flash:1214 via the LiteLLM proxy on the VPS (NetBird).
 logLevel: INFO
 
 replicas: 1
@@ -29,7 +29,7 @@ modelList:
   deepseek:
     api_key: "{{ env.OPENAI_API_KEY }}"
     api_base: "{{ env.OPENAI_API_BASE }}"
-    model: openai/deepseek-v4.1-flash:1017
+    model: openai/deepseek-v4.1-flash:1214
     temperature: 0.2
 
 toolsets:
