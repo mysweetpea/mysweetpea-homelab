@@ -38,7 +38,7 @@ AIOS_REPO = "Viren070/AIOStreams"
 AIOS_IMAGE = "ghcr.io/viren070/aiostreams"
 
 LLM_DIR = "/opt/llm-proxy"
-LLM_PROBE_MODEL = "deepseek-v4.1-flash:1017"
+LLM_PROBE_MODEL = "deepseek-v4.1-flash:1214"
 LLM_PROBE_ALIAS = "hermes"
 LLM_IMAGES = ("ghcr.io/berriai/litellm:main-stable", "postgres:17-alpine")
 

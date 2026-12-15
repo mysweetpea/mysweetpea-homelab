@@ -11,7 +11,7 @@ Netdata ────────┘        (drops recoveries,                   
 
 ## Model
 
-`deepseek-v4.1-flash:1017` through the LiteLLM gateway on the VPS
+`deepseek-v4.1-flash:1214` through the LiteLLM gateway on the VPS
 (`http://100.82.13.16:4000/v1`), key alias `holmes`. The key lives in the sealed
 secret `holmes-llm`; `HOLMES_API_KEY` in the same secret is the bearer the
 dispatcher sends.
