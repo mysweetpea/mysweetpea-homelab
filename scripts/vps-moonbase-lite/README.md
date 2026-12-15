@@ -308,3 +308,20 @@ No TMDB calls. `--selftest` covers scoring, row splitting, dedupe and splice.
 
 The warmer prewarms `Similar+` for each member's NextUp/Resume top 10, so the
 Similar tab opens at ~0.01s instead of a 1.5-4.3s TMDB compute.
+
+### Quick Connect: Moonfin-Core in-app approver (2026-12-15)
+
+Moonfin-Core (desktop/mobile) has its own Quick Connect UI:
+- login screen Quick Connect (same 3-call contract as the TV), and
+- an in-app "Quick Connect" approver dialog (user menu / bottom-nav hub) which
+  posts `POST /QuickConnect/Authorize?code=<6 digits>&userId=<uid>` with the
+  signed-in member's token and expects a bare JSON `true`.
+
+The shim gained `/QuickConnect/Authorize` (authenticated, inside `_dispatch`):
+looks the pending record up by code, resolves the approver persona via
+`_qc_approver_name()` (token identity, `userId` param ignored), marks the record
+approved and returns `true`. Errors: 404 unknown/expired, 403 no persona with
+`{"message": ...}` (the app displays it). `POST /QuickConnect/Connect` (dashboard
+approval) now shares `_qc_approver_name` and is idempotent on an already-approved
+record. E2E verified: Initiate → Authorize`true` → poll Authenticated → 
+AuthenticateWithQuickConnect minted Komal's session → `/Users/Me` 200.
