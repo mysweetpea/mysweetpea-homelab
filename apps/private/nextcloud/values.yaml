@@ -174,6 +174,72 @@ nextcloud:
         php /tmp/msp-defaults-flow.php
         rm -f /tmp/msp-defaults-flow.php
       fi
+      # Self-healing team-folder ACLs (DB-only state, restored with the data).
+      # Shared Across MySweetPea Members: read-only for the sweetpea group, full
+      # for the owner account; Iqbal Family: hidden from sweetpea, read-only for
+      # the iqbal-family group, full for the owner; shared README: read-only.
+      cat > /tmp/msp-team-acl.php <<'PHP'
+      <?php
+      require_once '/var/www/html/lib/base.php';
+      use OCP\DB\QueryBuilder\IQueryBuilder;
+      use OCP\IDBConnection;
+      use OCP\Server;
+      $db = Server::get(IDBConnection::class);
+      $owner = 'b3e2c6bba0ff9f575cdda56c7eeb8426fbf1f27aab57181f820f01248ab2fef2';
+      $q = $db->getQueryBuilder();
+      $q->select('id')->from('user_oidc_providers')->where($q->expr()->eq('identifier', $q->createNamedParameter('authentik')));
+      $pid = (int)$q->executeQuery()->fetchOne();
+      $q = $db->getQueryBuilder();
+      $q->select('storage_id')->from('group_folders')->where($q->expr()->eq('folder_id', $q->createNamedParameter(1, IQueryBuilder::PARAM_INT)));
+      $storage = (int)$q->executeQuery()->fetchOne();
+      if ($pid > 0 && $storage > 0) {
+          $gid = fn (string $name): string => hash('sha256', $pid . '_0_' . $name);
+          $fid = function (string $path) use ($db, $storage): int {
+              $q = $db->getQueryBuilder();
+              $q->select('fileid')->from('filecache')
+                ->where($q->expr()->eq('storage', $q->createNamedParameter($storage, IQueryBuilder::PARAM_INT)))
+                ->andWhere($q->expr()->eq('path_hash', $q->createNamedParameter(md5($path))));
+              return (int)$q->executeQuery()->fetchOne();
+          };
+          $rule = function (int $fileid, string $type, string $mapping, int $permissions) use ($db): void {
+              $d = $db->getQueryBuilder();
+              $d->delete('group_folders_acl')
+                ->where($d->expr()->eq('fileid', $d->createNamedParameter($fileid, IQueryBuilder::PARAM_INT)))
+                ->andWhere($d->expr()->eq('mapping_type', $d->createNamedParameter($type)))
+                ->andWhere($d->expr()->eq('mapping_id', $d->createNamedParameter($mapping)));
+              $d->executeStatement();
+              $i = $db->getQueryBuilder();
+              $i->insert('group_folders_acl')->values([
+                  'fileid' => $i->createNamedParameter($fileid, IQueryBuilder::PARAM_INT),
+                  'mapping_type' => $i->createNamedParameter($type),
+                  'mapping_id' => $i->createNamedParameter($mapping),
+                  'mask' => $i->createNamedParameter(31, IQueryBuilder::PARAM_INT),
+                  'permissions' => $i->createNamedParameter($permissions, IQueryBuilder::PARAM_INT),
+              ]);
+              $i->executeStatement();
+          };
+          $root = $fid('files');
+          $iqbal = $fid('files/Iqbal Family');
+          $readme = $fid('files/README.md');
+          if ($root) {
+              $rule($root, 'group', $gid('sweetpea'), 1);
+              $rule($root, 'user', $owner, 31);
+          }
+          if ($iqbal) {
+              $rule($iqbal, 'group', $gid('sweetpea'), 0);
+              $rule($iqbal, 'group', $gid('iqbal-family'), 1);
+              $rule($iqbal, 'user', $owner, 31);
+          }
+          if ($readme) {
+              $rule($readme, 'group', $gid('sweetpea'), 1);
+              $rule($readme, 'user', $owner, 31);
+          }
+          echo '==> mysweetpea: team ACLs OK' . PHP_EOL;
+      }
+      PHP
+      chown www-data:www-data /tmp/msp-team-acl.php
+      php /tmp/msp-team-acl.php || true
+      rm -f /tmp/msp-team-acl.php
   extraVolumes:
   - name: nextcloud-oidc
     secret:
