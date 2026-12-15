@@ -94,19 +94,26 @@ def _cache_put(url, doc):
 
 
 def _fast(url):
-    """Plain HTTP fetch with browser-like headers; <1s for article pages."""
+    """Plain HTTP fetch with browser-like headers; <1s for article pages.
+
+    Returns ("ok", doc), ("drop", None) for hard 404/410 (no browser retry),
+    or ("browser", None) when the headless fallback should try.
+    """
     t = time.time()
     try:
         page = Fetcher.get(url, timeout=FAST_TIMEOUT_S, follow_redirects=True)
         status = getattr(page, "status", 200)
         text = _extract(page)
+        if status in (404, 410):
+            sys.stderr.write("fast %d %s (dropped, no browser retry)\n" % (status, url[:90]))
+            return "drop", None
         if status >= 400 or len(text) < 150 or _challenged(text):
-            return None
+            return "browser", None
         sys.stderr.write("fast ok %s %.2fs %d chars\n" % (url[:90], time.time() - t, len(text)))
-        return {"page_content": text, "metadata": {"source": url}}
+        return "ok", {"page_content": text, "metadata": {"source": url}}
     except Exception as exc:  # noqa: BLE001 - fall back to the browser
         sys.stderr.write("fast failed %s: %s\n" % (url[:90], str(exc)[:160]))
-        return None
+        return "browser", None
 
 
 def _browser(url):
@@ -148,8 +155,8 @@ def scrape(url):
     cached = _cache_get(url)
     if cached:
         return cached
-    doc = _fast(url)
-    if doc is None:
+    mode, doc = _fast(url)
+    if mode == "browser":
         with _BROWSER_SLOTS:
             doc = _browser(url)
     if doc:
