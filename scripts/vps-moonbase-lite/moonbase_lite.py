@@ -319,37 +319,54 @@ SCOPE_PINS = {
 
 
 # Smart-TV matches a picked row's serverId against the server it is signed
-# into with plain string equality (utils/pickedRows.isActiveServerRow). The
-# TVs sign in at the short alias, while the layout written by Core stamps the
-# mount host on every plugin row, so the TV dropped all 18 playlist rows.
-# Pin the TV's view of the layout with plugin row serverIds rewritten to the
-# alias (derived from global/defaults on every read, so layout edits still
-# flow through).
+# into with plain string equality (utils/pickedRows.isActiveServerRow), and
+# Core compares normalized base URLs the same way. The layout written by Core
+# stamps the mount host on every plugin row, while a TV may sign in at the
+# short alias, the bare aiostreams host, or a /jellyfin/<uuid>/<encpw> mount
+# URL. A single hard-coded alias only matches the clients on that alias, so
+# the row serverId is derived from the request itself (Host header + the path
+# prefix the client used before /Moonfin/) and rewritten to that on every
+# read. Layout edits still flow through because sections stay derived from
+# global/defaults.
 TV_ROW_SERVER = "https://moonfin.mysweetpea.cc"
+ROW_SERVER_HOSTS = ("moonfin.mysweetpea.cc", "aiostreams.mysweetpea.cc")
 
 
-def _tv_alias_sections(sections):
+def _row_server_for_request(host, orig_uri) -> str:
+    """Base URL the requesting client is signed in at (scheme+host+prefix)."""
+    host = (host or "").strip().split(":")[0].strip().lower()
+    if host not in ROW_SERVER_HOSTS:
+        return TV_ROW_SERVER
+    prefix = ""
+    path = (orig_uri or "").split("?", 1)[0]
+    i = path.find("/Moonfin/")
+    if i > 0:
+        prefix = path[:i].rstrip("/")
+    return "https://" + host + prefix
+
+
+def _tv_alias_sections(sections, row_server=TV_ROW_SERVER):
     if not isinstance(sections, list) or not sections:
         return sections
     out = []
     for s in sections:
         if isinstance(s, dict):
             sid = s.get("serverId")
-            if isinstance(sid, str) and "aiostreams.mysweetpea.cc" in sid:
+            if isinstance(sid, str) and "mysweetpea.cc" in sid:
                 s = dict(s)
-                s["serverId"] = TV_ROW_SERVER
+                s["serverId"] = row_server or TV_ROW_SERVER
         out.append(s)
     return out
 
 
-def _tv_home_sections(doc: dict):
+def _tv_home_sections(doc: dict, row_server=TV_ROW_SERVER):
     secs = (doc.get("global") or {}).get("homeSections")
     if not isinstance(secs, list) or not secs:
         secs = (load_defaults() or {}).get("homeSections")
-    return _tv_alias_sections(secs)
+    return _tv_alias_sections(secs, row_server)
 
 
-def resolve_profile(uid: str, scope: str) -> dict:
+def resolve_profile(uid: str, scope: str, row_server: str = "") -> dict:
     out: dict = {}
     merge_flat(out, load_defaults())
     doc = load_user(uid)
@@ -359,7 +376,9 @@ def resolve_profile(uid: str, scope: str) -> dict:
     merge_flat(out, PINS)
     merge_flat(out, SCOPE_PINS.get(scope, {}))
     if scope == "tv":
-        out["homeSections"] = _tv_alias_sections(out.get("homeSections"))
+        out["homeSections"] = _tv_alias_sections(out.get("homeSections"), row_server)
+    elif row_server:
+        out["homeSections"] = _tv_alias_sections(out.get("homeSections"), row_server)
     return out
 
 
@@ -1628,6 +1647,10 @@ class Handler(BaseHTTPRequestHandler):
             return None, "body must be an object"
         return data, None
 
+    def _row_server(self):
+        """Base URL this request's client is signed in at (see _row_server_for_request)."""
+        return _row_server_for_request(self.headers.get("Host"), self.headers.get("X-Msp-Orig"))
+
     def _caller(self):
         auth = self.headers.get("Authorization", "")
         if not auth:
@@ -2015,6 +2038,24 @@ class Handler(BaseHTTPRequestHandler):
             self._provision(method)
             return
 
+        # admin: tell every connected client the settings changed. Core apps
+        # watch the settings stream and re-pull Settings/Resolved/<profile> on
+        # a settingsUpdated event (plugin_sync_service.dart), so a layout edit
+        # made straight in the shim's data files reaches every open app without
+        # waiting for a relaunch. The Smart-TV client only pulls at launch, so
+        # it still needs an app restart. Token-gated like the other admin routes.
+        if rel == "/Admin/BroadcastSettings" and method == "POST":
+            want = str(CFG.get("admin_token") or "")
+            got = self.headers.get("X-Admin-Token", "")
+            if not want or not secrets.compare_digest(got, want):
+                self._send(403, {"error": "admin token required"})
+                return
+            with _io_lock:
+                n = len(_subscribers)
+            broadcast({"type": "settingsUpdated", "scopes": list(SCOPES)})
+            self._send(200, {"success": True, "subscribers": n})
+            return
+
         caller, ok = self._caller()
         if not ok:
             return
@@ -2272,13 +2313,16 @@ class Handler(BaseHTTPRequestHandler):
             # scopes directly instead of /Settings/Resolved/<scope>, so without
             # this merge SCOPE_PINS never reached them.
             doc = load_user(uid)
+            row_server = self._row_server()
             for sc in SCOPES:
                 base = doc.get(sc) if isinstance(doc.get(sc), dict) else {}
                 merged = dict(base)
                 merge_flat(merged, PINS)
                 merge_flat(merged, SCOPE_PINS.get(sc, {}))
+                if isinstance(merged.get("homeSections"), list):
+                    merged["homeSections"] = _tv_alias_sections(merged["homeSections"], row_server)
                 doc[sc] = merged
-            tv_secs = _tv_home_sections(doc)
+            tv_secs = _tv_home_sections(doc, row_server)
             if tv_secs:
                 doc["tv"]["homeSections"] = tv_secs
             self._send(200, doc)
@@ -2322,7 +2366,7 @@ class Handler(BaseHTTPRequestHandler):
             if scope not in ("global", "desktop", "mobile", "tv"):
                 self._send(404, {"error": "unknown scope"})
                 return
-            resolved = resolve_profile(uid, scope)
+            resolved = resolve_profile(uid, scope, self._row_server())
             if not resolved and not load_defaults():
                 self._send(404, {"error": "No settings found"})
                 return
