@@ -205,6 +205,55 @@ _GENRE_MAP_LOCK = threading.Lock()
 _GENRE_SAMPLES = {}     # (auth, names, inc, sort, fields, per) -> (ts, response)
 _GENRE_SAMPLE_TTL = 600
 _GENRE_SAMPLE_LOCK = threading.Lock()
+# Single-genre answers (the TV's Genres page asks one query per genre, and
+# AIOStreams' SortBy=Random takes ~1-2s each under load). Cached per user and
+# exact query so the page opens instantly once warmed; the home genre-row
+# sample request prewarms the page's shape in the background.
+_SINGLE_CACHE = {}      # (auth, path, canon query) -> (ts, response)
+_SINGLE_TTL = 21600
+_SINGLE_LOCK = threading.Lock()
+_PREWARMED = {}         # (auth, names) -> ts
+_PREWARM_LOCK = threading.Lock()
+
+
+def _single_key(auth, path, qq):
+    canon = tuple(sorted((k.lower(), tuple(v)) for k, v in qq.items()))
+    return (auth, path, canon)
+
+
+def _prewarm_tv_genres(page_path, auth, uid, names):
+    """Warm the Genres page's per-genre queries (Limit 5, Random) in the
+    background. Runs once per user per name-list; failures are ignored."""
+    if not uid or not page_path or len(names) < 4 or len(names) > 40:
+        return
+    ck = (auth, tuple(n.lower() for n in names))
+    now = time.time()
+    with _PREWARM_LOCK:
+        hit = _PREWARMED.get(ck)
+        if hit and now - hit[0] < _SINGLE_TTL:
+            return
+        if len(_PREWARMED) > 50:
+            _PREWARMED.clear()
+        _PREWARMED[ck] = (now,)
+
+    def one(name):
+        params = {
+            "userId": uid, "Genres": name,
+            "IncludeItemTypes": "Movie,Series,BoxSet",
+            "ExcludeItemTypes": "Playlist,Episode,Season,Folder",
+            "CollapseBoxSetItems": "true", "Recursive": "true",
+            "Limit": "5", "SortBy": "Random", "EnableTotalRecordCount": "true",
+            "Fields": "BackdropImageTags,ParentBackdropImageTags,ParentBackdropItemId",
+        }
+        try:
+            _genre_items_response(page_path + "?" + urllib.parse.urlencode(params), auth)
+        except Exception:
+            pass
+
+    def run():
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            list(ex.map(one, names))
+    threading.Thread(target=run, daemon=True).start()
 
 
 def _qget(q, key):
@@ -293,12 +342,22 @@ def _genre_items_response(path, auth):
             return None
         qq = {k: list(v) for k, v in q.items() if k.lower() != "genres"}
         qq["GenreIds"] = [gid]
+        ck1 = _single_key(auth, u.path, qq)
+        now1 = time.time()
+        with _SINGLE_LOCK:
+            hit = _SINGLE_CACHE.get(ck1)
+            if hit and now1 - hit[0] < _SINGLE_TTL:
+                return hit[1]
         data = aios_enrich.upstream_json(
             u.path + "?" + urllib.parse.urlencode(qq, doseq=True), auth, timeout=30)
         if not isinstance(data, dict) or not isinstance(data.get("Items"), list):
             return None
         for it in data["Items"]:
             _tag_genre(it, names[0], gid)
+        with _SINGLE_LOCK:
+            if len(_SINGLE_CACHE) > 400:
+                _SINGLE_CACHE.clear()
+            _SINGLE_CACHE[ck1] = (now1, data)
         return data
     # The TV's genre-row sample request: many names, one Limit for the pool.
     # Fetch a handful of titles per genre in parallel and merge them, tagging
@@ -351,6 +410,14 @@ def _genre_items_response(path, auth):
         if len(_GENRE_SAMPLES) > 100:
             _GENRE_SAMPLES.clear()
         _GENRE_SAMPLES[ck] = (now, res)
+    # The TV's home genre row just told us the user's genre list; warm the
+    # Genres page's own per-genre queries so opening that tab is instant.
+    if len(names) >= 4:
+        threading.Thread(
+            target=_prewarm_tv_genres,
+            args=(u.path, auth, _qget(q, "userid"), names),
+            daemon=True,
+        ).start()
     return res
 
 
