@@ -799,6 +799,39 @@ def tmdb_episode_rating(tmdb_id: str, season: int, episode: int, key: str) -> di
     return result
 
 
+_TMDB_SEASON_CACHE = {}
+
+
+def tmdb_season_ratings(tmdb_id: str, season: int, key: str) -> dict:
+    """All episode scores of one season in one TMDB call (TV season screen)."""
+    ck = "%s:%d" % (tmdb_id, season)
+    hit = _TMDB_SEASON_CACHE.get(ck)
+    now = time.time()
+    if hit and now - hit[0] < _TMDB_EP_TTL:
+        return hit[1]
+    url = ("https://api.themoviedb.org/3/tv/%s/season/%d?api_key=%s"
+           % (urllib.parse.quote(tmdb_id, safe=""), season,
+              urllib.parse.quote(key, safe="")))
+    try:
+        data = _http_get_json(url, {"User-Agent": "Moonfin/1.0"}, timeout=8)
+        eps = []
+        for ep in (data.get("episodes") or []):
+            if not isinstance(ep, dict) or ep.get("episode_number") is None:
+                continue
+            eps.append({"episodeNumber": ep.get("episode_number"),
+                        "voteAverage": ep.get("vote_average"),
+                        "voteCount": ep.get("vote_count"),
+                        "name": ep.get("name"),
+                        "airDate": ep.get("air_date"),
+                        "stillPath": ep.get("still_path")})
+        result = {"success": True, "seasonNumber": data.get("season_number"),
+                  "name": data.get("name"), "episodes": eps}
+    except Exception as exc:
+        result = {"success": False, "error": f"TMDB fetch failed: {exc}"}
+    _TMDB_SEASON_CACHE[ck] = (now, result)
+    return result
+
+
 _TMDB_CO_CACHE = {}
 _TMDB_CO_TTL = 6 * 3600
 _TMDB_LOGO_CACHE = {}  # companyId -> (ts, bytes|None); logos are tiny
@@ -1722,8 +1755,25 @@ class Handler(BaseHTTPRequestHandler):
                 items = [by_id[i] for i in ids if i in by_id]
             except Exception as exc:
                 print("playlist items upstream failed (%s): %s" % (pid, exc), flush=True)
+        self._trailer_fix(items)
         self._send(200, {"Items": items, "TotalRecordCount": len(items),
                          "StartIndex": 0})
+
+    @staticmethod
+    def _trailer_fix(items):
+        """Swap unplayable/missing RemoteTrailers for the known-good link.
+
+        Playlist rows come straight from AIOStreams (not through pi-filter),
+        so the shared trailer fix map has to be applied here too. Best effort:
+        any failure leaves the items as AIOStreams sent them.
+        """
+        try:
+            if "/usr/local/bin" not in sys.path:
+                sys.path.append("/usr/local/bin")
+            import aios_enrich
+            aios_enrich.apply_trailer_fix({"Items": items})
+        except Exception:
+            pass
 
     def _avatar_route(self, uid):
         name = _avatar_name_for_uid(uid)
@@ -2088,6 +2138,16 @@ class Handler(BaseHTTPRequestHandler):
         if method == "GET" and rel in ("/Seerr/Api/settings/sonarr", "/Seerr/Api/settings/radarr"):
             self._send(200, [])
             return
+        # The search screen asks Seerr for its own results on every query even
+        # with the feature off; an empty page beats a 404 per keystroke.
+        if method == "GET" and rel == "/Seerr/Api/search":
+            try:
+                page = int((query.get("page") or ["1"])[0])
+            except ValueError:
+                page = 1
+            self._send(200, {"page": page, "totalPages": 0, "totalResults": 0,
+                             "results": []})
+            return
 
         # ---- tmdb: next episode to air (needs tmdb.key or config tmdb_key) ---
         if method == "GET" and rel == "/Tmdb/NextEpisode":
@@ -2119,6 +2179,22 @@ class Handler(BaseHTTPRequestHandler):
                                  "error": "No TMDB API key configured on the server."})
                 return
             self._send(200, tmdb_episode_rating(tmdb_id, int(season), int(episode), key))
+            return
+
+        # ---- tmdb: per-season episode ratings (TV season page) --------------
+        if method == "GET" and rel == "/Tmdb/SeasonRatings":
+            tmdb_id = (query.get("tmdbId") or [""])[0].strip()
+            season = (query.get("season") or [""])[0].strip()
+            if not (tmdb_id and season.isdigit()):
+                self._send(400, {"error": "tmdbId and season required"})
+                return
+            resolved = resolve_profile(uid, "mobile")
+            key = (resolved.get("tmdbApiKey") or tmdb_key() or "").strip()
+            if not key:
+                self._send(200, {"success": False,
+                                 "error": "No TMDB API key configured on the server."})
+                return
+            self._send(200, tmdb_season_ratings(tmdb_id, int(season), key))
             return
 
         # ---- tmdb: production companies + studio logo images ---------------
