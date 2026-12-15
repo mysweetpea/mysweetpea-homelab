@@ -221,7 +221,7 @@ def build_rows(taste, pool, played_ids, seed_item, global_ids, new_ids, limit_ma
         near = [p for p in sorted(
             ((jaccard(sg, it.get("Genres")), it) for it in pool),
             key=lambda p: p[0], reverse=True) if p[0] > 0 and p[1].get("Id") not in new_ids]
-        name = "Because You Watched %s" % (seed_item.get("Name") or "It")
+        name = "Because You Watched %s" % (seed_item.get("SeriesName") or seed_item.get("Name") or "It")
         take(near, "msp-because", name, sizes["msp-because"])
 
     # 3. Deep Cuts - good taste fit that the rotation rows never surface
@@ -506,6 +506,12 @@ def _selftest():
     assert len(seen) == len(set(seen)), "rows must not repeat items: %s" % seen
     assert by_id["msp-foryou"]["items"][0] == "h1", by_id["msp-foryou"]
     assert by_id["msp-because"]["name"] == "Because You Watched Alien"
+    # Episodes label the series, not the episode ("Food Truck" -> We Bare Bears)
+    ep_seed = {"Name": "Food Truck", "SeriesName": "We Bare Bears", "Type": "Episode",
+               "Genres": ["Horror", "Science Fiction"]}
+    ep_rows = {r["id"]: r for r in build_rows(taste, pool, {"p1"}, ep_seed,
+                                              {"h1"}, {"n1"}, limits)}
+    assert ep_rows["msp-because"]["name"] == "Because You Watched We Bare Bears", ep_rows["msp-because"]
     # because-row only carries shared-genre neighbours, never the romance odd-one-out
     assert "r1" not in by_id["msp-because"]["items"], by_id["msp-because"]
     assert by_id["msp-newforme"]["items"] == ["n1"], by_id["msp-newforme"]
