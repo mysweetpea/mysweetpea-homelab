@@ -316,7 +316,10 @@ livenessProbe:
   failureThreshold: 10
 readinessProbe:
   enabled: true
-  initialDelaySeconds: 300
-  periodSeconds: 30
+  # Probe only governs traffic: let it start checking after 15s so the pod is
+  # routable the moment Apache answers (a 300s delay blackholed the site on
+  # every restart while the app was already serving).
+  initialDelaySeconds: 15
+  periodSeconds: 10
   timeoutSeconds: 10
-  failureThreshold: 5
+  failureThreshold: 3
