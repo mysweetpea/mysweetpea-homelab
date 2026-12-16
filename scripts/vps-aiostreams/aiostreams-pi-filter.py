@@ -531,6 +531,73 @@ def _fix_tv_subtitles(j, path, ua):
     return changed
 
 
+# Samsung Tizen AVPlay decodes aac/mp3/ac3/eac3/opus/vorbis/pcm but no DTS family,
+# no TrueHD/Atmos and no FLAC inside video; no Samsung set carries a Dolby Vision
+# decoder. AIOStreams ranks MediaSources by quality, so an h264 BluRay REMUX with
+# DTS audio sits at [0]; Moonfin's detail screen starts on item.MediaSources[0],
+# Tizen getPlayMethod() answers Transcode for it, AIOStreams has no TranscodingUrl
+# and buildPlaybackUrl throws "No playback URL available" -> Playback Error with
+# nothing loaded until the member picks another version by hand.
+# Fix for Tizen UAs: drop the sources the set cannot direct-play and sort the rest
+# so the best playable one is [0] (1080p > 720p, eac3/ac3 before unknown audio,
+# AIOStreams order kept inside ties). Never empties the list.
+TV_BAD_AUDIO = {"dts", "dca", "dts-hd", "dtshd", "dts-ma", "dtsma", "dts-x", "dtsx",
+                "truehd", "mlp", "flac"}
+TV_GOOD_VIDEO = {"h264", "avc", "hevc", "h265", "hev1", "hvc1", "vp9", "mpeg2video", "av1"}
+
+
+def _tv_source_rank(ms):
+    """Sort rank for a MediaSource on a Samsung Tizen set; None = not direct-playable."""
+    streams = ms.get("MediaStreams") or []
+    video = next((s for s in streams if s.get("Type") == "Video"), None) or {}
+    audio = [s for s in streams if s.get("Type") == "Audio"]
+    dflt = None
+    if audio:
+        dflt = next((s for s in audio if s.get("Index") == ms.get("DefaultAudioStreamIndex")), None) or audio[0]
+    acodec = str((dflt or {}).get("Codec") or "").strip().lower()
+    if acodec in TV_BAD_AUDIO:
+        return None
+    vcodec = str(video.get("Codec") or "").strip().lower()
+    if vcodec and vcodec not in TV_GOOD_VIDEO:
+        return None
+    vr = str(video.get("VideoRangeType") or video.get("VideoRange") or "").upper()
+    if ("DOVI" in vr or "DOLBY" in vr) and "SDR" not in vr and "HDR" not in vr:
+        return None                                  # DV-only (profile 5): no decoder on any Samsung
+    w = video.get("Width") or 0
+    rank = 30 if w >= 3800 else 20 if w >= 1900 else 10 if w >= 1260 else 0
+    if acodec in ("eac3", "ac3"):
+        rank += 4
+    elif acodec in ("aac", "mp3", "opus", "vorbis", "pcm", "pcm_s16le", "wav"):
+        rank += 3
+    elif not acodec:
+        rank += 1                                    # unknown codec: playable last, before nothing
+    return rank
+
+
+def _tv_media_client(ua, auth):
+    """Samsung Tizen TVs and Moonfin's phone apps share the same gaps: no DTS
+    family, no TrueHD/Atmos, no FLAC inside video (and Samsung sets have no
+    Dolby Vision decoder). Their default play target is MediaSources[0]."""
+    return bool(TIZEN_UA.search(ua or "") or MOONFIN_PHONE.search(auth or ""))
+
+
+def _fix_tv_media_sources(j, ua, auth=""):
+    if not isinstance(j, dict) or not _tv_media_client(ua, auth):
+        return False
+    ms = j.get("MediaSources")
+    if not isinstance(ms, list) or len(ms) < 2 or not all(isinstance(s, dict) for s in ms):
+        return False
+    ranked = [(_tv_source_rank(s), i, s) for i, s in enumerate(ms)]
+    good = [(r, i, s) for r, i, s in ranked if r is not None]
+    if not good:
+        return False
+    keep = [s for _, _, s in sorted(good, key=lambda t: (-t[0], t[1]))]
+    if keep == ms:
+        return False
+    j["MediaSources"] = keep
+    return True
+
+
 def _filter(data, ua, path, auth):
     try:
         j = json.loads(data)
@@ -548,6 +615,11 @@ def _filter(data, ua, path, auth):
             changed = True
     if _fix_tv_subtitles(j, path, ua):
         changed = True
+    if _fix_tv_media_sources(j, ua, auth):
+        changed = True
+    for _it in (j.get("Items") or []) if isinstance(j, dict) else []:
+        if _fix_tv_media_sources(_it, ua, auth):
+            changed = True
     if aios_enrich.hydrate_list(j, path, auth):
         changed = True
     if aios_enrich.apply_trailer_fix(j):
@@ -708,6 +780,23 @@ def _selftest():
     # other UAs / other endpoints are untouched
     assert _fix_tv_subtitles(pi, "/jellyfin/u/t/Items/x/PlaybackInfo", "Mozilla/5.0") is False
     assert _fix_tv_subtitles(pi, "/jellyfin/u/t/Items", tizen) is False
+    # Tizen MediaSources: DTS/TrueHD/DV-only dropped (AVPlay can't decode them), best playable first
+    def _src(sid, vcodec, acodec, w=1920, vr="SDR"):
+        streams = [{"Type": "Video", "Index": 0, "Codec": vcodec, "Width": w, "VideoRangeType": vr}]
+        if acodec is not None:
+            streams.append({"Type": "Audio", "Index": 1, "Codec": acodec})
+        return {"Id": sid, "DefaultAudioStreamIndex": 1, "MediaStreams": streams}
+    tvsrc = {"MediaSources": [
+        _src("dts0", "h264", "dts"), _src("dts1", "h264", "dts"),
+        _src("eac3", "h264", "eac3"), _src("web", "h264", None),
+        _src("sd", "h264", "eac3", 1280), _src("dv", "h264", "eac3", 1920, "DOVI"),
+    ]}
+    assert _fix_tv_media_sources(tvsrc, tizen) is True
+    assert [s["Id"] for s in tvsrc["MediaSources"]] == ["eac3", "web", "sd"], [s["Id"] for s in tvsrc["MediaSources"]]
+    assert _fix_tv_media_sources({"MediaSources": [_src("a", "h264", "dts"), _src("b", "h264", "eac3")]}, "Mozilla/5.0") is False
+    assert _fix_tv_media_sources({"MediaSources": [_src("a", "h264", "dts"), _src("b", "h264", "eac3")]}, "Mozilla/5.0", 'Client="Moonfin for iOS"') is True
+    allbad = {"MediaSources": [_src("a", "h264", "dts"), _src("b", "h264", "truehd")]}
+    assert _fix_tv_media_sources(allbad, tizen) is False and len(allbad["MediaSources"]) == 2
     # LatestItemsExcludes injection on /Users/<id> + /Users/Me (latest-loader no-op)
     assert USERS_CFG_RE.search("/jellyfin/u/t/Users/" + "a" * 32)
     assert USERS_CFG_RE.search("/Users/Me")
