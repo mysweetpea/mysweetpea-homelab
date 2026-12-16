@@ -30,6 +30,7 @@ byte-for-byte.
 """
 import http.client
 import json
+import os
 import re
 import sys
 import threading
@@ -137,6 +138,8 @@ def _filt_obj(obj, require_h264=False, max_bitrate=None):
         keep = capped or keep          # never blank the list over a bitrate cap
     if keep and len(keep) < len(ms):
         obj["MediaSources"] = keep
+        if isinstance(obj.get("MediaSourceCount"), int):
+            obj["MediaSourceCount"] = len(keep)
         return True
     return False
 
@@ -627,6 +630,8 @@ def _fix_media_sources(j, ua, auth=""):
     if keep == ms:
         return False
     j["MediaSources"] = keep
+    if isinstance(j.get("MediaSourceCount"), int):
+        j["MediaSourceCount"] = len(keep)
     return True
 
 
@@ -689,6 +694,22 @@ class Handler(BaseHTTPRequestHandler):
             body = self.rfile.read(n) if n else None
             hdrs = {k: v for k, v in self.headers.items() if k.lower() not in HOP}
             auth = self.headers.get("Authorization", "")
+            if self.command == "POST" and self.path.split("?")[0].lower().endswith("clientlog/document"):
+                # Moonfin client crash reports / diagnostic logs (Roku posts the
+                # tail saved before its last crash on the next launch). Keep the
+                # body for review instead of handing it to AIOStreams.
+                try:
+                    d = "/home/ubuntu/moonfin-clientlog"
+                    os.makedirs(d, exist_ok=True)
+                    fn = os.path.join(d, time.strftime("%Y%m%d-%H%M%S") + "-clientlog.txt")
+                    with open(fn, "wb") as f:
+                        f.write(body or b"")
+                    sys.stderr.write("pi-filter: saved clientlog %s (%d bytes)\n" % (fn, n))
+                except Exception as e:
+                    sys.stderr.write("pi-filter: clientlog save failed (%s)\n" % e)
+                self.send_response(204)
+                self.end_headers()
+                return
             if self.command == "GET" and _has_genre_query(self.path):
                 # AIOStreams ignores ?Genres= on /Items; answer via GenreIds=.
                 gj = _genre_items_response(self.path, auth)
@@ -818,13 +839,14 @@ def _selftest():
         if acodec is not None:
             streams.append({"Type": "Audio", "Index": 1, "Codec": acodec})
         return {"Id": sid, "DefaultAudioStreamIndex": 1, "MediaStreams": streams}
-    tvsrc = {"MediaSources": [
+    tvsrc = {"MediaSourceCount": 6, "MediaSources": [
         _src("dts0", "h264", "dts"), _src("dts1", "h264", "dts"),
         _src("eac3", "h264", "eac3"), _src("web", "h264", None),
         _src("sd", "h264", "eac3", 1280), _src("dv", "h264", "eac3", 1920, "DOVI"),
     ]}
     assert _fix_media_sources(tvsrc, tizen) is True
     assert [s["Id"] for s in tvsrc["MediaSources"]] == ["eac3", "web", "sd"], [s["Id"] for s in tvsrc["MediaSources"]]
+    assert tvsrc["MediaSourceCount"] == 3, tvsrc["MediaSourceCount"]
     roku = {"MediaSources": [_src("dts", "h264", "dts"), _src("eac3", "h264", "eac3"), _src("sd", "h264", "eac3", 1280)]}
     assert _fix_media_sources(roku, "Roku/DVP-9.10 (059.10E04111A)") is True
     assert [s["Id"] for s in roku["MediaSources"]] == ["eac3", "sd"]
