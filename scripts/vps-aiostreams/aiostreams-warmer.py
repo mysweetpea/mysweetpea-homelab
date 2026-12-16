@@ -33,6 +33,7 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 
 BASE = 'https://aiostreams.mysweetpea.cc/jellyfin'
+MOONFIN_BASE = 'https://moonfin.mysweetpea.cc'  # the TVs'/Roku's host (mount rewrite in nginx)
 MOUNT = ''  # per-run '/<uuid>/<encpw>' (set first in main) so edge-cache keys
             # match the apps: nginx canonicalizes mount+bare lanes to the uuid.
 CREDS = '/root/.aiostreams-warmer-creds.json'
@@ -89,7 +90,7 @@ def log(msg):
         pass
 
 
-def call(path, token=None, timeout=90, method='GET', body=None):
+def call(path, token=None, timeout=90, method='GET', body=None, base=None):
     if _DEADLINE[0] is not None:
         # Enforce the run budget per-call: a slow upstream near the deadline
         # gets a short timeout instead of overrunning the whole run.
@@ -98,7 +99,7 @@ def call(path, token=None, timeout=90, method='GET', body=None):
     data = json.dumps(body).encode() if body is not None else None
     if data:
         hdr['Content-Type'] = 'application/json'
-    req = urllib.request.Request(BASE + MOUNT + path, data=data, headers=hdr, method=method)
+    req = urllib.request.Request((base or (BASE + MOUNT)) + path, data=data, headers=hdr, method=method)
     t0 = time.time()
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         raw = resp.read().decode('utf-8', 'replace')
@@ -208,10 +209,10 @@ def main():
 
     meta_ids = []
 
-    def warm(utok, path, label):
+    def warm(utok, path, label, base=None):
         nonlocal ok, bad
         try:
-            d, _ = call(path, utok)
+            d, _ = call(path, utok, base=base)
             ok += 1
             for i in items_of(d):
                 if i.get('Id'):
@@ -295,6 +296,22 @@ def main():
             warm(utok, '/Users/%s/Items?ParentId=%s&Recursive=true&IncludeItemTypes=%s&SortBy=SortName'
                  '&SortOrder=Ascending&Limit=1&EnableTotalRecordCount=true'
                  % (uid, vid, q('Movie,Series')), 'bar-count %s' % vid[:12])
+
+        # Roku media-bar "recently released" pool: the Roku app queries /Items/
+        # with the uid in the query, lowercase arg names and today's date window,
+        # on the moonfin host - a cache key of its own (different host + uri), and
+        # each library takes 3-5 s cold on the Roku's first home load. Replay the
+        # Roku's exact shape so its launch finds them warm.
+        roku_fields = q('Overview,People,Genres,CommunityRating,CriticRating,OfficialRating,'
+                        'ProductionYear,RunTimeTicks,ChildCount,ProviderIds,RemoteTrailers')
+        for vid in BAR_CATALOGS:
+            warm(utok,
+                 '/Items/?excludeitemtypes=BoxSet%2CCollectionFolder&fields=%s&filters=IsUnplayed'
+                 '&hasbackdrop=true&includeitemtypes=Movie%%2CSeries&limit=40&maxpremieredate=%s'
+                 '&parentid=%s&persontypes=Actor%%2CGuestStar&recursive=true&sortby=PremiereDate'
+                 '&sortorder=Descending&userid=%s'
+                 % (roku_fields, maxpremiere, vid, uid),
+                 'roku-bar %s' % vid[:12], base=MOONFIN_BASE)
 
         # Resume / NextUp / Upcoming + common home rows (exact client shapes)
         cutoff = q((datetime.now(timezone.utc) - timedelta(days=90)).isoformat().replace('+00:00', 'Z'))

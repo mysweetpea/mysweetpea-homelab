@@ -1607,6 +1607,22 @@ def _aios_persona_op(pid: str, name: str, remove: bool, _valid_pin: str = None, 
 # --------------------------------------------------------------------------
 # request handler
 # --------------------------------------------------------------------------
+class _CIQuery(dict):
+    """parse_qs result with case-insensitive .get(): the Roku app lowercases
+    query names (tmdbid=, episode=), the Core apps send camelCase (tmdbId=);
+    the routes below read one spelling."""
+
+    def __init__(self, pairs):
+        super().__init__(pairs)
+        self._ci = {str(k).lower(): v for k, v in pairs.items()}
+
+    def get(self, key, default=None):
+        v = dict.get(self, key)
+        if v is not None:
+            return v
+        return self._ci.get(str(key).lower(), default)
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "moonbase-lite"
 
@@ -1873,7 +1889,7 @@ class Handler(BaseHTTPRequestHandler):
     def _route(self, method: str):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path.rstrip("/") or "/"
-        query = urllib.parse.parse_qs(parsed.query)
+        query = _CIQuery(urllib.parse.parse_qs(parsed.query))
         if path.startswith("/SimilarPlus/"):
             self._similar_plus_route(path, query)
             return
@@ -2192,6 +2208,16 @@ class Handler(BaseHTTPRequestHandler):
             return
         if method == "GET" and rel in ("/Seerr/Api/settings/sonarr", "/Seerr/Api/settings/radarr"):
             self._send(200, [])
+            return
+        # Seerr's public settings + the caller's Seerr account are asked on
+        # detail screens even with the feature off (Roku SeerrUtils): a 404
+        # there logs an error per screen. Answer the feature-off shapes.
+        if method == "GET" and rel == "/Seerr/Api/settings/public":
+            self._send(200, {"initialized": True, "title": "Seerr",
+                             "movie4kEnabled": False, "series4kEnabled": False})
+            return
+        if method == "GET" and rel == "/Seerr/Api/auth/me":
+            self._send(200, {"id": 0, "displayName": "", "settings": {}})
             return
         # The search screen asks Seerr for its own results on every query even
         # with the feature off; an empty page beats a 404 per keystroke.
