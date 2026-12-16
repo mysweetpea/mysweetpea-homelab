@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Quick Connect · MySweetPea</title>
+<style>
+  html{color-scheme:dark}
+  body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0C1316;color:#EDF3F4;font-family:Inter,system-ui,-apple-system,sans-serif}
+  main{width:min(92vw,360px);text-align:center;padding:28px;border-radius:18px;background:rgba(255,255,255,.04);border:1px solid rgba(143,175,181,.22)}
+  h1{font-size:19px;margin:0 0 10px;font-weight:600}
+  p{font-size:14px;line-height:1.5;color:#9DB0B3;margin:0 0 14px}
+  a{color:#A9D2C3}
+  .spin{width:26px;height:26px;margin:6px auto 14px;border:3px solid rgba(143,175,181,.2);border-top-color:#8FAFB5;border-radius:50%;animation:s .8s linear infinite}
+  @keyframes s{to{transform:rotate(360deg)}}
+</style>
+</head>
+<body>
+<main>
+  <div class="spin" aria-hidden="true"></div>
+  <h1>Opening Quick Connect…</h1>
+  <p id="msg">Taking you to the page where you approve this device.</p>
+  <p><a id="go" href="https://dashboard.mysweetpea.cc/quickconnect">Continue to dashboard.mysweetpea.cc</a></p>
+</main>
+<script>
+(function () {
+  // The QR is <server>/web/#/quickconnect?code=123456 — the code is in the URL
+  // fragment, which browsers never send to a server, so this page reads it
+  // locally and forwards to the dashboard's approval screen.
+  var raw = (location.hash || '') + '&' + (location.search || '');
+  var m = raw.match(/[?&#]code=(\d{6})/);
+  var dest = 'https://dashboard.mysweetpea.cc/quickconnect' + (m ? '?code=' + m[1] : '');
+  var a = document.getElementById('go');
+  if (a) a.href = dest;
+  location.replace(dest);
+})();
+</script>
+</body>
+</html>
