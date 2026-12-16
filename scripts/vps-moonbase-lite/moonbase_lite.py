@@ -1228,11 +1228,12 @@ def similar_plus(auth_header: str, caller: dict, item_id: str):
             continue
         rel = str(m.get("release_date") or m.get("first_air_date") or "")
         tag = image_tag(m.get("poster_path"))
+        btag = image_tag(m.get("backdrop_path"), "original") if m.get("backdrop_path") else None
         entry = {"Id": minted, "Name": name, "SortName": name,
                  "ServerId": item.get("ServerId") or "",
                  "Type": "Movie" if mtype == "movie" else "Series",
                  "ImageTags": ({"Primary": tag} if tag else {}),
-                 "BackdropImageTags": [],
+                 "BackdropImageTags": ([btag] if btag else []),
                  "PrimaryImageAspectRatio": 0.6666667,
                  "ProviderIds": {"Tmdb": str(m.get("id"))},
                  "UserData": {"Played": False, "PlayCount": 0,
