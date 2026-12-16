@@ -306,7 +306,7 @@ def main():
                         'ProductionYear,RunTimeTicks,ChildCount,ProviderIds,RemoteTrailers')
         for vid in BAR_CATALOGS:
             warm(utok,
-                 '/Items/?excludeitemtypes=BoxSet%2CCollectionFolder&fields=%s&filters=IsUnplayed'
+                 '/Items/?excludeitemtypes=BoxSet%%2CCollectionFolder&fields=%s&filters=IsUnplayed'
                  '&hasbackdrop=true&includeitemtypes=Movie%%2CSeries&limit=40&maxpremieredate=%s'
                  '&parentid=%s&persontypes=Actor%%2CGuestStar&recursive=true&sortby=PremiereDate'
                  '&sortorder=Descending&userid=%s'
