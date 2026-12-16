@@ -466,6 +466,12 @@ def _service_token_get():
 _QC = {}
 _QC_LOCK = threading.Lock()
 _QC_TTL = 600
+# Where a Quick Connect code is approved: the dashboard's member page (OIDC
+# login, then one tap). Sent as VerificationUri/VerificationUriComplete on
+# Initiate (the device-code extras Moonfin clients read): Core's QR, the
+# "open this link" line and the Tizen QR (which builds <server>/web/#/quickconnect
+# itself) all end up there.
+QC_APPROVE_URL = "https://dashboard.mysweetpea.cc/quickconnect"
 
 
 def _qc_purge():
@@ -1976,7 +1982,9 @@ class Handler(BaseHTTPRequestHandler):
             print("qc initiate secret=%s code=%s pending=%d"
                   % (secret[:8], code, len(_QC)), flush=True)
             self._send(200, {"Secret": secret, "Code": code,
-                             "Authenticated": False, "AppName": None})
+                             "Authenticated": False, "AppName": None,
+                             "VerificationUri": QC_APPROVE_URL,
+                             "VerificationUriComplete": QC_APPROVE_URL + "?code=" + code})
             return
         if rel == "/QuickConnect/Connect" and method == "GET":
             key = (query.get("Secret") or query.get("secret") or [""])[0]
