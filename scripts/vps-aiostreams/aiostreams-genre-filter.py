@@ -21,6 +21,7 @@ import os
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 UPSTREAM = ("127.0.0.1", 3000)
@@ -116,32 +117,33 @@ def _genre_counts(items, hdrs):
     """ItemCounts per genre: Moonfin drops every genre whose count is 0
     (all_genres_screen -> .where(itemCount > 0)), and AIOStreams sends none,
     which is what made the Genres tab say 'No Genre Found'.
-    ponytail: serial per-genre count queries (~0.03s each, 27 genres), cached 6h.
-    Per-user: counts and visibility differ per member, so cache by auth token.
-    """
-    key = _akey(hdrs)
+    Keyed by the user id (stable across token rotation) not the auth token: a
+    fresh sign-in used to re-run all the count queries (measured 26-28 s cold),
+    and the queries now run in parallel instead of serially."""
+    uid = _uid(hdrs)
     now = time.time()
-    hit = _counts.get(key)
+    if not uid:
+        return (_counts.get(_akey(hdrs)) or {}).get("map", {})
+    hit = _counts.get(uid)
     if hit and hit["map"] and now - hit["t"] < CACHE_TTL:
         return hit["map"]
-    uid = _uid(hdrs)
-    if not uid:
-        return (hit or {}).get("map", {})
-    out = {}
-    for it in items:
-        gid = it.get("Id")
-        if not gid:
-            continue
+    gids = [it.get("Id") for it in items if it.get("Id")]
+
+    def _one(gid):
         try:
             _st, data = _upstream(
                 "/jellyfin/Users/%s/Items?GenreIds=%s&Limit=1&Recursive=true"
                 "&EnableTotalRecordCount=true&IncludeItemTypes=Movie,Series" % (uid, gid), hdrs)
-            n = int(json.loads(data).get("TotalRecordCount") or 0)
+            return gid, max(int(json.loads(data).get("TotalRecordCount") or 0), 1)
         except Exception:
-            n = 0
-        out[gid] = max(n, 1)   # never 0: the client re-checks real items per genre
+            return gid, 0
+
+    out = {}
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        for gid, n in ex.map(_one, gids):
+            out[gid] = n   # never 0: the client re-checks real items per genre
     if out:
-        _counts[key] = {"t": now, "map": out}
+        _counts[uid] = {"t": now, "map": out}
     return out or (hit or {}).get("map", {})
 
 
