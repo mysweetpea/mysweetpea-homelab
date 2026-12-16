@@ -250,6 +250,11 @@ SCOPE_PINS = {
         "defaultAudioLanguage": "originallanguage",
         "fallbackAudioLanguage": "eng",
         "defaultSubtitleLanguage": "eng",
+        # Roku: keep the diagnostic tail + send the crash report to the server on
+        # the launch after a crash (POST /ClientLog/Document -> captured on the
+        # VPS). Without these a BrightScript crash leaves no trace to read.
+        "diagnosticLoggingEnabled": True,
+        "crashReportsEnabled": True,
     },
     "desktop": {
         # AIOStreams-style labelled sidebar instead of the icon-only top bar.
