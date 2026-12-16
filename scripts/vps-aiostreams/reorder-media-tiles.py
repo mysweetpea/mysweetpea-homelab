@@ -29,14 +29,14 @@ ud = json.load(urllib.request.urlopen(
     urllib.request.Request(base + "/api/v1/user", headers=H), timeout=20))["data"]["userData"]
 
 ORDER = [
-    "tsfe3b0.netflix-movies", "tsfe3b0.hulu-shows", "tsfe3b0.crunchyroll-movies",
-    "tsfe3b0.disney-shows", "tsfe3b0.prime-movies", "tsfe3b0.hbo-shows",
-    "tsfe3b0.paramount-movies", "tsfe3b0.peacock-shows", "tsfe3b0.apple-movies",
-    "tsfe3b0.discovery-shows", "tsfe3b0.canal-movies",
-    "tsfe3b0.netflix-shows", "tsfe3b0.hulu-movies", "tsfe3b0.crunchyroll-shows",
-    "tsfe3b0.disney-movies", "tsfe3b0.prime-shows", "tsfe3b0.hbo-movies",
-    "tsfe3b0.paramount-shows", "tsfe3b0.peacock-movies", "tsfe3b0.apple-shows",
-    "tsfe3b0.canal-shows",
+    "tsge3b0.netflix-movies", "tsge3b0.hulu-shows", "tsge3b0.crunchyroll-movies",
+    "tsge3b0.disney-shows", "tsge3b0.prime-movies", "tsge3b0.hbo-shows",
+    "tsge3b0.paramount-movies", "tsge3b0.peacock-shows", "tsge3b0.apple-movies",
+    "tsge3b0.discovery-shows", "tsge3b0.canal-movies",
+    "tsge3b0.netflix-shows", "tsge3b0.hulu-movies", "tsge3b0.crunchyroll-shows",
+    "tsge3b0.disney-movies", "tsge3b0.prime-shows", "tsge3b0.hbo-movies",
+    "tsge3b0.paramount-shows", "tsge3b0.peacock-movies", "tsge3b0.apple-shows",
+    "tsge3b0.canal-shows",
 ]
 
 mods = ud.get("catalogModifications", [])

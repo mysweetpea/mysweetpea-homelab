@@ -354,7 +354,7 @@ addon's returns exactly).
   `watch_region=FR` (US → 0 results). Single-segment URL form
   `/catalog/<type>/<id>.json` carries `.json` on the id segment — strip before lookup.
 - Fleet wiring: the 21 old streamer catalogs (`75de3b0.nfx/amp/dnp/hbm/hlu/pmp/pcp/atp/cru/dpe/cpd`)
-  were swapped in place via catalogModifications → `tsfe3b0.<svc>-movies|-shows` (enabled),
+  were swapped in place via catalogModifications → `tsge3b0.<svc>-movies|-shows` (enabled),
   old entries appended `enabled:false` (un-referenced catalogs default-enable — they MUST
   stay referenced as disabled). Net: same names + display order, deeper content.
   `mediaBarLibraryIds` Netflix-Movies id updated in defaults.json + user file +
@@ -542,7 +542,7 @@ now filter `homeSections`), so the fleet list is authoritative.
    need pins.json entries + their own login).
 3. **New Releases** — tmdb-search v1.4.0 adds a rolling 8-week
    release-window pair (dates computed per request); registered as mods
-   `tsfe3b0.new-releases-movies/-shows` at the FRONT of the catalog array.
+   `tsge3b0.new-releases-movies/-shows` at the FRONT of the catalog array.
 4. **Rotation CORE** — streamer + Popular pairs REMOVED from home
    (netflix/hulu/crunchyroll/disney/popular; still browsable via the hub).
    CORE = Trending m/s, New Releases m/s, Anime m/s; features unchanged
