@@ -55,6 +55,59 @@ MOBILE_TV = re.compile(r"Roku|CFNetwork|Darwin|Dalvik|okhttp", re.I)
 MOONFIN_PHONE = re.compile(r'Client="Moonfin for (?:iOS|Android)"', re.I)
 BITRATE_CAP = 12_000_000
 UID_RE = re.compile(r"/Users/([0-9a-fA-F]{32})/Items/")
+# GET /Users/<uid> and /Users/Me carry the user Configuration Smart-TV reads
+# (getUserConfiguration -> readCurrentUser). See _inject_latest_excludes.
+USERS_CFG_RE = re.compile(r"/Users/(?:[0-9a-fA-F]{32}|Me)$")
+_VIEW_IDS = {"at": 0.0, "ids": []}
+_VIEW_IDS_LOCK = threading.Lock()
+
+
+def _all_view_ids(path, auth):
+    """Ids of every /UserViews entry, cached 30 min (mount-lane prefix from path)."""
+    now = time.time()
+    with _VIEW_IDS_LOCK:
+        if _VIEW_IDS["ids"] and now - _VIEW_IDS["at"] < 1800:
+            return _VIEW_IDS["ids"]
+    prefix = path.split("?")[0].split("/Users/")[0]
+    conn = http.client.HTTPConnection(*UPSTREAM, timeout=30)
+    try:
+        conn.request("GET", prefix + "/UserViews",
+                     headers={"Authorization": auth, "Host": "127.0.0.1"})
+        resp = conn.getresponse()
+        raw = resp.read()
+    finally:
+        conn.close()
+    if resp.status != 200:
+        return _VIEW_IDS["ids"]
+    d = json.loads(raw)
+    items = d if isinstance(d, list) else (d.get("Items") or [])
+    ids = [i.get("Id") for i in items if isinstance(i, dict) and i.get("Id")]
+    if ids:
+        with _VIEW_IDS_LOCK:
+            _VIEW_IDS.update(at=now, ids=ids)
+    return ids
+
+
+def _inject_latest_excludes(j, path, auth):
+    """Put every library into Configuration.LatestItemsExcludes on /Users/<id>.
+
+    Smart-TV 3.1.1 runs loadLatestAndRecentlyReleased on every home load and
+    fires 170 x 2 requests (Items/Latest + recently released, ~0.24 s each)
+    through its 4-slot mediaServerQueue - ~6 s during which the picked rows
+    wait. The household layout has no latest/recently-released rows, so
+    excluding every library turns that loader into a no-op. rowLibraries() is
+    the only consumer of LatestItemsExcludes in the app.
+    """
+    if not isinstance(j, dict) or not USERS_CFG_RE.search(path.split("?")[0]):
+        return False
+    cfg = j.get("Configuration")
+    if not isinstance(cfg, dict) or cfg.get("LatestItemsExcludes"):
+        return False
+    ids = _all_view_ids(path, auth)
+    if not ids:
+        return False
+    cfg["LatestItemsExcludes"] = ids
+    return True
 HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
        "te", "trailers", "transfer-encoding", "upgrade", "accept-encoding"}
 
@@ -486,6 +539,8 @@ def _filter(data, ua, path, auth):
     changed = _fix_series(j, path, auth)
     if _fix_series_batch(j, path, auth):
         changed = True
+    if _inject_latest_excludes(j, path, auth):
+        changed = True
     if _fix_view_ar(j):
         changed = True
     for _it in (j.get("Items") or []) if isinstance(j, dict) else []:
@@ -653,6 +708,18 @@ def _selftest():
     # other UAs / other endpoints are untouched
     assert _fix_tv_subtitles(pi, "/jellyfin/u/t/Items/x/PlaybackInfo", "Mozilla/5.0") is False
     assert _fix_tv_subtitles(pi, "/jellyfin/u/t/Items", tizen) is False
+    # LatestItemsExcludes injection on /Users/<id> + /Users/Me (latest-loader no-op)
+    assert USERS_CFG_RE.search("/jellyfin/u/t/Users/" + "a" * 32)
+    assert USERS_CFG_RE.search("/Users/Me")
+    assert not USERS_CFG_RE.search("/jellyfin/u/t/UserViews")
+    _VIEW_IDS.update(at=time.time(), ids=["a2" + "0" * 30])
+    ubody = json.dumps({"Id": "x", "Configuration": {"LatestItemsExcludes": [], "AudioLanguages": []}}).encode()
+    uout, uch = _filter(ubody, "Mozilla/5.0", "/jellyfin/u/t/Users/" + "a" * 32, "")
+    assert uch and b'"LatestItemsExcludes":["a2' in uout, uout[:200]
+    # already-set lists and other paths are left alone
+    ubody2 = json.dumps({"Id": "x", "Configuration": {"LatestItemsExcludes": ["z"]}}).encode()
+    assert _filter(ubody2, "Mozilla/5.0", "/jellyfin/u/t/Users/" + "a" * 32, "")[1] is False
+    _VIEW_IDS.update(at=0.0, ids=[])
     print("selftest ok")
 
 
