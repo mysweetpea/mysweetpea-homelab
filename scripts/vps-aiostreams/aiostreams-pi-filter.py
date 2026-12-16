@@ -640,7 +640,18 @@ def _filter(data, ua, path, auth):
         j = json.loads(data)
     except Exception:
         return data, False
-    changed = _fix_series(j, path, auth)
+    if isinstance(j, list) and path.split("?")[0].lower().endswith("additionalparts"):
+        # Jellyfin answers a QueryResult ({Items, TotalRecordCount}); AIOStreams
+        # sends a bare array. The Roku player calls chainLookup(parts, "Items")
+        # -> rootPath.LookupCI on an roArray -> runtime error &hf4
+        # ("Member function not found ... in roArray") and the channel dies.
+        # Wrap it so every client sees the Jellyfin shape.
+        j = {"Items": j, "TotalRecordCount": len(j)}
+        changed = True
+    else:
+        changed = False
+    if _fix_series(j, path, auth):
+        changed = True
     if _fix_series_batch(j, path, auth):
         changed = True
     if _inject_latest_excludes(j, path, auth):
@@ -878,6 +889,11 @@ def _selftest():
     ubody2 = json.dumps({"Id": "x", "Configuration": {"LatestItemsExcludes": ["z"]}}).encode()
     assert _filter(ubody2, "Mozilla/5.0", "/jellyfin/u/t/Users/" + "a" * 32, "")[1] is False
     _VIEW_IDS.update(at=0.0, ids=[])
+    # AdditionalParts: AIOStreams bare array -> Jellyfin QueryResult (Roku chainLookup crash)
+    ap_out, ap_ch = _filter(b"[]", "Mozilla/5.0", "/jellyfin/u/t/Videos/" + "a" * 32 + "/AdditionalParts", "")
+    assert ap_ch and json.loads(ap_out) == {"Items": [], "TotalRecordCount": 0}, ap_out
+    ap_out2, ap_ch2 = _filter(b'[{"Id":"x"}]', "Mozilla/5.0", "/Videos/" + "a" * 32 + "/AdditionalParts?UserId=1", "")
+    assert ap_ch2 and json.loads(ap_out2)["Items"] == [{"Id": "x"}], ap_out2
     print("selftest ok")
 
 
