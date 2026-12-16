@@ -693,6 +693,23 @@ def _filter(data, ua, path, auth):
     return out, True
 
 
+def _roku_image_path(path):
+    """Clamp artwork dimensions for phones/TVs named Roku: the app asks for
+    1920x1080 backdrops on a 720p-class box (console warns 'texture larger than
+    the UI resolution'); 1280x720 is a quarter of the pixels. Only the size
+    args change; the Tag and every other param pass through untouched."""
+    if "/Images/" not in path:
+        return path
+    for name, cap in (("maxwidth", 1280), ("maxheight", 720)):
+        def _sub(m, cap=cap):
+            try:
+                return "%s%s" % (m.group(1), min(int(m.group(2)), cap))
+            except ValueError:
+                return m.group(0)
+        path = re.sub(r"(?i)(\b%s=)(\d+)" % name, _sub, path)
+    return path
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -721,6 +738,19 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_response(204)
                 self.end_headers()
                 return
+            if self.command == "GET" and re.search(r"(?i)/items/[0-9a-f]{32}/collections$", self.path.split("?")[0]):
+                # Jellyfin answers {Items:[...]} with the collections holding the
+                # item. AIOStreams answers nothing, and the app then lists EVERY
+                # BoxSet (limit=500, recursive) to work out membership - a slow
+                # fallback on every detail page. Answer the Jellyfin shape.
+                data = b'{"Items":[],"TotalRecordCount":0}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(data)
+                return
             if self.command == "GET" and _has_genre_query(self.path):
                 # AIOStreams ignores ?Genres= on /Items; answer via GenreIds=.
                 gj = _genre_items_response(self.path, auth)
@@ -735,7 +765,10 @@ class Handler(BaseHTTPRequestHandler):
                     self.wfile.write(data)
                     return
             conn = http.client.HTTPConnection(*UPSTREAM, timeout=60)
-            conn.request(self.command, self.path, body=body, headers=hdrs)
+            req_path = self.path
+            if "roku" in self.headers.get("User-Agent", "").lower():
+                req_path = _roku_image_path(req_path)
+            conn.request(self.command, req_path, body=body, headers=hdrs)
             resp = conn.getresponse()
             data = resp.read()
             conn.close()
@@ -894,6 +927,13 @@ def _selftest():
     assert ap_ch and json.loads(ap_out) == {"Items": [], "TotalRecordCount": 0}, ap_out
     ap_out2, ap_ch2 = _filter(b'[{"Id":"x"}]', "Mozilla/5.0", "/Videos/" + "a" * 32 + "/AdditionalParts?UserId=1", "")
     assert ap_ch2 and json.loads(ap_out2)["Items"] == [{"Id": "x"}], ap_out2
+    # Roku artwork clamp: only oversized dimensions change, other args untouched
+    assert _roku_image_path("/Items/x/Images/Backdrop?maxHeight=1080&maxWidth=1920&quality=90&Tag=aB") == \
+        "/Items/x/Images/Backdrop?maxHeight=720&maxWidth=1280&quality=90&Tag=aB"
+    assert _roku_image_path("/items/x/images/Primary?maxheight=240&maxwidth=427") == \
+        "/items/x/images/Primary?maxheight=240&maxwidth=427"
+    assert _roku_image_path("/Items/x/Images/Backdrop?tag=z&maxwidth=1920") == \
+        "/Items/x/Images/Backdrop?tag=z&maxwidth=1280"
     print("selftest ok")
 
 
