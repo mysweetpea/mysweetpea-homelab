@@ -129,7 +129,7 @@
       ],
       "webhookId": "tg-tg-help",
       "parameters": {
-        "text": "🤖 *SweetPea Admin Bot*\n══════════════════════════\n\n🔑 `/invite sweetpea` — Sweet Pea tier code (family/friends)\n🌱 `/invite seedling` — Seedling tier code (manual override)\n🌿 `/refer [fam|pea] &lt;name&gt; &lt;email&gt;` — Mints a code and emails the invite (bare `/refer` lists pending)\n\n📋 `/pending` — Donors awaiting verification\n✅ `/verify &lt;id&gt; [sweetpea|seedling]` — Approve donor → generate code → email\n❌ `/reject &lt;id&gt;` — Reject donor → email rejection\n\n📊 `/status &lt;username or email&gt;` — Donor details\n📧 `/resend &lt;username or email&gt;` — Reset password &amp; resend\n🚫 `/suspend &lt;username or email&gt;` — Disable access\n🟢 `/unsuspend &lt;username or email&gt;` — Re-enable access\n\n📜 `/list` — Active donors\n👥 `/allsubs` — All donors\n🔢 `/count` — Database dashboard\n\n🔑 `/allcodes` — Every code\n🟢 `/available` — Unused codes\n🔴 `/usedcodes` — Redeemed codes\n🔍 `/search &lt;query&gt;` — Find donor by name, username, or email\n\n🗑️ `/delsub &lt;username or email&gt;` — Remove donor\n🗑️ `/delcode &lt;code&gt;` — Remove code\n🖥️ `/dbstatus` — Database health\n\n🚨 `/incident &lt;title&gt;, &lt;desc&gt;` — Post an incident (bare `/incident` lists open ones)\n✅ `/resolve &lt;id&gt;` — Resolve an incident\n🗑️ `/delinc &lt;id&gt;` — Delete an incident\n\n❓ `/help` — This menu\n\n_Tip: for donor commands you can use either the username or the email address._",
+        "text": "🤖 <b>SweetPea Admin Bot</b>\n══════════════════════════\n\n🔑 <code>/invite sweetpea</code> — Sweet Pea tier code (family/friends)\n🌱 <code>/invite seedling</code> — Seedling tier code (manual override)\n🌿 <code>/refer [fam|pea] &lt;name&gt; &lt;email&gt;</code> — Mints a code and emails the invite (bare <code>/refer</code> lists pending)\n\n📋 <code>/pending</code> — Donors awaiting verification\n✅ <code>/verify &lt;id&gt; [sweetpea|seedling]</code> — Approve donor → generate code → email\n❌ <code>/reject &lt;id&gt;</code> — Reject donor → email rejection\n\n📊 <code>/status &lt;username or email&gt;</code> — Donor details\n📧 <code>/resend &lt;username or email&gt;</code> — Reset password &amp; resend\n🚫 <code>/suspend &lt;username or email&gt;</code> — Disable access\n🟢 <code>/unsuspend &lt;username or email&gt;</code> — Re-enable access\n\n📜 <code>/list</code> — Active donors\n👥 <code>/allsubs</code> — All donors\n🔢 <code>/count</code> — Database dashboard\n\n🔑 <code>/allcodes</code> — Every code\n🟢 <code>/available</code> — Unused codes\n🔴 <code>/usedcodes</code> — Redeemed codes\n🔍 <code>/search &lt;query&gt;</code> — Find donor by name, username, or email\n\n🗑️ <code>/delsub &lt;username or email&gt;</code> — Remove donor\n🗑️ <code>/delcode &lt;code&gt;</code> — Remove code\n🖥️ <code>/dbstatus</code> — Database health\n\n🚨 <code>/incident &lt;title&gt;, &lt;desc&gt;</code> — Post an incident (bare <code>/incident</code> lists open ones)\n✅ <code>/resolve &lt;id&gt;</code> — Resolve an incident\n🗑️ <code>/delinc &lt;id&gt;</code> — Delete an incident\n\n❓ <code>/help</code> — This menu\n\n<i>Tip: for donor commands you can use either the username or the email address.</i>",
         "chatId": "={{ $('Parse Command').item.json.chatId }}",
         "additionalFields": {
           "parse_mode": "HTML",
@@ -254,7 +254,7 @@
       ],
       "webhookId": "tg-tg-invit",
       "parameters": {
-        "text": "={{ \"🔐 INVITE CODE CREATED\\n══════════════════════════\\n\\n🏷 Tier:    \" + ($json.tier === \"sweetpea\" ? \"🌸 Sweet Pea\" : \"🌱 Seedling\") + \"\\n🎟 Code:    \" + $json.code + \"\\n\\n_Send this to your subscriber._\" }}",
+        "text": "={{ \"🔐 INVITE CODE CREATED\\n══════════════════════════\\n\\n🏷 Tier:    \" + ($json.tier === \"sweetpea\" ? \"🌸 Sweet Pea\" : \"🌱 Seedling\") + \"\\n🎟 Code:    \" + String($json.code || '').replace(/[<>&]/g, '') + \"\\n\\n_Send this to your subscriber._\" }}",
         "chatId": "={{ $('Parse Command').item.json.chatId }}",
         "additionalFields": {
           "parse_mode": "HTML",
@@ -279,7 +279,7 @@
       ],
       "webhookId": "tg-tg-invit",
       "parameters": {
-        "text": "=⚠️ Usage: `/invite sweetpea` or `/invite seedling`",
+        "text": "=⚠️ Usage: <code>/invite sweetpea</code> or <code>/invite seedling</code>",
         "chatId": "={{ $('Parse Command').item.json.chatId }}",
         "additionalFields": {
           "parse_mode": "HTML",
@@ -304,7 +304,7 @@
       ],
       "webhookId": "tg-tg-invit",
       "parameters": {
-        "text": "=🎟 *Code Collision*\n──────────────────────────\n\nThat code already exists.\nPlease try again.",
+        "text": "=🎟 <b>Code Collision</b>\n──────────────────────────\n\nThat code already exists.\nPlease try again.",
         "chatId": "={{ $('Parse Command').item.json.chatId }}",
         "additionalFields": {
           "parse_mode": "HTML",
@@ -415,7 +415,7 @@
         720
       ],
       "parameters": {
-        "jsCode": "const row = $input.first().json;\nconst tierName = row.tier === 'sweetpea' ? '🌸 Sweet Pea' : '🌱 Seedling';\nconst statusEmoji = row.status === 'active' ? '🟢' : (row.status === 'suspended' ? '🔴' : '🟡');\nconst text = `👤 *DONOR PROFILE*\\n══════════════════════════\\n\\n🏷 Name:      ${row.name}\\n🆔 Username:  @${row.username}\\n📧 Email:     ${row.email}\\n📊 Status:    ${statusEmoji} ${row.status.toUpperCase()}\\n🎟 Tier:      ${tierName}`;\nreturn [{ json: { text } }];"
+        "jsCode": "const esc = (v) => String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');\nconst row = $input.first().json;\nconst tierName = row.tier === 'sweetpea' ? '🌸 Sweet Pea' : '🌱 Seedling';\nconst statusEmoji = row.status === 'active' ? '🟢' : (row.status === 'suspended' ? '🔴' : '🟡');\nconst text = `👤 <b>DONOR PROFILE</b>\\n══════════════════════════\\n\\n🏷 Name:      ${esc(row.name)}\\n🆔 Username:  @${esc(row.username)}\\n📧 Email:     ${esc(row.email)}\\n📊 Status:    ${statusEmoji} ${esc(String(row.status || '').toUpperCase())}\\n🎟 Tier:      ${tierName}`;\nreturn [{ json: { text } }];"
       },
       "typeVersion": 2
     },
@@ -454,7 +454,7 @@
       ],
       "webhookId": "tg-tg-statu",
       "parameters": {
-        "text": "=📊 *Status Lookup*\n──────────────────────────\n\nUsage: `/status &lt;username or email&gt;`",
+        "text": "=📊 <b>Status Lookup</b>\n──────────────────────────\n\nUsage: <code>/status &lt;username or email&gt;</code>",
         "chatId": "={{ $('Parse Command').item.json.chatId }}",
         "additionalFields": {
           "parse_mode": "HTML",
@@ -479,7 +479,7 @@
       ],
       "webhookId": "tg-tg-statu",
       "parameters": {
-        "text": "=⚠️ *Not Found*\n──────────────────────────\n\nThat donor does not exist.\nTry `/search` to locate them.",
+        "text": "=⚠️ <b>Not Found</b>\n──────────────────────────\n\nThat donor does not exist.\nTry <code>/search</code> to locate them.",
         "chatId": "={{ $('Parse Command').item.json.chatId }}",
         "additionalFields": {
           "parse_mode": "HTML",
@@ -690,7 +690,7 @@
       ],
       "webhookId": "tg-tg-resen",
       "parameters": {
-        "text": "=⚠️ *Not Found*\n──────────────────────────\n\nThat donor does not exist.",
+        "text": "=⚠️ <b>Not Found</b>\n──────────────────────────\n\nThat donor does not exist.",
         "chatId": "={{ $('Parse Command').item.json.chatId }}",
         "additionalFields": {
           "parse_mode": "HTML",
@@ -715,7 +715,7 @@
       ],
       "webhookId": "tg-tg-resen",
       "parameters": {
-        "text": "=📧 *Resend Command*\n──────────────────────────\n\nUsage: `/resend &lt;username or email&gt;`",
+        "text": "=📧 <b>Resend Command</b>\n──────────────────────────\n\nUsage: <code>/resend &lt;username or email&gt;</code>",
         "chatId": "={{ $('Parse Command').item.json.chatId }}",
         "additionalFields": {
           "parse_mode": "HTML",
@@ -908,7 +908,7 @@
       ],
       "webhookId": "tg-tg-suspe",
       "parameters": {
-        "text": "=⚠️ *Not Found*\n──────────────────────────\n\nThat donor does not exist.",
+        "text": "=⚠️ <b>Not Found</b>\n──────────────────────────\n\nThat donor does not exist.",
         "chatId": "={{ $('Parse Command').item.json.chatId }}",
         "additionalFields": {
           "parse_mode": "HTML",
@@ -933,7 +933,7 @@
       ],
       "webhookId": "tg-tg-suspe",
       "parameters": {
-        "text": "=🚫 *Suspend Command*\n──────────────────────────\n\nUsage: `/suspend &lt;username or email&gt;`",
+        "text": "=🚫 <b>Suspend Command</b>\n──────────────────────────\n\nUsage: <code>/suspend &lt;username or email&gt;</code>",
         "chatId": "={{ $('Parse Command').item.json.chatId }}",
         "additionalFields": {
           "parse_mode": "HTML",
@@ -1126,7 +1126,7 @@
       ],
       "webhookId": "tg-tg-unsus",
       "parameters": {
-        "text": "=⚠️ *Not Found*\n──────────────────────────\n\nThat donor does not exist.",
+        "text": "=⚠️ <b>Not Found</b>\n──────────────────────────\n\nThat donor does not exist.",
         "chatId": "={{ $('Parse Command').item.json.chatId }}",
         "additionalFields": {
           "parse_mode": "HTML",
@@ -1151,7 +1151,7 @@
       ],
       "webhookId": "tg-tg-unsus",
       "parameters": {
-        "text": "=🟢 *Unsuspend Command*\n──────────────────────────\n\nUsage: `/unsuspend &lt;username or email&gt;`",
+        "text": "=🟢 <b>Unsuspend Command</b>\n──────────────────────────\n\nUsage: <code>/unsuspend &lt;username or email&gt;</code>",
         "chatId": "={{ $('Parse Command').item.json.chatId }}",
         "additionalFields": {
           "parse_mode": "HTML",
@@ -1196,7 +1196,7 @@
         2000
       ],
       "parameters": {
-        "jsCode": "const rows = $input.all().map(i => i.json).filter(r => r.is_real);\nif (rows.length === 0) return [{ json: { text: '📭 *NO ACTIVE DONORS*\\n──────────────────────────\\n\\nThere are no active donors.' } }];\nlet text = `📊 *ACTIVE DONORS*\\n══════════════════════════\\n\\n🟢 ${rows.length} donor${rows.length !== 1 ? 's' : ''}\\n\\n`;\nrows.forEach((r) => {\n  const tier = r.tier === 'sweetpea' ? '🌸' : '🌱';\n  text += `• *${r.name}* (@${r.username}) ${tier}\\n`;\n});\nreturn [{ json: { text: text.trim() } }];"
+        "jsCode": "const esc = (v) => String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');\nconst rows = $input.all().map(i => i.json).filter(r => r.is_real);\nif (rows.length === 0) return [{ json: { text: '📭 <b>NO ACTIVE DONORS</b>\\n──────────────────────────\\n\\nThere are no active donors.' } }];\nlet text = `📊 <b>ACTIVE DONORS</b>\\n══════════════════════════\\n\\n🟢 ${rows.length} donor${rows.length !== 1 ? 's' : ''}\\n\\n`;\nrows.forEach((r) => {\n  const tier = r.tier === 'sweetpea' ? '🌸' : '🌱';\n  text += `• <b>${esc(r.name)}</b> (@${esc(r.username)}) ${tier}\\n`;\n});\nreturn [{ json: { text: text.trim() } }];"
       },
       "typeVersion": 2
     },
@@ -1255,7 +1255,7 @@
         2192
       ],
       "parameters": {
-        "jsCode": "const rows = $input.all().map(i => i.json).filter(r => r.is_real);\nif (rows.length === 0) return [{ json: { text: '📭 *NO DONORS FOUND*\\n──────────────────────────' } }];\nlet text = `👥 *ALL DONORS*\\n══════════════════════════\\n\\n📋 ${rows.length} total\\n\\n`;\nrows.forEach((r) => {\n  const tier = r.tier === 'sweetpea' ? '🌸 Sweet Pea' : '🌱 Seedling';\n  const statusEmoji = r.status === 'active' ? '🟢' : '🔴';\n  text += `• *${r.name}* (@${r.username})\\n  ├─ ${statusEmoji} ${r.status}\\n  └─ ${tier}\\n\\n`;\n});\nreturn [{ json: { text: text.trim() } }];"
+        "jsCode": "const esc = (v) => String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');\nconst rows = $input.all().map(i => i.json).filter(r => r.is_real);\nif (rows.length === 0) return [{ json: { text: '📭 <b>NO DONORS FOUND</b>\\n──────────────────────────' } }];\nlet text = `👥 <b>ALL DONORS</b>\\n══════════════════════════\\n\\n📋 ${rows.length} total\\n\\n`;\nrows.forEach((r) => {\n  const tier = r.tier === 'sweetpea' ? '🌸 Sweet Pea' : '🌱 Seedling';\n  const statusEmoji = r.status === 'active' ? '🟢' : '🔴';\n  text += `• <b>${esc(r.name)}</b> (@${esc(r.username)})\\n  ├─ ${statusEmoji} ${esc(r.status)}\\n  └─ ${tier}\\n\\n`;\n});\nreturn [{ json: { text: text.trim() } }];"
       },
       "typeVersion": 2
     },
@@ -1314,7 +1314,7 @@
         2448
       ],
       "parameters": {
-        "jsCode": "const r = $input.first().json;\nconst text = `📊 *DATABASE DASHBOARD*\\n══════════════════════════\\n\\n👥 *Donors*\\n   ├─ Total:      ${r.total_donors}\\n   ├─ 🟢 Active:   ${r.active_donors}\\n   ├─ 🔴 Suspended: ${r.suspended_donors}\\n   └─ ⏳ Pending:   ${r.pending_donors}\\n\\n🔑 *Invite Codes*\\n   ├─ Total:      ${r.total_codes}\\n   ├─ 🟢 Available: ${r.available_codes}\\n   └─ 🔴 Used:      ${r.used_codes}`;\nreturn [{ json: { text } }];"
+        "jsCode": "const r = $input.first().json;\nconst text = `📊 <b>DATABASE DASHBOARD</b>\\n══════════════════════════\\n\\n👥 <b>Donors</b>\\n   ├─ Total:      ${r.total_donors}\\n   ├─ 🟢 Active:   ${r.active_donors}\\n   ├─ 🔴 Suspended: ${r.suspended_donors}\\n   └─ ⏳ Pending:   ${r.pending_donors}\\n\\n🔑 <b>Invite Codes</b>\\n   ├─ Total:      ${r.total_codes}\\n   ├─ 🟢 Available: ${r.available_codes}\\n   └─ 🔴 Used:      ${r.used_codes}`;\nreturn [{ json: { text } }];"
       },
       "typeVersion": 2
     },
@@ -1373,7 +1373,7 @@
         2688
       ],
       "parameters": {
-        "jsCode": "const rows = $input.all().map(i => i.json).filter(r => r.is_real);\nif (rows.length === 0) return [{ json: { text: '📭 *NO CODES FOUND*\\n──────────────────────────' } }];\nlet text = `🔑 *ALL INVITE CODES*\\n══════════════════════════\\n\\n📋 ${rows.length} total\\n\\n`;\nrows.forEach((r) => {\n  const tier = r.tier === 'sweetpea' ? '🌸 Sweet Pea' : '🌱 Seedling';\n  const status = r.used ? `🔴 Used by *${r.used_by || 'unknown'}*` : '🟢 Available';\n  text += `• \\`${r.code}\\`\\n  ├─ ${tier}\\n  └─ ${status}\\n\\n`;\n});\nreturn [{ json: { text: text.trim() } }];"
+        "jsCode": "const esc = (v) => String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');\nconst rows = $input.all().map(i => i.json).filter(r => r.is_real);\nif (rows.length === 0) return [{ json: { text: '📭 <b>NO CODES FOUND</b>\\n──────────────────────────' } }];\nlet text = `🔑 <b>ALL INVITE CODES</b>\\n══════════════════════════\\n\\n📋 ${rows.length} total\\n\\n`;\nrows.forEach((r) => {\n  const tier = r.tier === 'sweetpea' ? '🌸 Sweet Pea' : '🌱 Seedling';\n  const status = r.used ? `🔴 Used by <b>${esc(r.used_by || 'unknown')}</b>` : '🟢 Available';\n  text += `• <code>${esc(r.code)}</code>\\n  ├─ ${tier}\\n  └─ ${status}\\n\\n`;\n});\nreturn [{ json: { text: text.trim() } }];"
       },
       "typeVersion": 2
     },
@@ -1432,7 +1432,7 @@
         2928
       ],
       "parameters": {
-        "jsCode": "const rows = $input.all().map(i => i.json).filter(r => r.is_real);\nif (rows.length === 0) return [{ json: { text: '📭 *NO AVAILABLE CODES*\\n──────────────────────────\\n\\nGenerate one with /invite' } }];\nlet text = `🟢 *AVAILABLE CODES*\\n══════════════════════════\\n\\n🎟 ${rows.length} ready to use\\n\\n`;\nrows.forEach((r) => {\n  const tier = r.tier === 'sweetpea' ? '🌸 Sweet Pea' : '🌱 Seedling';\n  text += `• \\`${r.code}\\`\\n  └─ ${tier}\\n\\n`;\n});\nreturn [{ json: { text: text.trim() } }];"
+        "jsCode": "const esc = (v) => String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');\nconst rows = $input.all().map(i => i.json).filter(r => r.is_real);\nif (rows.length === 0) return [{ json: { text: '📭 <b>NO AVAILABLE CODES</b>\\n──────────────────────────\\n\\nGenerate one with /invite' } }];\nlet text = `🟢 <b>AVAILABLE CODES</b>\\n══════════════════════════\\n\\n🎟 ${rows.length} ready to use\\n\\n`;\nrows.forEach((r) => {\n  const tier = r.tier === 'sweetpea' ? '🌸 Sweet Pea' : '🌱 Seedling';\n  text += `• <code>${esc(r.code)}</code>\\n  └─ ${tier}\\n\\n`;\n});\nreturn [{ json: { text: text.trim() } }];"
       },
       "typeVersion": 2
     },
@@ -1491,7 +1491,7 @@
         3168
       ],
       "parameters": {
-        "jsCode": "const rows = $input.all().map(i => i.json).filter(r => r.is_real);\nif (rows.length === 0) return [{ json: { text: '📭 *NO USED CODES*\\n──────────────────────────\\n\\nNo codes have been redeemed yet.' } }];\nlet text = `🔴 *REDEEMED CODES*\\n══════════════════════════\\n\\n📋 ${rows.length} total\\n\\n`;\nrows.forEach((r) => {\n  const tier = r.tier === 'sweetpea' ? '🌸 Sweet Pea' : '🌱 Seedling';\n  const date = r.used_at ? new Date(r.used_at).toLocaleDateString() : 'unknown';\n  text += `• \\`${r.code}\\`\\n  ├─ ${tier}\\n  ├─ 👤 By: *${r.used_by || '?'}*\\n  └─ 📅 Redeemed: ${date}\\n\\n`;\n});\nreturn [{ json: { text: text.trim() } }];"
+        "jsCode": "const esc = (v) => String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');\nconst rows = $input.all().map(i => i.json).filter(r => r.is_real);\nif (rows.length === 0) return [{ json: { text: '📭 <b>NO USED CODES</b>\\n──────────────────────────\\n\\nNo codes have been redeemed yet.' } }];\nlet text = `🔴 <b>REDEEMED CODES</b>\\n══════════════════════════\\n\\n📋 ${rows.length} total\\n\\n`;\nrows.forEach((r) => {\n  const tier = r.tier === 'sweetpea' ? '🌸 Sweet Pea' : '🌱 Seedling';\n  const date = r.used_at ? new Date(r.used_at).toLocaleDateString() : 'unknown';\n  text += `• <code>${esc(r.code)}</code>\\n  ├─ ${tier}\\n  ├─ 👤 By: <b>${esc(r.used_by || '?')}</b>\\n  └─ 📅 Redeemed: ${date}\\n\\n`;\n});\nreturn [{ json: { text: text.trim() } }];"
       },
       "typeVersion": 2
     },
@@ -1583,7 +1583,7 @@
         3408
       ],
       "parameters": {
-        "jsCode": "const rows = $input.all().map(i => i.json).filter(r => r.is_real);\nif (rows.length === 0) return [{ json: { text: '🔍 *NO RESULTS*\\n──────────────────────────\\n\\nTry a different search term.' } }];\nlet text = `🔍 *SEARCH RESULTS*\\n══════════════════════════\\n\\n📋 ${rows.length} match${rows.length !== 1 ? 'es' : ''}\\n\\n`;\nrows.forEach((r) => {\n  const statusEmoji = r.status === 'active' ? '🟢' : '🔴';\n  const tier = r.tier === 'sweetpea' ? '🌸' : '🌱';\n  text += `• *${r.name}* (@${r.username}) ${tier}\\n  ├─ 📧 ${r.email}\\n  └─ ${statusEmoji} ${r.status}\\n\\n`;\n});\nreturn [{ json: { text: text.trim() } }];"
+        "jsCode": "const esc = (v) => String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');\nconst rows = $input.all().map(i => i.json).filter(r => r.is_real);\nif (rows.length === 0) return [{ json: { text: '🔍 <b>NO RESULTS</b>\\n──────────────────────────\\n\\nTry a different search term.' } }];\nlet text = `🔍 <b>SEARCH RESULTS</b>\\n══════════════════════════\\n\\n📋 ${rows.length} match${rows.length !== 1 ? 'es' : ''}\\n\\n`;\nrows.forEach((r) => {\n  const statusEmoji = r.status === 'active' ? '🟢' : '🔴';\n  const tier = r.tier === 'sweetpea' ? '🌸' : '🌱';\n  text += `• <b>${esc(r.name)}</b> (@${esc(r.username)}) ${tier}\\n  ├─ 📧 ${esc(r.email)}\\n  └─ ${statusEmoji} ${esc(r.status)}\\n\\n`;\n});\nreturn [{ json: { text: text.trim() } }];"
       },
       "typeVersion": 2
     },
@@ -1622,7 +1622,7 @@
       ],
       "webhookId": "tg-tg-searc",
       "parameters": {
-        "text": "=🔍 *Search Command*\n──────────────────────────\n\nUsage: `/search &lt;query&gt;`\n\n_Search by name, username, or email._",
+        "text": "=🔍 <b>Search Command</b>\n──────────────────────────\n\nUsage: <code>/search &lt;query&gt;</code>\n\n<i>Search by name, username, or email.</i>",
         "chatId": "={{ $('Parse Command').item.json.chatId }}",
         "additionalFields": {
           "parse_mode": "HTML",
@@ -1667,7 +1667,7 @@
         3792
       ],
       "parameters": {
-        "jsCode": "const r = $input.first().json;\nconst text = `🗄️ *DATABASE STATUS*\n══════════════════════════\n\n✅ *Connected*\n\n🏷 Name:   ${r.db_name}\n📊 Tables: ${r.table_count}\n💾 Size:   ${r.db_size}\n\n📋 *Table Rows*\n   ├─ 👥 Donors:        ${r.donors}\n   ├─ 📝 Subscribers:   ${r.subscribers}\n   ├─ 🎟 Invite Codes:  ${r.invite_codes}\n   ├─ 🚨 Incidents:     ${r.incidents}\n   └─ 📡 Telegram:      ${r.telegram_offset}`;\nreturn [{ json: { text } }];"
+        "jsCode": "const r = $input.first().json;\nconst text = `🗄️ <b>DATABASE STATUS</b>\\n══════════════════════════\\n\\n✅ <b>Connected</b>\\n\\n🏷 Name:   ${r.db_name}\\n📊 Tables: ${r.table_count}\\n💾 Size:   ${r.db_size}\\n\\n📋 <b>Table Rows</b>\\n   ├─ 👥 Donors:        ${r.donors}\\n   ├─ 📝 Subscribers:   ${r.subscribers}\\n   ├─ 🎟 Invite Codes:  ${r.invite_codes}\\n   ├─ 🚨 Incidents:     ${r.incidents}\\n   └─ 📡 Telegram:      ${r.telegram_offset}`;\nreturn [{ json: { text } }];"
       },
       "typeVersion": 2
     },
@@ -1814,7 +1814,7 @@
       ],
       "webhookId": "tg-tg-delsu",
       "parameters": {
-        "text": "={{ \"🗑️ DONOR DELETED\\n══════════════════════════\\n\\n👤 Name:     \" + $json.name + \"\\n🆔 Username: @\" + $json.username + \"\\n\\n_Removed from database._\" }}",
+        "text": "={{ \"🗑️ DONOR DELETED\\n══════════════════════════\\n\\n👤 Name:     \" + ($json.name || '').replace(/[<>&]/g, '') + \"\\n🆔 Username: @\" + ($json.username || '').replace(/[<>&]/g, '') + \"\\n\\n_Removed from database._\" }}",
         "chatId": "={{ $('Parse Command').item.json.chatId }}",
         "additionalFields": {
           "parse_mode": "HTML",
@@ -1839,7 +1839,7 @@
       ],
       "webhookId": "tg-tg-delsu",
       "parameters": {
-        "text": "=⚠️ *Not Found*\n──────────────────────────\n\nThat donor does not exist.",
+        "text": "=⚠️ <b>Not Found</b>\n──────────────────────────\n\nThat donor does not exist.",
         "chatId": "={{ $('Parse Command').item.json.chatId }}",
         "additionalFields": {
           "parse_mode": "HTML",
@@ -1884,7 +1884,7 @@
         4208
       ],
       "parameters": {
-        "jsCode": "const rows = $input.all().map(i => i.json).filter(r => r.is_real);\nif (rows.length === 0) return [{ json: { text: '📭 *NO DONORS*\\n──────────────────────────\\n\\nNothing to delete.' } }];\nlet text = `🗑️ *DELETE DONOR*\\n══════════════════════════\\n\\nUsage: /delsub &lt;username or email&gt;\\n\\nOr tap a command below:\\n\\n`;\nrows.forEach((r) => { const id = r.username || r.email; text += `• /delsub \\`${id}\\` · *${r.name}*\\n`; });\nreturn [{ json: { text: text.trim() } }];"
+        "jsCode": "const esc = (v) => String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');\nconst rows = $input.all().map(i => i.json).filter(r => r.is_real);\nif (rows.length === 0) return [{ json: { text: '📭 <b>NO DONORS</b>\\n──────────────────────────\\n\\nNothing to delete.' } }];\nlet text = `🗑️ <b>DELETE DONOR</b>\\n══════════════════════════\\n\\nUsage: /delsub &lt;username or email&gt;\\n\\nOr tap a command below:\\n\\n`;\nrows.forEach((r) => { const id = r.username || r.email; text += `• /delsub <code>${esc(id)}</code> · <b>${esc(r.name)}</b>\\n`; });\nreturn [{ json: { text: text.trim() } }];"
       },
       "typeVersion": 2
     },
@@ -2031,7 +2031,7 @@
       ],
       "webhookId": "tg-tg-delco",
       "parameters": {
-        "text": "={{ \"🗑️ CODE DELETED\\n══════════════════════════\\n\\n🎟 Code: \" + $json.code + \"\\n\\n_Removed from database._\" }}",
+        "text": "={{ \"🗑️ CODE DELETED\\n══════════════════════════\\n\\n🎟 Code: \" + String($json.code || '').replace(/[<>&]/g, '') + \"\\n\\n_Removed from database._\" }}",
         "chatId": "={{ $('Parse Command').item.json.chatId }}",
         "additionalFields": {
           "parse_mode": "HTML",
@@ -2101,7 +2101,7 @@
         4624
       ],
       "parameters": {
-        "jsCode": "const rows = $input.all().map(i => i.json).filter(r => r.is_real);\nif (rows.length === 0) return [{ json: { text: '📭 *NO CODES*\\n──────────────────────────\\n\\nNothing to delete.' } }];\nlet text = `🗑️ *DELETE INVITE CODE*\\n══════════════════════════\\n\\nUsage: /delcode &lt;code&gt;\\n\\nOr tap a command below:\\n\\n`;\nrows.forEach((r) => {\n  const tier = r.tier === 'sweetpea' ? '🌸' : '🌱';\n  const status = r.used ? '🔴 Used' : '🟢 Available';\n  text += `• /delcode \\`${r.code}\\` · ${tier} · ${status}\\n`;\n});\nreturn [{ json: { text: text.trim() } }];"
+        "jsCode": "const esc = (v) => String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');\nconst rows = $input.all().map(i => i.json).filter(r => r.is_real);\nif (rows.length === 0) return [{ json: { text: '📭 <b>NO CODES</b>\\n──────────────────────────\\n\\nNothing to delete.' } }];\nlet text = `🗑️ <b>DELETE INVITE CODE</b>\\n══════════════════════════\\n\\nUsage: /delcode &lt;code&gt;\\n\\nOr tap a command below:\\n\\n`;\nrows.forEach((r) => {\n  const tier = r.tier === 'sweetpea' ? '🌸' : '🌱';\n  const status = r.used ? '🔴 Used' : '🟢 Available';\n  text += `• /delcode <code>${esc(r.code)}</code> · ${tier} · ${status}\\n`;\n});\nreturn [{ json: { text: text.trim() } }];"
       },
       "typeVersion": 2
     },
@@ -2416,7 +2416,7 @@
       ],
       "webhookId": "tg-tg-verif",
       "parameters": {
-        "text": "=⚠️ *Verify Command* ──────────────────────────  Usage: `/verify &lt;id&gt;` — uses the donor's tier  ·  `/verify &lt;id&gt; sweetpea` or `/verify &lt;id&gt; seedling` to pick one  Use `/pending` to see donor IDs.",
+        "text": "=⚠️ <b>Verify Command</b> ──────────────────────────  Usage: <code>/verify &lt;id&gt;</code> — uses the donor's tier  ·  <code>/verify &lt;id&gt; sweetpea</code> or <code>/verify &lt;id&gt; seedling</code> to pick one  Use <code>/pending</code> to see donor IDs.",
         "chatId": "={{ $('Parse Command').item.json.chatId }}",
         "additionalFields": {
           "parse_mode": "HTML",
@@ -2441,7 +2441,7 @@
       ],
       "webhookId": "tg-tg-verif",
       "parameters": {
-        "text": "=⚠️ *Not Found*\n──────────────────────────\n\nNo pending donor with that ID.\nUse `/pending` to see the list.",
+        "text": "=⚠️ <b>Not Found</b>\n──────────────────────────\n\nNo pending donor with that ID.\nUse <code>/pending</code> to see the list.",
         "chatId": "={{ $('Parse Command').item.json.chatId }}",
         "additionalFields": {
           "parse_mode": "HTML",
@@ -2625,7 +2625,7 @@
       ],
       "webhookId": "tg-tg-rejec",
       "parameters": {
-        "text": "=⚠️ *Reject Command*\n──────────────────────────\n\nUsage: `/reject &lt;id&gt;`\n\nUse `/pending` to see donor IDs.",
+        "text": "=⚠️ <b>Reject Command</b>\n──────────────────────────\n\nUsage: <code>/reject &lt;id&gt;</code>\n\nUse <code>/pending</code> to see donor IDs.",
         "chatId": "={{ $('Parse Command').item.json.chatId }}",
         "additionalFields": {
           "parse_mode": "HTML",
@@ -2650,7 +2650,7 @@
       ],
       "webhookId": "tg-tg-rejec",
       "parameters": {
-        "text": "=⚠️ *Not Found*\n──────────────────────────\n\nNo pending donor with that ID.\nUse `/pending` to see the list.",
+        "text": "=⚠️ <b>Not Found</b>\n──────────────────────────\n\nNo pending donor with that ID.\nUse <code>/pending</code> to see the list.",
         "chatId": "={{ $('Parse Command').item.json.chatId }}",
         "additionalFields": {
           "parse_mode": "HTML",
@@ -2675,7 +2675,7 @@
       ],
       "webhookId": "tg-tg-unkno",
       "parameters": {
-        "text": "=❓ *Unknown Command*\n──────────────────────────\n\nI didn't understand that.\nTry `/help` for the command list.",
+        "text": "=❓ <b>Unknown Command</b>\n──────────────────────────\n\nI didn't understand that.\nTry <code>/help</code> for the command list.",
         "chatId": "={{ $('Parse Command').item.json.chatId }}",
         "additionalFields": {
           "parse_mode": "HTML",
@@ -2766,7 +2766,7 @@
       ],
       "webhookId": "tg-tg-rejec",
       "parameters": {
-        "text": "==⚠️ *Resolve Command*\n──────────────────────────\n\nUsage: `/resolve &lt;id&gt;`\n\nUse `/incident` to see active incidents and their IDs.",
+        "text": "==⚠️ <b>Resolve Command</b>\n──────────────────────────\n\nUsage: <code>/resolve &lt;id&gt;</code>\n\nUse <code>/incident</code> to see active incidents and their IDs.",
         "chatId": "={{ $('Parse Command').item.json.chatId }}",
         "additionalFields": {
           "parse_mode": "HTML",
@@ -2825,7 +2825,7 @@
       ],
       "webhookId": "8e5c2490-a61b-457c-8159-6a22e1d7ea00",
       "parameters": {
-        "text": "={{ 'Incident posted: ' + $json.title }}",
+        "text": "={{ 'Incident posted: ' + String($json.title || '').replace(/[<>&]/g, '') }}",
         "chatId": "={{ $('Parse Command').item.json.chatId }}",
         "additionalFields": {
           "parse_mode": "HTML",
@@ -2883,7 +2883,7 @@
         6544
       ],
       "parameters": {
-        "jsCode": "const rows = $input.all();\nconst first = rows[0] && rows[0].json;\nif (!first || !first.title) {\n  return [{ json: { reply: 'No incident found with that ID.' } }];\n}\nreturn [{ json: { reply: 'Incident resolved: ' + first.title } }];"
+        "jsCode": "const esc = (v) => String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');\nconst rows = $input.all();\nconst first = rows[0] && rows[0].json;\nif (!first || !first.title) {\n  return [{ json: { reply: 'No incident found with that ID.' } }];\n}\nreturn [{ json: { reply: 'Incident resolved: ' + esc(first.title) } }];"
       },
       "typeVersion": 2
     },
@@ -2955,7 +2955,7 @@
         6000
       ],
       "parameters": {
-        "jsCode": "const rows = $input.all().map(i => i.json);\nif (rows.length === 0) return [{ json: { reply: 'No incidents found.' } }];\nlet text = '🚨 *INCIDENTS*\\n══════════════════════════\\n\\n';\nrows.forEach(r => {\n  const s = r.status === 'resolved' ? '✅ Resolved' : '🔴 Active';\n  text += `• ID ${r.id}: *${r.title}* — ${s}\\n`;\n});\nreturn [{ json: { reply: text.trim() } }];"
+        "jsCode": "const esc = (v) => String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');\nconst rows = $input.all().map(i => i.json);\nif (rows.length === 0) return [{ json: { reply: 'No incidents found.' } }];\nlet text = '🚨 <b>INCIDENTS</b>\\n══════════════════════════\\n\\n';\nrows.forEach(r => {\n  const s = r.status === 'resolved' ? '✅ Resolved' : '🔴 Active';\n  text += `• ID ${esc(r.id)}: <b>${esc(r.title)}</b> — ${s}\\n`;\n});\nreturn [{ json: { reply: text.trim() } }];"
       },
       "typeVersion": 2
     },
@@ -3048,7 +3048,7 @@
         7232
       ],
       "parameters": {
-        "jsCode": "const rows = $input.all();\nconst first = rows[0] && rows[0].json;\nif (!first || !first.deleted) {\n  return [{ json: { reply: 'No incident found with that ID. Usage: /delinc &lt;incident_id&gt;' } }];\n}\nreturn [{ json: { reply: 'Incident deleted: ' + first.title } }];"
+        "jsCode": "const esc = (v) => String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');\nconst rows = $input.all();\nconst first = rows[0] && rows[0].json;\nif (!first || !first.deleted) {\n  return [{ json: { reply: 'No incident found with that ID. Usage: /delinc &lt;incident_id&gt;' } }];\n}\nreturn [{ json: { reply: 'Incident deleted: ' + esc(first.title) } }];"
       },
       "typeVersion": 2
     },
@@ -3183,10 +3183,11 @@
         7296
       ],
       "parameters": {
-        "text": "={{ \"✅ REFERRAL APPROVED — invite sent\\n──────────────────────────\\n\\n👤 \" + $(\"Generate Refer Code\").item.json.name + \"\\n🏷 \" + ($(\"Generate Refer Code\").item.json.tier === \"sweetpea\" ? \"Sweet Pea (family)\" : \"Seedling\") + \"\\n🎟 \" + ($json.code || \"collision, rerun /refer\") + \"\\n📧 \" + $(\"Generate Refer Code\").item.json.email + \"\\n\\n_Single use. They pick their own username on the redeem page._\" }}",
+        "text": "={{ \"✅ REFERRAL APPROVED — invite sent\\n──────────────────────────\\n\\n👤 \" + String($(\"Generate Refer Code\").item.json.name || \"\").replace(/[<>&]/g, \"\") + \"\\n🏷 \" + ($(\"Generate Refer Code\").item.json.tier === \"sweetpea\" ? \"Sweet Pea (family)\" : \"Seedling\") + \"\\n🎟 \" + ($json.code || \"collision, rerun /refer\") + \"\\n📧 \" + String($(\"Generate Refer Code\").item.json.email || \"\").replace(/[<>&]/g, \"\") + \"\\n\\n_Single use. They pick their own username on the redeem page._\" }}",
         "chatId": "={{ $('Parse Command').item.json.chatId }}",
         "additionalFields": {
-          "appendAttribution": false
+          "appendAttribution": false,
+          "parse_mode": "HTML"
         }
       },
       "credentials": {
@@ -3230,7 +3231,7 @@
         7464
       ],
       "parameters": {
-        "jsCode": "const j = ($input.first() || {}).json || {};\nconst rows = Array.isArray(j.referrals) ? j.referrals : (j.body && Array.isArray(j.body.referrals) ? j.body.referrals : []);\nlet text = '🌿 *REFERRALS*\\n──────────────────────────\\n\\n';\nif (!rows.length) { text += 'No pending referrals.\\n'; }\nelse {\n  rows.slice(0, 10).forEach((r) => {\n    let d = '';\n    try { d = ' · ' + new Date(r.at).toLocaleDateString('en-US', { month: 'short', day: 'numeric' }); } catch (e) {}\n    text += '• *' + r.name + '* — ' + r.service + '\\n   by ' + (r.byName || '?') + d + '\\n';\n  });\n  if (rows.length > 10) text += '\\n_' + (rows.length - 10) + ' more pending._\\n';\n}\ntext += '\\nUsage: `/refer [fam|pea] &lt;name&gt; &lt;email&gt;`\\nMints a code for one of the above.';\nreturn [{ json: { text } }];"
+        "jsCode": "const esc = (v) => String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');\nconst j = ($input.first() || {}).json || {};\nconst rows = Array.isArray(j.referrals) ? j.referrals : (j.body && Array.isArray(j.body.referrals) ? j.body.referrals : []);\nlet text = '🌿 <b>REFERRALS</b>\\n──────────────────────────\\n\\n';\nif (!rows.length) { text += 'No pending referrals.\\n'; }\nelse {\n  rows.slice(0, 10).forEach((r) => {\n    let d = '';\n    try { d = ' · ' + new Date(r.at).toLocaleDateString('en-US', { month: 'short', day: 'numeric' }); } catch (e) {}\n    text += `• <b>${esc(r.name)}</b> — ${esc(r.service)}\\n   by ${esc(r.byName || '?')}${d}\\n`;\n  });\n  if (rows.length > 10) text += `\\n<i>${rows.length - 10} more pending.</i>\\n`;\n}\ntext += '\\nUsage: <code>/refer [fam|pea] &lt;name&gt; &lt;email&gt;</code>\\nMints a code for one of the above.';\nreturn [{ json: { text } }];"
       },
       "typeVersion": 2
     },
@@ -3246,7 +3247,7 @@
         "text": "={{ $json.text }}",
         "chatId": "={{ $('Parse Command').item.json.chatId }}",
         "additionalFields": {
-          "parse_mode": "Markdown",
+          "parse_mode": "HTML",
           "appendAttribution": false
         }
       },
