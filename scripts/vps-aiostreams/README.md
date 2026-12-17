@@ -991,3 +991,17 @@ up).
   `Hazbin.Hotel.S02E03...playWEB` degraded; manual run endpoint
   `POST /api/v1/dashboard/tasks/usenet-library-recheck/run` returns
   `checked/failed/degraded/clean/inconclusive/skipped`.
+- **RAR-payload corruption is invisible to article checks**: the 33-part
+  password-RAR FW MULTi release passed even a full recheck
+  (`sampled:1425 total:1425 missing:0 lost:0 unplayable:0` -> `clean`) while
+  stream range reads reset at RAR volume boundaries (~251.6-316MB,
+  346-471MB): 206 headers then 0 bytes, which makes AVPlay retry ~4/s forever.
+  Marked `defective` via `POST /api/v1/dashboard/blocklist/mark`
+  (`releases: [["wd1:327bec2fead5caefb507e3985da4e8c6","nh1:305ca52d42eb9b33dccbbe4794e29579af6ad23d"]]`)
+  and the library row `status='failed', error_code='archive_damaged',
+  next_check_at=NULL`. Verified: Brooklyn S5E1 detail no longer lists FW
+  (`MULTi` absent, 17 sources still), and the old failing `/api/v1/debrid/playback`
+  URL now failovers 307 -> ViSUM and returns 206 bytes. Lesson: probe source
+  ranges (0/mid/end + around any boundary) before blaming the client; a
+  0-byte 206 loop in `aiostreams.access.log` + repeated `Videos/<id>/stream`
+  302s is the signature.
