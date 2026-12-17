@@ -760,14 +760,25 @@ def _fix_media_sources(j, ua, auth="", item_hint=None):
     if not isinstance(j, dict):
         return False
     cls = _client_class(ua, auth)
-    if not cls:
-        return False
     ms = j.get("MediaSources")
     if not isinstance(ms, list) or len(ms) < 2 or not all(isinstance(s, dict) for s in ms):
         return False
     langs = [_norm_lang((_default_audio(s) or {}).get("Language")) for s in ms]
     prefer_eng = "en" in langs
     orig = _orig_lang(j, item_hint) if any(l and l != "en" for l in langs) else None
+    if not cls:
+        # Native desktop: no capability filtering, but a foreign-default release
+        # should still not be version [0] just because the engine sorted it there.
+        tiers = [_lang_tier(_default_audio(s), orig, prefer_eng) for s in ms]
+        if len(set(tiers)) < 2:
+            return False
+        keep = [s for _, s in sorted(enumerate(ms), key=lambda t: (-tiers[t[0]], t[0]))]
+        if keep == ms:
+            return False
+        j["MediaSources"] = keep
+        if isinstance(j.get("MediaSourceCount"), int):
+            j["MediaSourceCount"] = len(keep)
+        return True
     good = [(_src_rank(s, cls, orig, prefer_eng), i, s) for i, s in enumerate(ms)]
     good = [(r, i, s) for r, i, s in good if r is not None]
     if not good:
@@ -1079,6 +1090,9 @@ def _selftest():
     assert [s["Id"] for s in langmix["MediaSources"]] == ["eng", "tur"]
     jponly = {"MediaSources": [_src_lang("jpn", "jpn"), _src_lang("jpn2", "jpn")]}
     assert _fix_media_sources(jponly, tizen) is False
+    desk = {"MediaSources": [_src_lang("tur", "tur", 3840), _src_lang("eng", "eng", 1280)]}
+    assert _fix_media_sources(desk, "Moonfin/3.1.1") is True
+    assert [s["Id"] for s in desk["MediaSources"]] == ["eng", "tur"]
     # LatestItemsExcludes injection on /Users/<id> + /Users/Me (latest-loader no-op)
     assert USERS_CFG_RE.search("/jellyfin/u/t/Users/" + "a" * 32)
     assert USERS_CFG_RE.search("/Users/Me")

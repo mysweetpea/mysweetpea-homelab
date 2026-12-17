@@ -975,7 +975,8 @@ up).
   parsed from the item Path `tmdb:<id>`, cached 6h; an item-id cache bridges
   the Path-less PlaybackInfo response; `IsOriginal` flag also tier 3) >
   English > unknown > foreign dub. All client classes get it; native desktop
-  keeps the full list; the list is never blanked or narrowed. Without a TMDB
+  keeps every source (no codec filtering) but is language-ordered too; the
+  list is never blanked or narrowed. Without a TMDB
   answer a foreign default is demoted only when the item has English-default
   sources (an all-Japanese anime list keeps its Japanese-first order).
   Verified live: Komal S2E3/4/5 -> playWEB English `[0]` (was TURG Turkish);
