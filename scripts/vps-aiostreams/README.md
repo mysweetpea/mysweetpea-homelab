@@ -957,3 +957,37 @@ descriptions, wrong subtitle track, genre cards all the same, no Favorites tab.
   false (TV-native layout; the phone v2 push was the 22px-title regression).
   GET `/Moonfin/Settings` now merges PINS + SCOPE_PINS into each scope because the
   Smart-TV auto-pull resolves the raw envelope itself (Resolved was manual Load).
+
+### Default-audio language ordering + usenet library recheck (2026-12-17)
+
+Member reports: Komal's Tizen 4.0 showed Turkish/French-default versions first
+(TURG `DUAL` = Turkish default + English second; FW `MULTi` = French default),
+and Simrawr's Tizen 5.5 looped ~4 range requests/s for 2h on a 1.02GB FW MULTi
+release whose 33-part RAR archive failed at ~251.6-316MB and ~346-471MB
+(engine answered `206` then reset with 0 bytes; AVPlay retried until she gave
+up).
+
+- **pi-filter default-audio ranking** (`aiostreams-pi-filter.py`): the TV
+  profile pins `defaultAudioLanguage=originallanguage` and Samsung AVPlay plays
+  the container's DEFAULT track, while AIOStreams' engine sort scores any
+  language parsed from the release. `_src_rank` now adds a language tier that
+  dominates resolution/audio-codec rank: original (TMDB `original_language`
+  parsed from the item Path `tmdb:<id>`, cached 6h; an item-id cache bridges
+  the Path-less PlaybackInfo response; `IsOriginal` flag also tier 3) >
+  English > unknown > foreign dub. All client classes get it; native desktop
+  keeps the full list; the list is never blanked or narrowed. Without a TMDB
+  answer a foreign default is demoted only when the item has English-default
+  sources (an all-Japanese anime list keeps its Japanese-first order).
+  Verified live: Komal S2E3/4/5 -> playWEB English `[0]` (was TURG Turkish);
+  Simrawr Brooklyn S5E1 -> ViSUM 1080p English `[0]` (was FW French MULTi);
+  Death Note S1E6 -> hallowed Japanese `[0]` preserved (TMDB tv 13916 = `ja`).
+  Backup `/usr/local/bin/aiostreams-pi-filter.py.bak-20261217-langrank`.
+- **usenet library recheck enabled**: `/opt/aiostreams/.env` gained
+  `USENET_RECHECK_SCOPE=all` (backup `.env.bak-20261217-recheck`; container
+  recreate to re-read env). The built-in `usenet-library-recheck` task (every
+  5 min, sample 64 articles, concurrency 2) previously skipped playback-added
+  entries; degraded entries are hidden from results/resolves under the strict
+  damage policy. Verified: first runs flagged
+  `Hazbin.Hotel.S02E03...playWEB` degraded; manual run endpoint
+  `POST /api/v1/dashboard/tasks/usenet-library-recheck/run` returns
+  `checked/failed/degraded/clean/inconclusive/skipped`.
