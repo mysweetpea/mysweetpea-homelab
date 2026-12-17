@@ -89,6 +89,26 @@ def main():
                     if m.group(1).lower() not in ALLOWED_TAGS and not lit[:m.start()].endswith("&lt;"):
                         fails.append(f"{n['name']}: bare <{m.group(1)}> in a reply string")
 
+    # HTML mode everywhere (the n8n default when parse_mode is unset is Markdown
+    # + an auto-attribution line), and no Markdown emphasis left in HTML replies —
+    # Telegram renders the asterisks/backticks literally.
+    MD_BOLD = re.compile(r"\*[A-Za-z][^*\n]{1,40}\*")
+    for n in nodes:
+        if n["type"] == TG:
+            af = n["parameters"].get("additionalFields") or {}
+            if af.get("parse_mode") != "HTML":
+                fails.append(f"{n['name']}: parse_mode is {af.get('parse_mode')!r}, must be HTML")
+            if af.get("appendAttribution") is not False:
+                fails.append(f"{n['name']}: appendAttribution must be false")
+            txt = n["parameters"].get("text") or ""
+            if "`" in txt or MD_BOLD.search(txt):
+                fails.append(f"{n['name']}: Markdown emphasis in an HTML reply (renders literally)")
+        if n["type"] == CODE:
+            js = n["parameters"].get("jsCode", "")
+            m = MD_BOLD.search(js)
+            if m:
+                fails.append(f"{n['name']}: Markdown bold {m.group(0)!r} in a reply string")
+
     # the menu must list every command the bot accepts (start is an alias of help)
     help_text = by["Reply Help"]["parameters"]["text"]
     listed = set(re.findall(r"/([a-z]+)", help_text))
