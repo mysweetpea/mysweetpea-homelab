@@ -36,6 +36,7 @@ import sys
 import threading
 import time
 import urllib.parse
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -566,6 +567,150 @@ WEBOS = re.compile(r"Web0S|webOS", re.I)
 # (Windows/Linux Core use media_kit/mpv and decode everything -> full list.)
 CORE_NATIVE_MOBILE = re.compile(r'Client="Moonfin for (?:iOS|Android(?: TV)?|tvOS|macOS)"', re.I)
 
+# --- default-audio language ordering ---------------------------------------
+# The TV profile pins defaultAudioLanguage=originallanguage (fallback English)
+# and Samsung AVPlay plays the file's DEFAULT audio track (it ignores
+# AudioStreamIndex at play start). AIOStreams' engine sort scores a stream on
+# ANY language parsed from the release, so a TURG "DUAL" (Turkish default,
+# English second) or FW "MULTi" (French default) release lands at [0] and the
+# TV plays the dub. Resolve the title's original language from TMDB (the item
+# Path carries tmdb:<id>) and rank default tracks: original > English >
+# unknown > foreign dub. Unknown/foreign defaults are only demoted when a
+# better-language source exists; the list is never narrowed by language.
+_LANG_CANON = {}
+for _canon, _codes in {
+    "en": ("eng", "en", "english"), "ja": ("jpn", "ja", "japanese"),
+    "fr": ("fra", "fre", "fr", "french"), "de": ("deu", "ger", "de", "german"),
+    "tr": ("tur", "tr", "turkish"), "es": ("spa", "es", "spanish"),
+    "it": ("ita", "it", "italian"), "pt": ("por", "pt", "portuguese"),
+    "ru": ("rus", "ru", "russian"), "ko": ("kor", "ko", "korean"),
+    "zh": ("zho", "chi", "zh", "chinese"), "hi": ("hin", "hi", "hindi"),
+    "ar": ("ara", "ar", "arabic"), "nl": ("nld", "dut", "nl", "dutch"),
+    "pl": ("pol", "pl", "polish"), "sv": ("swe", "sv", "swedish"),
+    "no": ("nor", "no", "norwegian"), "da": ("dan", "da", "danish"),
+    "fi": ("fin", "fi", "finnish"), "he": ("heb", "he", "hebrew"),
+    "th": ("tha", "th", "thai"), "vi": ("vie", "vi", "vietnamese"),
+    "id": ("ind", "id", "indonesian"), "ms": ("msa", "may", "ms", "malay"),
+    "tl": ("tgl", "tl", "tagalog"), "uk": ("ukr", "uk", "ukrainian"),
+    "cs": ("ces", "cze", "cs", "czech"), "hu": ("hun", "hu", "hungarian"),
+    "ro": ("ron", "rum", "ro", "romanian"), "el": ("ell", "gre", "el", "greek"),
+    "fa": ("fas", "per", "fa", "persian"), "ur": ("urd", "ur", "urdu"),
+    "bn": ("ben", "bn", "bengali"), "ta": ("tam", "ta", "tamil"),
+    "te": ("tel", "te", "telugu"), "ml": ("mal", "ml", "malayalam"),
+    "kn": ("kan", "kn", "kannada"), "mr": ("mar", "mr", "marathi"),
+    "gu": ("guj", "gu", "gujarati"), "pa": ("pan", "pa", "punjabi"),
+    "ca": ("cat", "ca", "catalan"), "hr": ("hrv", "hr", "croatian"),
+    "sr": ("srp", "sr", "serbian"), "sl": ("slv", "sl", "slovenian"),
+    "bg": ("bul", "bg", "bulgarian"), "lt": ("lit", "lt", "lithuanian"),
+    "lv": ("lav", "lv", "latvian"), "et": ("est", "et", "estonian"),
+    "is": ("isl", "is", "icelandic"), "eu": ("eus", "baq", "eu", "basque"),
+    "gl": ("glg", "gl", "galician"),
+}.items():
+    for _code in _codes:
+        _LANG_CANON[_code] = _canon
+
+_TMDB_KEY = None
+_ORIG_CACHE = {}          # (kind, tmdb_id) -> (canonical lang, ts, ttl)
+_ITEM_ORIG = {}           # Jellyfin item id -> (canonical lang, ts)
+_ORIG_LOCK = threading.Lock()
+_ORIG_TTL = 21600
+_ORIG_MISS_TTL = 600
+
+
+def _norm_lang(code):
+    c = str(code or "").strip().lower()
+    if not c or c in ("und", "unknown", "none", "null", "zxx", "mis", "mul"):
+        return ""
+    return _LANG_CANON.get(c, c)
+
+
+def _tmdb_key():
+    global _TMDB_KEY
+    if _TMDB_KEY is None:
+        try:
+            _TMDB_KEY = open("/opt/moonbase-lite/tmdb.key").read().strip()
+        except OSError:
+            _TMDB_KEY = ""
+    return _TMDB_KEY
+
+
+def _orig_from_tmdb(kind, tid):
+    key = (kind, tid)
+    now = time.time()
+    with _ORIG_LOCK:
+        hit = _ORIG_CACHE.get(key)
+        if hit and now - hit[1] < hit[2]:
+            return hit[0] or None
+    keyv = _tmdb_key()
+    lang = ""
+    if keyv:
+        try:
+            u = "https://api.themoviedb.org/3/%s/%s?api_key=%s" % (kind, tid, keyv)
+            with urllib.request.urlopen(u, timeout=2) as r:
+                lang = _norm_lang(json.loads(r.read().decode("utf-8")).get("original_language"))
+        except Exception:
+            lang = ""
+    with _ORIG_LOCK:
+        if len(_ORIG_CACHE) > 5000:
+            _ORIG_CACHE.clear()
+        _ORIG_CACHE[key] = (lang, now, _ORIG_TTL if lang else _ORIG_MISS_TTL)
+    return lang or None
+
+
+def _orig_lang(item, item_hint=None):
+    """Original language of the title for a MediaSources payload, or None.
+
+    Detail payloads carry Path with tmdb:<id>; the PlaybackInfo response has
+    only MediaSources, so its item id (from the request path) resolves the
+    language cached when the detail was served.
+    """
+    item = item if isinstance(item, dict) else {}
+    item_id = item.get("Id") or item_hint
+    path = str(item.get("Path") or "")
+    m = re.search(r"tmdb:(\d+)", path)
+    if m:
+        kind = "tv" if ("/series/" in path.lower() or item.get("SeriesName")
+                        or item.get("Type") in ("Episode", "Series")) else "movie"
+        lang = _orig_from_tmdb(kind, m.group(1))
+        if lang:
+            if item_id:
+                with _ORIG_LOCK:
+                    if len(_ITEM_ORIG) > 5000:
+                        _ITEM_ORIG.clear()
+                    _ITEM_ORIG[item_id] = (lang, time.time())
+            return lang
+    if item_id:
+        with _ORIG_LOCK:
+            hit = _ITEM_ORIG.get(item_id)
+            if hit and time.time() - hit[1] < _ORIG_TTL:
+                return hit[0]
+    return None
+
+
+def _default_audio(ms):
+    audio = [s for s in (ms.get("MediaStreams") or []) if s.get("Type") == "Audio"]
+    if not audio:
+        return None
+    return next((s for s in audio if s.get("Index") == ms.get("DefaultAudioStreamIndex")), None) or audio[0]
+
+
+def _lang_tier(dflt, orig_lang=None, prefer_eng=False):
+    """3 original, 2 English, 1 unknown, 0 foreign dub (TV plays the default)."""
+    if dflt and dflt.get("IsOriginal"):
+        return 3
+    lang = _norm_lang((dflt or {}).get("Language"))
+    if not lang:
+        return 1
+    if orig_lang:
+        if lang == orig_lang:
+            return 3
+        return 2 if lang == "en" else 0
+    if lang == "en":
+        return 2
+    # Without a TMDB answer, demote a foreign default only when the item has
+    # English-default sources; an all-Japanese anime list must not reorder.
+    return 0 if prefer_eng else 2
+
 
 def _client_class(ua, auth):
     """Platform class for the capability table (None = native desktop app)."""
@@ -584,13 +729,11 @@ def _client_class(ua, auth):
     return None
 
 
-def _src_rank(ms, cls):
+def _src_rank(ms, cls, orig_lang=None, prefer_eng=False):
     """Sort rank for a MediaSource on a client class; None = not direct-playable."""
     streams = ms.get("MediaStreams") or []
     video = next((s for s in streams if s.get("Type") == "Video"), None) or {}
-    audio = [s for s in streams if s.get("Type") == "Audio"]
-    dflt = next((s for s in audio if s.get("Index") == ms.get("DefaultAudioStreamIndex")), None) if audio else None
-    dflt = dflt or (audio[0] if audio else None)
+    dflt = _default_audio(ms)
     acodec = str((dflt or {}).get("Codec") or "").strip().lower()
     if acodec and acodec not in AUDIO_OK.get(cls, set()):
         return None
@@ -610,10 +753,10 @@ def _src_rank(ms, cls):
         rank += 2
     elif not acodec:
         rank += 1                                    # unknown codec: playable last, before nothing
-    return rank
+    return _lang_tier(dflt, orig_lang, prefer_eng) * 1000 + rank
 
 
-def _fix_media_sources(j, ua, auth=""):
+def _fix_media_sources(j, ua, auth="", item_hint=None):
     if not isinstance(j, dict):
         return False
     cls = _client_class(ua, auth)
@@ -622,7 +765,10 @@ def _fix_media_sources(j, ua, auth=""):
     ms = j.get("MediaSources")
     if not isinstance(ms, list) or len(ms) < 2 or not all(isinstance(s, dict) for s in ms):
         return False
-    good = [(_src_rank(s, cls), i, s) for i, s in enumerate(ms)]
+    langs = [_norm_lang((_default_audio(s) or {}).get("Language")) for s in ms]
+    prefer_eng = "en" in langs
+    orig = _orig_lang(j, item_hint) if any(l and l != "en" for l in langs) else None
+    good = [(_src_rank(s, cls, orig, prefer_eng), i, s) for i, s in enumerate(ms)]
     good = [(r, i, s) for r, i, s in good if r is not None]
     if not good:
         return False
@@ -663,7 +809,9 @@ def _filter(data, ua, path, auth):
             changed = True
     if _fix_tv_subtitles(j, path, ua):
         changed = True
-    if _fix_media_sources(j, ua, auth):
+    hint_m = re.search(r"(?i)/items/([0-9a-f]{32})(?:/|\?|$)", path.split("?")[0])
+    item_hint = hint_m.group(1) if hint_m else None
+    if _fix_media_sources(j, ua, auth, item_hint):
         changed = True
     for _it in (j.get("Items") or []) if isinstance(j, dict) else []:
         if _fix_media_sources(_it, ua, auth):
@@ -910,6 +1058,27 @@ def _selftest():
     assert _fix_media_sources(dsk, "Mozilla/5.0 (Windows NT 10.0) compatible; Moonfin/3.1.1") is False
     allbad = {"MediaSources": [_src("a", "h264", "dts"), _src("b", "h264", "truehd")]}
     assert _fix_media_sources(allbad, tizen) is False and len(allbad["MediaSources"]) == 2
+    # default-audio language ordering: TV plays the container's default track,
+    # so a Turkish/French-default dub must not outrank an English-default source.
+    def _src_lang(sid, lang, w=1920):
+        return {"Id": sid, "DefaultAudioStreamIndex": 1, "MediaStreams": [
+            {"Type": "Video", "Index": 0, "Codec": "h264", "Width": w, "VideoRangeType": "SDR"},
+            {"Type": "Audio", "Index": 1, "Codec": "eac3", "Language": lang, "IsDefault": True},
+        ]}
+    assert _lang_tier(_default_audio(_src_lang("tur", "tur")), "en", True) == 0
+    assert _lang_tier(_default_audio(_src_lang("eng", "eng")), "en", True) == 3
+    assert _lang_tier(_default_audio(_src_lang("fra", "fra")), "en", True) == 0
+    assert _lang_tier(_default_audio(_src_lang("jpn", "jpn")), "ja", True) == 3
+    assert _lang_tier(_default_audio(_src_lang("eng", "eng")), "ja", True) == 2
+    assert _lang_tier(_default_audio(_src_lang("unk", None)), "en", True) == 1
+    assert _lang_tier(_default_audio(_src_lang("jpn", "jpn")), None, False) == 2
+    assert _lang_tier(_default_audio(_src_lang("fra", "fra")), None, False) == 2
+    assert _norm_lang("eng") == "en" and _norm_lang("fra") == "fr" and _norm_lang(None) == ""
+    langmix = {"MediaSources": [_src_lang("tur", "tur"), _src_lang("eng", "eng")]}
+    assert _fix_media_sources(langmix, tizen) is True
+    assert [s["Id"] for s in langmix["MediaSources"]] == ["eng", "tur"]
+    jponly = {"MediaSources": [_src_lang("jpn", "jpn"), _src_lang("jpn2", "jpn")]}
+    assert _fix_media_sources(jponly, tizen) is False
     # LatestItemsExcludes injection on /Users/<id> + /Users/Me (latest-loader no-op)
     assert USERS_CFG_RE.search("/jellyfin/u/t/Users/" + "a" * 32)
     assert USERS_CFG_RE.search("/Users/Me")
