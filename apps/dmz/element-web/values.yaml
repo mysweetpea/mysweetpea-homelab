@@ -33,7 +33,7 @@ extraVolumeMounts:
   subPath: default.conf
   readOnly: true
 image:
-  tag: v1.12.37
+  tag: v1.12.38
   repository: ghcr.io/element-hq/element-web
 resources:
   requests:
