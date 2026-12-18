@@ -265,6 +265,11 @@ TEXT_SUB_CODECS = {"srt", "subrip", "vtt", "webvtt", "ass", "ssa", "sub",
                    "smi", "sami", "mov_text"}
 TEXT_SUB_RANK = {"subrip": 0, "srt": 0, "vtt": 1, "webvtt": 1, "ass": 2, "ssa": 2}
 TIZEN_UA = re.compile(r"SMART-TV|Tizen", re.I)
+# AVPlay only exposes 30 text tracks; on Tizen 4.0 a container carrying more
+# glitches on every subtitle cue (video blocks + audio drops, same position on
+# rewind). The Smart-TV client even slices its text-track map to 30
+# (TIZEN_TEXT_TRACK_LIMIT), so sources above the cap are not offered there.
+TIZEN_MAX_TEXT_TRACKS = 30
 
 _GENRE_MAPS = {}        # (auth, includeItemTypes) -> (ts, {name.low: genre id})
 _GENRE_MAP_TTL = 21600
@@ -732,6 +737,10 @@ def _client_class(ua, auth):
 def _src_rank(ms, cls, orig_lang=None, prefer_eng=False):
     """Sort rank for a MediaSource on a client class; None = not direct-playable."""
     streams = ms.get("MediaStreams") or []
+    if cls == "tizen":
+        nsub = sum(1 for s in streams if isinstance(s, dict) and s.get("Type") == "Subtitle")
+        if nsub > TIZEN_MAX_TEXT_TRACKS:
+            return None
     video = next((s for s in streams if s.get("Type") == "Video"), None) or {}
     dflt = _default_audio(ms)
     acodec = str((dflt or {}).get("Codec") or "").strip().lower()
@@ -792,7 +801,48 @@ def _fix_media_sources(j, ua, auth="", item_hint=None):
     return True
 
 
-def _filter(data, ua, path, auth):
+def _pinned_source_id(path, req_body):
+    """True when the request explicitly asks for one MediaSource."""
+    m = re.search(r"(?i)mediasourceid=([^&]+)", path or "")
+    if m and m.group(1):
+        return True
+    if req_body:
+        try:
+            b = json.loads(req_body)
+            if isinstance(b, dict):
+                return any(str(k).lower() == "mediasourceid" and v for k, v in b.items())
+        except Exception:
+            pass
+        return "mediasourceid" in req_body.decode("utf-8", "ignore").lower()
+    return False
+
+
+def _trim_unpinned_playbackinfo(j, path, req_body=None):
+    """PlaybackInfo without a MediaSourceId returns only the ranked [0].
+
+    Moonfin Smart-TV scores the list client-side when it plays from a row or
+    Next Up (no MediaSourceId): EAC3 beats AC3, width beats language, so it was
+    overriding the server ranking (e.g. picking a 31-subtitle Tizen-poison
+    release pi-filter had demoted, or the French-default FW release). Returning
+    one source makes every platform start what the server ranked first; an
+    explicit MediaSourceId from the detail version picker is left untouched.
+    """
+    if not isinstance(j, dict):
+        return False
+    if not path.split("?")[0].lower().endswith("/playbackinfo"):
+        return False
+    ms = j.get("MediaSources")
+    if not isinstance(ms, list) or len(ms) < 2:
+        return False
+    if _pinned_source_id(path, req_body):
+        return False
+    j["MediaSources"] = ms[:1]
+    if isinstance(j.get("MediaSourceCount"), int):
+        j["MediaSourceCount"] = 1
+    return True
+
+
+def _filter(data, ua, path, auth, req_body=None):
     try:
         j = json.loads(data)
     except Exception:
@@ -844,6 +894,8 @@ def _filter(data, ua, path, auth):
             for it in j:
                 if _filt_obj(it, require_h264, max_br):
                     changed = True
+    if _trim_unpinned_playbackinfo(j, path, req_body):
+        changed = True
     if not changed:
         return data, False
     out = json.dumps(j, ensure_ascii=False, separators=(",", ":")).encode()
@@ -937,6 +989,7 @@ class Handler(BaseHTTPRequestHandler):
                     self.headers.get("User-Agent", ""),
                     self.path,
                     auth,
+                    body,
                 )
                 if changed:
                     sys.stderr.write("pi-filter: rewrote %s\n" % self.path.split("?")[0])
@@ -1093,6 +1146,31 @@ def _selftest():
     desk = {"MediaSources": [_src_lang("tur", "tur", 3840), _src_lang("eng", "eng", 1280)]}
     assert _fix_media_sources(desk, "Moonfin/3.1.1") is True
     assert [s["Id"] for s in desk["MediaSources"]] == ["eng", "tur"]
+    # Tizen AVPlay: >30 embedded text tracks glitch on every subtitle cue;
+    # those sources are dropped when a <=30-track source exists.
+    def _src_subs(sid, nsub):
+        q = _src_lang(sid, "eng")
+        q["MediaStreams"] += [{"Type": "Subtitle", "Index": 2 + i,
+                               "Codec": "subrip", "Language": "eng"} for i in range(nsub)]
+        return q
+    sub30 = _src_subs("s30", 30)
+    sub31 = _src_subs("s31", 31)
+    assert _src_rank(sub30, "tizen", "en", True) is not None
+    assert _src_rank(sub31, "tizen", "en", True) is None
+    assert _src_rank(sub31, "phone", "en", True) is not None
+    # PlaybackInfo with no MediaSourceId returns only the ranked [0]; a
+    # pinned MediaSourceId (detail version picker) keeps the full list.
+    pi2 = {"MediaSources": [_src_lang("a", "eng"), _src_lang("b", "eng")], "MediaSourceCount": 2}
+    raw2 = json.dumps(pi2).encode()
+    tz = "Mozilla/5.0 (SMART-TV; LINUX; Tizen 4.0) AppleWebKit/537.36"
+    out5, ch5 = _filter(raw2, tz, "/Items/x/PlaybackInfo", "", b"{}")
+    assert ch5 and [s["Id"] for s in json.loads(out5)["MediaSources"]] == ["a"], out5
+    out6, ch6 = _filter(raw2, tz, "/Items/x/PlaybackInfo", "", b'{"MediaSourceId":"b"}')
+    assert not ch6 and out6 == raw2
+    out7, ch7 = _filter(raw2, tz, "/Items/x/PlaybackInfo?MediaSourceId=b", "", None)
+    assert not ch7 and out7 == raw2
+    detail, ch8 = _filter(raw2, tz, "/Items/x", "", None)
+    assert not ch8 and detail == raw2
     # LatestItemsExcludes injection on /Users/<id> + /Users/Me (latest-loader no-op)
     assert USERS_CFG_RE.search("/jellyfin/u/t/Users/" + "a" * 32)
     assert USERS_CFG_RE.search("/Users/Me")
