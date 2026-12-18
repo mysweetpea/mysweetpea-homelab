@@ -1107,6 +1107,24 @@ played every title with video and **no audio**. Evidence:
   source exists (all H.264 releases are DD+/DTS/TrueHD; AAC releases are
   HEVC) -> unchanged. Tizen detail unchanged (EAC3 first); desktop unchanged.
 
+**Video fallback (2026-12-18, same day):** after the audio fix the Roku detail
+list for a title with NO fully playable source (The Boy and the Heron: every
+H.264 release is DD+/DTS/TrueHD, the only AAC releases are 4K HEVC) became the
+3 HEVC+AAC sources (the static row kept HEVC, `_filt_obj(require_h264)` cannot
+blank a list whose every entry is HEVC) -> `MediaSources[0]` = 4K HEVC
+`…DV.HDR.2160p.x265.7.1.aac.VMAF96-Rosy`, bytes flowed but the 3900X cannot
+decode HEVC -> stuck loading spinner. Fix: `_video_playable(ms, cls, caps)`
+(profile video codec + Width/Height limits; class lane H.264 for
+roku/phone/browser otherwise) now gates `_src_rank` for every class, and when
+no fully-playable source exists `_fix_media_sources` falls back to the best
+**video-playable** source (wrong video = spinner, wrong audio = silent).
+`_profile_fix_playbackinfo` also swaps a pinned source whose video the device
+cannot decode for the video-playable fallback (logged `playbackinfo swapped
+a686df25 for a69c6c67 (roku)`). Verified: Heron detail -> 1080p H.264 DD+
+only; pinned Rosy HEVC pin -> swapped to `a69c6c67`; B99 -> still the
+H.264 AAC source; Tizen list unchanged. Backup
+`/usr/local/bin/aiostreams-pi-filter.py.bak-20261218-rokuvideo`.
+
 **Residual:** titles whose only H.264 releases carry DD+/DTS/TrueHD stay silent
 on this Roku until either a non-Dolby H.264 release exists or a server-side
 audio transcode lane is built (not in the stack). The Roku's digital output is
