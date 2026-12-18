@@ -20,7 +20,7 @@ metadata:
   name: coredns-custom
   namespace: kube-system
 data:
-  aiostreams.server: |
+  aiostreams.server: |-
     aiostreams.mysweetpea.cc:53 {
         hosts {
             100.82.13.16 aiostreams.mysweetpea.cc
