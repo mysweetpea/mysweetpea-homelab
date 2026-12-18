@@ -1048,6 +1048,71 @@ Komal's Tizen 4.0 reported audio cutting out then video pixelating every
   unpinned -> ViSUM 1080p (14 subs; FW gone); iOS phone unpinned -> its own
   English playWEB top source (phone keeps >30-sub sources).
 
+### Roku no-audio fix: select sources by the client's own DeviceProfile (2026-12-18)
+
+Mama's Bedroom Roku (`Roku Express 3900X`, Roku OS 16.0.4, Moonfin for Roku 3.2.0)
+played every title with video and **no audio**. Evidence:
+
+- Access log: every play went `PlaybackInfo` -> `/api/v1/debrid/playback` ->
+  `/api/v1/engine` 200/206 (tens of MB served), `/Sessions/Playing` 204 — the
+  file was delivered and the Roku was playing it.
+- Every source the engine offered for her titles was **E-AC-3 5.1** (some DTS-HD
+  MA / TrueHD) in H.264; the few AAC releases were HEVC. ffmpeg on the streamed
+  bytes: `eac3, 48000 Hz, 5.1(side), 640 kb/s`, audible signal (-31 dB mean).
+- The Roku's own `roDeviceInfo` answers (read by installing the dev channel
+  `roku-audiodiag/` — dev mode was already on — launching `/launch/dev`, reading
+  the console on tcp/8085):
+  - `GetAudioOutputChannel() = "Stereo"`
+  - `CanDecodeAudio`: `aac 2=Y 6=N 8=N`, `mp3 2=Y`, `flac/opus/vorbis/alac/pcm 6=Y`;
+    **`ac3 2/6/8=N`, `eac3 2/6/8=N`, `dts=N`** (also with Container "mkv")
+  - `GetAudioDecodeInfo()` lists AAC/ALAC/FLAC/LPCM/MPEG/OPUS/VORBIS/WMA/WMAPRO —
+    **no Dolby entry at all**
+  - `CanDecodeVideo`: `mp4/mkv/ts h264=Y mpeg4 avc=Y mpeg1=Y`, `mkv vp9=Y`,
+    **`hevc=N`** everywhere
+  So Moonfin's `getDeviceProfile()` (built from those calls) claims no AC3/EAC3/
+  DTS/TrueHD and no HEVC. AIOStreams has **no transcoder**, so a DD+/DTS H.264
+  file can never produce sound on this box; the only server-side lever is to
+  pick a source whose audio the device says it decodes. The old static Roku
+  row in pi-filter (`AUDIO_OK["roku"]` = Tizen's, incl. eac3/ac3) overrode that.
+
+**pi-filter changes** (deployed 2026-12-18, backups
+`/usr/local/bin/aiostreams-pi-filter.py.bak-20261218-rokuprofile{,2}`):
+- `_profile_caps(DeviceProfile)` -> per-container `{video, audio}` codec sets
+  from `DirectPlayProfiles` + `AudioChannels`/`Width`/`Height` `LessThanEqual`
+  limits from `CodecProfiles` + `MaxAudioChannels` from `TranscodingProfiles`
+  (`out_maxch`). Codec aliases avc1/hvc1/ec-3 normalised.
+- `_caps_from_body` reads the `DeviceProfile` every client posts in the
+  `PlaybackInfo` body; `_caps_store` remembers it per auth-token hash (6 h TTL,
+  400 entries) so later **detail GETs** (no body) rank with the same device;
+  one journal line per new profile: `pi-filter: device profile <hash6> mkv
+  audio=[...] video=[...] maxch={...} out=2`.
+- `_source_playable(ms, caps)` -> True/False/None (container, video codec,
+  Width/Height, audio codec, AudioChannels). `_src_rank(..., caps)` drops
+  `False` sources: for Roku the profile **replaces** the static audio row
+  (audio support is the TV's, not the platform's); Tizen/webOS/phone/browser
+  keep their hard class lane as an upper bound (intersection). With a profile
+  the Roku's H.264-only lane is lifted for detail/list filtering (the profile's
+  own video codec + size limits decide), bitrate cap kept.
+- `_profile_fix_playbackinfo`: if the pinned PlaybackInfo source is `False` per
+  the device profile, fetch the raw item detail from upstream, re-rank with
+  class+profile and substitute `MediaSources[0]` (the Roku plays
+  `MediaSources[0].Path` straight from the answer — `Protocol: Http` — so no
+  client change is needed). Never blanks: no playable candidate = unchanged.
+- Static `AUDIO_OK["roku"]` corrected to the measured set:
+  aac/mp3/mp2/pcm/lpcm/wav/flac/opus/vorbis/alac/aiff (no ac3/eac3/dts), so the
+  detail list is right even before a device's first PlaybackInfo.
+- Verified live with the measured profile: B99 S5E14 detail + pinned
+  PlaybackInfo -> `a6d10c59…` `Brooklyn Nine-Nine S05E14 1080p ALL4 WEB-DL
+  AAC2.0 H.264-FUZEER`; detail [0] is that AAC source. Heron: no playable
+  source exists (all H.264 releases are DD+/DTS/TrueHD; AAC releases are
+  HEVC) -> unchanged. Tizen detail unchanged (EAC3 first); desktop unchanged.
+
+**Residual:** titles whose only H.264 releases carry DD+/DTS/TrueHD stay silent
+on this Roku until either a non-Dolby H.264 release exists or a server-side
+audio transcode lane is built (not in the stack). The Roku's digital output is
+Stereo (TV EDID stereo); `CanDecodeAudio` still says no Dolby, so the Roku has
+no Dolby decoder for this setup.
+
 ## VPS nginx configs captured in this directory
 
 Copies of the live VPS nginx files (were VPS-only until the 2026-12-18 DR audit):
