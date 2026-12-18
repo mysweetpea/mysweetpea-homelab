@@ -929,7 +929,41 @@ def _client_class(ua, auth):
     return None
 
 
-def _src_rank(ms, cls, orig_lang=None, prefer_eng=False, caps=None):
+def _video_playable(ms, cls, caps):
+    """Video half of a source is playable for this client (audio ignored)."""
+    video = next((s for s in (ms.get("MediaStreams") or []) if s.get("Type") == "Video"), None) or {}
+    vcodec = _codec_alias(video.get("Codec"), _VID_ALIAS)
+    if caps is not None:
+        cont = str(ms.get("Container") or "").strip().lower().split(",")[0]
+        entry = caps["containers"].get(cont)
+        if entry is None and cont in ("matroska", "webm"):
+            entry = caps["containers"].get("mkv")
+        if entry is None:
+            return True                     # profile says nothing: no verdict
+        if vcodec and entry.get("video") is not None and vcodec not in entry["video"]:
+            return False
+        try:
+            w = int(video.get("Width") or 0)
+            h = int(video.get("Height") or 0)
+        except (TypeError, ValueError):
+            w = h = 0
+        if w and caps["maxw"].get(vcodec) and w > caps["maxw"][vcodec]:
+            return False
+        if h and caps["maxh"].get(vcodec) and h > caps["maxh"][vcodec]:
+            return False
+        return True
+    if cls in ("roku", "phone", "browser"):
+        return vcodec in ("", "h264", "avc1")
+    if vcodec and vcodec not in VIDEO_OK:
+        return False
+    if cls in DV_DROP:
+        vr = str(video.get("VideoRangeType") or video.get("VideoRange") or "").upper()
+        if ("DOVI" in vr or "DOLBY" in vr) and "SDR" not in vr and "HDR" not in vr:
+            return False                     # DV-only (profile 5) on a set with no decoder
+    return True
+
+
+def _src_rank(ms, cls, orig_lang=None, prefer_eng=False, caps=None, video_only=False):
     """Sort rank for a MediaSource on a client class; None = not direct-playable."""
     streams = ms.get("MediaStreams") or []
     if cls == "tizen":
@@ -939,23 +973,19 @@ def _src_rank(ms, cls, orig_lang=None, prefer_eng=False, caps=None):
     video = next((s for s in streams if s.get("Type") == "Video"), None) or {}
     dflt = _default_audio(ms)
     acodec = str((dflt or {}).get("Codec") or "").strip().lower()
-    if caps is not None:
-        if _source_playable(ms, caps) is False:
+    if not video_only:
+        if caps is not None:
+            if _source_playable(ms, caps) is False:
+                return None
+            # Tizen/phone/browser players have fixed codec limits of their own;
+            # the profile is the looser upper bound there.  Roku's audio support
+            # is the TV's, not the class's, so its profile replaces the static row.
+            if cls and cls != "roku" and acodec and acodec not in AUDIO_OK.get(cls, set()):
+                return None
+        elif acodec and acodec not in AUDIO_OK.get(cls, set()):
             return None
-        # Tizen/phone/browser players have fixed codec limits of their own; the
-        # profile is the looser upper bound there.  Roku's audio support is the
-        # TV's, not the class's, so its profile replaces the static row.
-        if cls and cls != "roku" and acodec and acodec not in AUDIO_OK.get(cls, set()):
-            return None
-    elif acodec and acodec not in AUDIO_OK.get(cls, set()):
+    if not _video_playable(ms, cls, caps):
         return None
-    vcodec = str(video.get("Codec") or "").strip().lower()
-    if not (caps is not None and cls == "roku"):
-        if vcodec and vcodec not in VIDEO_OK:
-            return None
-        vr = str(video.get("VideoRangeType") or video.get("VideoRange") or "").upper()
-        if cls in DV_DROP and ("DOVI" in vr or "DOLBY" in vr) and "SDR" not in vr and "HDR" not in vr:
-            return None                              # DV-only (profile 5) on a set with no decoder
     w = video.get("Width") or 0
     rank = 30 if w >= 3800 else 20 if w >= 1900 else 10 if w >= 1260 else 0
     if acodec in ("eac3", "ac3"):
@@ -994,6 +1024,13 @@ def _fix_media_sources(j, ua, auth="", item_hint=None, caps=None):
         return True
     good = [(_src_rank(s, cls, orig, prefer_eng, caps), i, s) for i, s in enumerate(ms)]
     good = [(r, i, s) for r, i, s in good if r is not None]
+    if not good:
+        # nothing the client can fully play: prefer the best source whose VIDEO
+        # it can play.  A wrong video codec is a stuck loading spinner; a wrong
+        # audio track is only silent (Roku 3900X: H.264 + DD+ vs 4K HEVC + AAC).
+        alt = [(_src_rank(s, cls, orig, prefer_eng, caps, video_only=True), i, s)
+               for i, s in enumerate(ms)]
+        good = [x for x in alt if x[0] is not None]
     if not good:
         return False
     keep = [s for _, _, s in sorted(good, key=lambda t: (-t[0], t[1]))]
@@ -1103,8 +1140,13 @@ def _profile_fix_playbackinfo(j, path, ua, auth, caps):
     require_h264 = _limited(ua, auth) and cls != "roku"
     _filt_obj(item, require_h264, BITRATE_CAP)
     cands = item.get("MediaSources") or []
-    if not cands or _source_playable(cands[0], caps) is not True:
+    if not cands:
         return False
+    if _source_playable(cands[0], caps) is not True:
+        # no source this device can fully play; still swap if the pin cannot
+        # even be decoded as video (e.g. a 4K HEVC pick on a Roku 3900X)
+        if _video_playable(ms[0], cls, caps) or not _video_playable(cands[0], cls, caps):
+            return False
     j["MediaSources"] = [cands[0]]
     if isinstance(j.get("MediaSourceCount"), int):
         j["MediaSourceCount"] = 1
@@ -1410,6 +1452,14 @@ def _selftest():
     prof = {"MediaSources": [_cap_src("eac3", "h264", "eac3"), _cap_src("aac", "h264", "aac", 2)]}
     assert _fix_media_sources(prof, "Roku/DVP-16.0 (16.0.4.853-51)", caps=pcaps) is True
     assert [s["Id"] for s in prof["MediaSources"]] == ["aac"]
+    # nothing fully playable: prefer the H.264 source over a 4K HEVC one
+    # (wrong video = stuck loading spinner; wrong audio = just silent)
+    fb = {"MediaSources": [_cap_src("hevc4k", "hevc", "aac", 8, 3840), _cap_src("h264dd", "h264", "eac3")]}
+    assert _fix_media_sources(fb, "Roku/DVP-16.0 (16.0.4.853-51)") is True
+    assert [s["Id"] for s in fb["MediaSources"]] == ["h264dd"]
+    fb2 = {"MediaSources": [_cap_src("hevc4k", "hevc", "aac", 8, 3840), _cap_src("h264dd", "h264", "eac3")]}
+    assert _fix_media_sources(fb2, "Roku/DVP-16.0 (16.0.4.853-51)", caps=pcaps) is True
+    assert [s["Id"] for s in fb2["MediaSources"]] == ["h264dd"]
     web = {"MediaSources": [_src("eac3", "h264", "eac3"), _src("aac", "h264", "aac")]}
     assert _fix_media_sources(web, "Mozilla/5.0 (X11; Linux x86_64) Firefox/135.0") is True
     assert [s["Id"] for s in web["MediaSources"]] == ["aac"]
