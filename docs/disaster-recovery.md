@@ -267,14 +267,54 @@ Per volume that has data:
    `kubectl patch application -n argocd <app> --type merge -p '{"spec":{"syncPolicy":{"automated":null}}}'`)
    and scale its workload to 0.
 2. Delete the empty PVC: `kubectl -n <ns> delete pvc <pvc>` (its empty Longhorn volume goes with it).
-3. Longhorn UI → **Backup** → pick the latest backup for the old volume → **Restore
-   Latest Backup**. This creates a volume named after the old volume.
-   CLI equivalent: a `Volume` CR with
-   `spec.fromBackup: "nfs://100.82.13.16:/export/longhorn-backups/cluster?backup=<backup>&volume=<old-volume>"`;
-   wait until `status.restoreRequired` is `false` and state `detached`.
-4. Create the PV + PVC under the app's real names from the restored volume (Longhorn UI
-   "create PV/PVC from volume", or hand-write: PV `volumeHandle` = restored volume name,
-   PVC pins `volumeName`).
+3. Restore the backup into a new volume (this exact recipe was exercised end-to-end in
+   the 2026-12-18 drill — restore + read, bytes matched the live volume):
+   ```bash
+   B=backup-<id>; kubectl -n longhorn-system get backup.longhorn.io $B -o jsonpath='{.status.url}{"\n"}{.status.volumeSize}{"\n"}'
+   kubectl apply -f - <<EOF
+   apiVersion: longhorn.io/v1beta2
+   kind: Volume
+   metadata:
+     name: <new-volume-name>
+     namespace: longhorn-system
+   spec:
+     size: "<volumeSize from above>"      # exact byte count, quoted string
+     fromBackup: "<url from above>"       # nfs://100.82.13.16:/export/longhorn-backups/cluster?backup=...&volume=...
+     numberOfReplicas: 2
+     frontend: blockdev
+     dataEngine: v1
+   EOF
+   # wait until state=detached and restoreRequired=false
+   kubectl -n longhorn-system get volumes.longhorn.io <new-volume-name> -o jsonpath='{.status.state} {.status.restoreRequired}'
+   ```
+   (UI alternative: Backup → pick the latest backup → Restore Latest Backup.)
+4. Bind a PV + PVC to the restored volume (`volumeHandle` = volume name; the PVC pins
+   `volumeName`; tested shape):
+   ```yaml
+   apiVersion: v1
+   kind: PersistentVolume
+   metadata: {name: <new-volume-name>-pv}
+   spec:
+     capacity: {storage: 1Gi}
+     volumeMode: Filesystem
+     accessModes: [ReadWriteOnce]
+     persistentVolumeReclaimPolicy: Retain
+     storageClassName: longhorn
+     csi:
+       driver: driver.longhorn.io
+       fsType: ext4
+       volumeHandle: <new-volume-name>
+   ---
+   apiVersion: v1
+   kind: PersistentVolumeClaim
+   metadata: {name: <pvc-name>, namespace: <ns>}
+   spec:
+     accessModes: [ReadWriteOnce]
+     storageClassName: longhorn
+     volumeName: <new-volume-name>-pv
+     resources: {requests: {storage: 1Gi}}
+   ```
+   Mount it in a throwaway pod to read; then delete the test PVC/PV/Volume.
    ⚠️ 2026-12-08 law: a Released PV only rebinds when you clear `spec.claimRef` AND the
    PVC sets `volumeName`.
 5. Re-enable sync and scale the app back up. If ArgoCD flags `volumeName` drift (immutable
@@ -350,6 +390,10 @@ NetBird), AIOStreams + filters, moonbase-lite, LiteLLM. Everything needed is in 
 - Backups: run `sudo /root/backup-scripts/pg-backup.sh` and `restic-backup.sh` once by hand,
   confirm the snapshot and Kuma monitor 56/75.
 - Longhorn: `kubectl -n longhorn-system get backups | tail` shows fresh backups next 04:00.
+- Restore drill record (2026-12-18): Longhorn backup `backup-304d0cf5f64d4a9b`
+  (igotify-assist-data) → new volume → PV/PVC → pod read = md5 identical to live; pg dump
+  `mas-20261217-020001.sql.gz` loaded into a scratch DB = rc 0, 34/34 tables. Resources
+  cleaned up afterwards.
 
 ---
 
