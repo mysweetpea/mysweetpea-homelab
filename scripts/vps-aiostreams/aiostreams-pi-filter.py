@@ -28,6 +28,7 @@ JSON is space-padded back to its original byte length when it shrinks so
 Content-Length stays valid; any parse/upstream issue passes through
 byte-for-byte.
 """
+import hashlib
 import http.client
 import json
 import os
@@ -554,13 +555,18 @@ def _fix_tv_subtitles(j, path, ua):
 #   tizen   Samsung Tizen AVPlay: no DTS family, no TrueHD/Atmos, no FLAC-in-video,
 #           no Dolby Vision decoder on any Samsung set
 #   webos   LG webOS (same audio gaps; HEVC/HDR/DV fine)
-#   roku    Roku: AAC/MP3/AC3/EAC3/Opus/Vorbis, no DTS/TrueHD
+#   roku    Moonfin for Roku (Roku Express 3900X measured, TV audio mode Stereo):
+#           CanDecodeAudio says ONLY aac(2ch)/mp3/flac/opus/vorbis/alac/pcm.
+#           NO ac3, NO eac3, NO dts, NO truehd - the player has no Dolby decoder,
+#           so DD/DD+ is silent. The Roku's own DeviceProfile (PlaybackInfo body)
+#           overrides this row per device; a Roku on a 5.1 TV still gets DD+.
 #   phone   Moonfin iOS/Android: AAC/AC3/EAC3/MP3/Opus/Vorbis, no DTS/TrueHD, no FLAC-in-video
 #   browser Moonfin web <video>: AAC/MP3/Opus/Vorbis/FLAC (no AC3/EAC3/DTS)
 AUDIO_OK = {
     "tizen":   {"aac", "mp3", "ac3", "eac3", "opus", "vorbis", "pcm", "pcm_s16le", "wav"},
     "webos":   {"aac", "mp3", "ac3", "eac3", "opus", "vorbis", "pcm", "pcm_s16le", "wav"},
-    "roku":    {"aac", "mp3", "ac3", "eac3", "opus", "vorbis", "pcm", "pcm_s16le", "wav"},
+    "roku":    {"aac", "mp3", "mp2", "pcm", "pcm_s16le", "lpcm", "wav", "flac", "opus", "vorbis",
+                "alac", "aiff"},
     "phone":   {"aac", "mp3", "ac3", "eac3", "opus", "vorbis"},
     "browser": {"aac", "mp3", "opus", "vorbis", "flac", "wav"},
 }
@@ -699,6 +705,195 @@ def _default_audio(ms):
     return next((s for s in audio if s.get("Index") == ms.get("DefaultAudioStreamIndex")), None) or audio[0]
 
 
+# ---- client DeviceProfile: what THIS device says it can direct-play --------
+# The static AUDIO_OK row below is a platform guess.  A TV's audio support is
+# not really a platform fact: the Roku's DD/DD+ audio is decoded by the TV
+# (HDMI passthrough) or downmixed by the Roku depending on its Digital Output
+# setting, so the same Roku model is fine on one set and silent on another.
+# Every Jellyfin client sends its DeviceProfile (DirectPlayProfiles: container +
+# video/audio codec lists; CodecProfiles: AudioChannels / Width / Height
+# limits) in the PlaybackInfo POST body, and Roku builds that profile from
+# roDeviceInfo.CanDecodeAudio/CanDecodeVideo on that request.  So use the
+# device's own answer when it is present (remembered per session token, since
+# the detail GET has no body), and fall back to the class table otherwise.
+_CAPS = {}              # token hash -> (caps, ts)
+_CAPS_LOCK = threading.Lock()
+_CAPS_TTL = 21600
+_VID_ALIAS = {"avc1": "h264", "avc": "h264", "h265": "hevc", "hev1": "hevc", "hvc1": "hevc"}
+_AUD_ALIAS = {"ec-3": "eac3", "eac-3": "eac3", "ac-3": "ac3", "dtshd": "dts", "dca": "dts"}
+
+
+def _codec_alias(codec, table):
+    c = str(codec or "").strip().lower()
+    return table.get(c, c)
+
+
+def _token_key(auth):
+    m = re.search(r'Token="([^"]+)"', auth or "")
+    t = m.group(1) if m else (auth or "")
+    return hashlib.sha1(t.encode()).hexdigest()[:16] if t else ""
+
+
+def _profile_caps(dp):
+    """Per-container direct-play caps from a Jellyfin DeviceProfile, or None."""
+    if not isinstance(dp, dict):
+        return None
+    dpp = dp.get("DirectPlayProfiles")
+    if not isinstance(dpp, list) or not dpp:
+        return None
+    conts = {}
+    for p in dpp:
+        if not isinstance(p, dict) or str(p.get("Type") or "").lower() != "video":
+            continue
+        cl = str(p.get("Container") or "").lower()
+        if not cl:
+            continue
+        vset = None
+        v = p.get("VideoCodec")
+        if isinstance(v, str) and v.strip():
+            vset = {_codec_alias(x, _VID_ALIAS) for x in v.split(",") if x.strip()}
+        aset = None
+        a = p.get("AudioCodec")
+        if isinstance(a, str) and a.strip():
+            aset = {_codec_alias(x, _AUD_ALIAS) for x in a.split(",") if x.strip()}
+        for c in cl.split(","):
+            c = c.strip()
+            if not c:
+                continue
+            e = conts.setdefault(c, {"audio": None, "video": None})
+            if vset is not None:
+                e["video"] = (e["video"] | vset) if e["video"] is not None else set(vset)
+            if aset is not None:
+                e["audio"] = (e["audio"] | aset) if e["audio"] is not None else set(aset)
+    if not conts:
+        return None
+    maxch, maxw, maxh = {}, {}, {}
+    for cp in dp.get("CodecProfiles") or []:
+        if not isinstance(cp, dict):
+            continue
+        t = str(cp.get("Type") or "").lower()
+        codec = str(cp.get("Codec") or "").lower()
+        if not codec:
+            continue
+        if t in ("videoaudio", "audio"):
+            codec = _codec_alias(codec, _AUD_ALIAS)
+        elif t == "video":
+            codec = _codec_alias(codec, _VID_ALIAS)
+        else:
+            continue
+        for cond in cp.get("Conditions") or []:
+            if not isinstance(cond, dict):
+                continue
+            if str(cond.get("Condition") or "") != "LessThanEqual":
+                continue
+            try:
+                val = int(cond.get("Value"))
+            except (TypeError, ValueError):
+                continue
+            prop = str(cond.get("Property") or "")
+            if t in ("videoaudio", "audio"):
+                if prop == "AudioChannels" and (codec not in maxch or val > maxch[codec]):
+                    maxch[codec] = val            # loosest limit wins across profiles
+            elif prop == "Width" and (codec not in maxw or val > maxw[codec]):
+                maxw[codec] = val
+            elif prop == "Height" and (codec not in maxh or val > maxh[codec]):
+                maxh[codec] = val
+    out_maxch = None
+    for tp in dp.get("TranscodingProfiles") or []:
+        if not isinstance(tp, dict) or str(tp.get("Type") or "").lower() != "video":
+            continue
+        try:
+            v = int(tp.get("MaxAudioChannels"))
+        except (TypeError, ValueError):
+            continue
+        if out_maxch is None or v > out_maxch:
+            out_maxch = v
+    return {"containers": conts, "maxch": maxch, "maxw": maxw, "maxh": maxh,
+            "out_maxch": out_maxch}
+
+
+def _caps_from_body(req_body):
+    if not req_body:
+        return None
+    try:
+        b = json.loads(req_body if isinstance(req_body, str) else req_body.decode("utf-8", "ignore"))
+    except Exception:
+        return None
+    if not isinstance(b, dict):
+        return None
+    return _profile_caps(b.get("DeviceProfile"))
+
+
+def _caps_store(auth, caps):
+    k = _token_key(auth)
+    if not caps or not k:
+        return
+    with _CAPS_LOCK:
+        if len(_CAPS) > 400:
+            _CAPS.clear()
+        prev = _CAPS.get(k)
+        _CAPS[k] = (caps, time.time())
+    if prev is None or prev[0] != caps:
+        e = caps["containers"].get("mkv") or {}
+        sys.stderr.write("pi-filter: device profile %s mkv audio=%s video=%s maxch=%s out=%s\n"
+                         % (k[:6], sorted(e.get("audio") or []), sorted(e.get("video") or []),
+                            caps.get("maxch"), caps.get("out_maxch")))
+
+
+def _caps_get(auth):
+    k = _token_key(auth)
+    if not k:
+        return None
+    with _CAPS_LOCK:
+        hit = _CAPS.get(k)
+    if hit and time.time() - hit[1] < _CAPS_TTL:
+        return hit[0]
+    return None
+
+
+def _source_playable(ms, caps):
+    """True / False from the client's DeviceProfile; None when it says nothing."""
+    if not caps or not isinstance(ms, dict):
+        return None
+    cont = str(ms.get("Container") or "").strip().lower().split(",")[0]
+    entry = caps["containers"].get(cont)
+    if entry is None and cont in ("matroska", "webm"):
+        entry = caps["containers"].get("mkv")
+    if entry is None:
+        return None
+    streams = ms.get("MediaStreams") or []
+    video = next((s for s in streams if isinstance(s, dict) and s.get("Type") == "Video"), None) or {}
+    vcodec = _codec_alias(video.get("Codec"), _VID_ALIAS)
+    if vcodec and entry.get("video") is not None and vcodec not in entry["video"]:
+        return False
+    try:
+        w = int(video.get("Width") or 0)
+        h = int(video.get("Height") or 0)
+    except (TypeError, ValueError):
+        w = h = 0
+    if w and caps["maxw"].get(vcodec) and w > caps["maxw"][vcodec]:
+        return False
+    if h and caps["maxh"].get(vcodec) and h > caps["maxh"][vcodec]:
+        return False
+    dflt = _default_audio(ms)
+    if not dflt:
+        return True
+    acodec = _codec_alias(dflt.get("Codec"), _AUD_ALIAS)
+    if not acodec:
+        return True                              # unknown codec: no verdict
+    if entry.get("audio") is not None and acodec not in entry["audio"]:
+        return False
+    lim = caps["maxch"].get(acodec)
+    if lim:
+        try:
+            ch = int(dflt.get("Channels") or 0)
+        except (TypeError, ValueError):
+            ch = 0
+        if ch > lim:
+            return False
+    return True
+
+
 def _lang_tier(dflt, orig_lang=None, prefer_eng=False):
     """3 original, 2 English, 1 unknown, 0 foreign dub (TV plays the default)."""
     if dflt and dflt.get("IsOriginal"):
@@ -734,7 +929,7 @@ def _client_class(ua, auth):
     return None
 
 
-def _src_rank(ms, cls, orig_lang=None, prefer_eng=False):
+def _src_rank(ms, cls, orig_lang=None, prefer_eng=False, caps=None):
     """Sort rank for a MediaSource on a client class; None = not direct-playable."""
     streams = ms.get("MediaStreams") or []
     if cls == "tizen":
@@ -744,14 +939,23 @@ def _src_rank(ms, cls, orig_lang=None, prefer_eng=False):
     video = next((s for s in streams if s.get("Type") == "Video"), None) or {}
     dflt = _default_audio(ms)
     acodec = str((dflt or {}).get("Codec") or "").strip().lower()
-    if acodec and acodec not in AUDIO_OK.get(cls, set()):
+    if caps is not None:
+        if _source_playable(ms, caps) is False:
+            return None
+        # Tizen/phone/browser players have fixed codec limits of their own; the
+        # profile is the looser upper bound there.  Roku's audio support is the
+        # TV's, not the class's, so its profile replaces the static row.
+        if cls and cls != "roku" and acodec and acodec not in AUDIO_OK.get(cls, set()):
+            return None
+    elif acodec and acodec not in AUDIO_OK.get(cls, set()):
         return None
     vcodec = str(video.get("Codec") or "").strip().lower()
-    if vcodec and vcodec not in VIDEO_OK:
-        return None
-    vr = str(video.get("VideoRangeType") or video.get("VideoRange") or "").upper()
-    if cls in DV_DROP and ("DOVI" in vr or "DOLBY" in vr) and "SDR" not in vr and "HDR" not in vr:
-        return None                                  # DV-only (profile 5) on a set with no decoder
+    if not (caps is not None and cls == "roku"):
+        if vcodec and vcodec not in VIDEO_OK:
+            return None
+        vr = str(video.get("VideoRangeType") or video.get("VideoRange") or "").upper()
+        if cls in DV_DROP and ("DOVI" in vr or "DOLBY" in vr) and "SDR" not in vr and "HDR" not in vr:
+            return None                              # DV-only (profile 5) on a set with no decoder
     w = video.get("Width") or 0
     rank = 30 if w >= 3800 else 20 if w >= 1900 else 10 if w >= 1260 else 0
     if acodec in ("eac3", "ac3"):
@@ -765,7 +969,7 @@ def _src_rank(ms, cls, orig_lang=None, prefer_eng=False):
     return _lang_tier(dflt, orig_lang, prefer_eng) * 1000 + rank
 
 
-def _fix_media_sources(j, ua, auth="", item_hint=None):
+def _fix_media_sources(j, ua, auth="", item_hint=None, caps=None):
     if not isinstance(j, dict):
         return False
     cls = _client_class(ua, auth)
@@ -788,7 +992,7 @@ def _fix_media_sources(j, ua, auth="", item_hint=None):
         if isinstance(j.get("MediaSourceCount"), int):
             j["MediaSourceCount"] = len(keep)
         return True
-    good = [(_src_rank(s, cls, orig, prefer_eng), i, s) for i, s in enumerate(ms)]
+    good = [(_src_rank(s, cls, orig, prefer_eng, caps), i, s) for i, s in enumerate(ms)]
     good = [(r, i, s) for r, i, s in good if r is not None]
     if not good:
         return False
@@ -842,6 +1046,73 @@ def _trim_unpinned_playbackinfo(j, path, req_body=None):
     return True
 
 
+def _upstream_item_json(prefix, item_id, auth, ua):
+    """Raw item detail straight from AIOStreams (no class filtering applied)."""
+    conn = http.client.HTTPConnection(*UPSTREAM, timeout=15)
+    try:
+        hdrs = {"Accept": "application/json", "User-Agent": ua or ""}
+        if auth:
+            hdrs["Authorization"] = auth
+        conn.request("GET", prefix + item_id + "?Fields=MediaSources,MediaStreams", headers=hdrs)
+        resp = conn.getresponse()
+        raw = resp.read()
+    except Exception:
+        return None
+    finally:
+        conn.close()
+    if resp.status != 200:
+        return None
+    try:
+        return json.loads(raw)
+    except Exception:
+        return None
+
+
+def _profile_fix_playbackinfo(j, path, ua, auth, caps):
+    """Swap a pinned source this device cannot direct-play for one it can.
+
+    The Roku player plays MediaSources[0].Path straight from the PlaybackInfo
+    answer, so the swap changes the stream it opens without any client change.
+    The candidates come from the item's own MediaSources (raw, then re-ranked
+    with the same class rules + this device's profile).  If nothing the profile
+    accepts exists, the answer is left alone (never blank a playable list).
+    """
+    if not isinstance(j, dict):
+        return False
+    p0 = path.split("?")[0]
+    if not p0.lower().endswith("/playbackinfo"):
+        return False
+    ms = j.get("MediaSources")
+    if not isinstance(ms, list) or not ms:
+        return False
+    cls = _client_class(ua, auth)
+    if cls is None:
+        return False
+    if _source_playable(ms[0], caps) is not False:
+        return False
+    m = re.match(r"(?i)^(.*/Items/)([0-9a-f]{32})/PlaybackInfo$", p0)
+    if not m:
+        return False
+    prefix, item_id = m.group(1), m.group(2)
+    item = _upstream_item_json(prefix, item_id, auth, ua)
+    if not isinstance(item, dict):
+        return False
+    if not isinstance(item.get("MediaSources"), list) or len(item["MediaSources"]) < 2:
+        return False
+    _fix_media_sources(item, ua, auth, item_id, caps=caps)
+    require_h264 = _limited(ua, auth) and cls != "roku"
+    _filt_obj(item, require_h264, BITRATE_CAP)
+    cands = item.get("MediaSources") or []
+    if not cands or _source_playable(cands[0], caps) is not True:
+        return False
+    j["MediaSources"] = [cands[0]]
+    if isinstance(j.get("MediaSourceCount"), int):
+        j["MediaSourceCount"] = 1
+    sys.stderr.write("pi-filter: playbackinfo swapped %s for %s (%s)\n"
+                     % ((ms[0].get("Id") or "")[:8], (cands[0].get("Id") or "")[:8], cls))
+    return True
+
+
 def _filter(data, ua, path, auth, req_body=None):
     try:
         j = json.loads(data)
@@ -870,18 +1141,25 @@ def _filter(data, ua, path, auth, req_body=None):
             changed = True
     if _fix_tv_subtitles(j, path, ua):
         changed = True
+    caps = _caps_from_body(req_body)
+    if caps:
+        _caps_store(auth, caps)
+    else:
+        caps = _caps_get(auth)
     hint_m = re.search(r"(?i)/items/([0-9a-f]{32})(?:/|\?|$)", path.split("?")[0])
     item_hint = hint_m.group(1) if hint_m else None
-    if _fix_media_sources(j, ua, auth, item_hint):
+    if _fix_media_sources(j, ua, auth, item_hint, caps=caps):
         changed = True
     for _it in (j.get("Items") or []) if isinstance(j, dict) else []:
-        if _fix_media_sources(_it, ua, auth):
+        if _fix_media_sources(_it, ua, auth, caps=caps):
             changed = True
     if aios_enrich.hydrate_list(j, path, auth):
         changed = True
     if aios_enrich.apply_trailer_fix(j):
         changed = True
     require_h264 = _limited(ua, auth)
+    if require_h264 and caps is not None and _client_class(ua, auth) == "roku":
+        require_h264 = False        # the Roku profile's own video codec/size limits decide
     max_br = BITRATE_CAP          # every client: see (3) in the header
     if require_h264 or max_br:
         if isinstance(j, dict):
@@ -894,6 +1172,8 @@ def _filter(data, ua, path, auth, req_body=None):
             for it in j:
                 if _filt_obj(it, require_h264, max_br):
                     changed = True
+    if caps is not None and _profile_fix_playbackinfo(j, path, ua, auth, caps):
+        changed = True
     if _trim_unpinned_playbackinfo(j, path, req_body):
         changed = True
     if not changed:
@@ -1103,9 +1383,33 @@ def _selftest():
     assert _fix_media_sources(tvsrc, tizen) is True
     assert [s["Id"] for s in tvsrc["MediaSources"]] == ["eac3", "web", "sd"], [s["Id"] for s in tvsrc["MediaSources"]]
     assert tvsrc["MediaSourceCount"] == 3, tvsrc["MediaSourceCount"]
-    roku = {"MediaSources": [_src("dts", "h264", "dts"), _src("eac3", "h264", "eac3"), _src("sd", "h264", "eac3", 1280)]}
+    roku = {"MediaSources": [_src("dts", "h264", "dts"), _src("eac3", "h264", "eac3"), _src("aac", "h264", "aac"), _src("sd", "h264", "aac", 1280)]}
     assert _fix_media_sources(roku, "Roku/DVP-9.10 (059.10E04111A)") is True
-    assert [s["Id"] for s in roku["MediaSources"]] == ["eac3", "sd"]
+    assert [s["Id"] for s in roku["MediaSources"]] == ["aac", "sd"]
+    # the client's own DeviceProfile overrides the Roku row (the TV, not the
+    # platform, decides whether DD+ 5.1 decodes): no eac3 here, aac capped at 2
+    prof_dp = {"DirectPlayProfiles": [
+                   {"Type": "Video", "Container": "mkv,webm", "VideoCodec": "h264,hevc", "AudioCodec": "aac,mp3"},
+                   {"Type": "Video", "Container": "mp4", "VideoCodec": "h264", "AudioCodec": "aac"}],
+               "CodecProfiles": [
+                   {"Type": "VideoAudio", "Codec": "aac", "Conditions": [
+                       {"Condition": "LessThanEqual", "Property": "AudioChannels", "Value": "2"}]},
+                   {"Type": "Video", "Codec": "hevc", "Conditions": [
+                       {"Condition": "LessThanEqual", "Property": "Width", "Value": "1920"}]}]}
+    pcaps = _caps_from_body(json.dumps({"DeviceProfile": prof_dp}).encode())
+    assert pcaps and pcaps["containers"]["mkv"]["audio"] == {"aac", "mp3"}
+    assert pcaps["maxch"]["aac"] == 2 and pcaps["maxw"]["hevc"] == 1920
+    def _cap_src(sid, vc, ac, ch=6, w=1920):
+        return {"Id": sid, "Container": "mkv", "DefaultAudioStreamIndex": 1, "MediaStreams": [
+            {"Type": "Video", "Index": 0, "Codec": vc, "Width": w},
+            {"Type": "Audio", "Index": 1, "Codec": ac, "Channels": ch}]}
+    assert _source_playable(_cap_src("e", "h264", "eac3"), pcaps) is False
+    assert _source_playable(_cap_src("a", "h264", "aac", 2), pcaps) is True
+    assert _source_playable(_cap_src("a6", "h264", "aac", 6), pcaps) is False
+    assert _source_playable(_cap_src("h4k", "hevc", "aac", 2, 3840), pcaps) is False
+    prof = {"MediaSources": [_cap_src("eac3", "h264", "eac3"), _cap_src("aac", "h264", "aac", 2)]}
+    assert _fix_media_sources(prof, "Roku/DVP-16.0 (16.0.4.853-51)", caps=pcaps) is True
+    assert [s["Id"] for s in prof["MediaSources"]] == ["aac"]
     web = {"MediaSources": [_src("eac3", "h264", "eac3"), _src("aac", "h264", "aac")]}
     assert _fix_media_sources(web, "Mozilla/5.0 (X11; Linux x86_64) Firefox/135.0") is True
     assert [s["Id"] for s in web["MediaSources"]] == ["aac"]
