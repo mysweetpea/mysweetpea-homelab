@@ -1007,6 +1007,47 @@ up).
   0-byte 206 loop in `aiostreams.access.log` + repeated `Videos/<id>/stream`
   302s is the signature.
 
+### Tizen pixelation/audio-cut fix: >30 subtitle tracks + unpinned PlaybackInfo (2026-12-18)
+
+Komal's Tizen 4.0 reported audio cutting out then video pixelating every
+10-15s, same position on rewind. Evidence from the access log + stream_sessions:
+- Every version she abandoned after ~2 min was a 1080p/720p MKV with **31-42
+  embedded subtitle tracks** (playWEB/Sylix 1080p = 31, STC = 42; playWEB/sylix
+  720p = 32).
+- Every version she watched to the end had **<=30 subtitle tracks**: EDITH
+  S2E5/6 = 30 (1080p), FLUX S2E5 = 30 (metadata shows 25), mSD 480p = 1.
+- The Smart-TV client already encodes `TIZEN_TEXT_TRACK_LIMIT = 30` in
+  `tizenTrackUtils.js`; AVPlay exposes at most 30 text tracks. On Tizen 4.0 a
+  container carrying 31+ text tracks glitches on subtitle-cue boundaries
+  (audio drop + macroblocking; rewinding reproduces the same cue).
+- Full-file ffmpeg decode of playWEB/FLUX/EDITH/mSD through the engine returned
+  0 decode errors; playWEB S2E5 and FLUX S2E5 have **identical video packets**
+  (39895 pkts, same sizes/timestamps), so the transport/source bytes are clean
+  and the failure follows the container's subtitle count.
+- The same log showed Moonfin Smart-TV's unpinned play path (`selectMediaSource`
+  when no MediaSourceId is sent) overriding server order: it scores EAC3 above
+  AC3 and width above language, which made Simrawr's Tizen 5.5 play the
+  French-default FW release again despite pi-filter ranking ViSUM first.
+
+**pi-filter changes** (deployed 2026-12-18, backup
+`/usr/local/bin/aiostreams-pi-filter.py.bak-20261218-tizsub`):
+- `TIZEN_MAX_TEXT_TRACKS = 30`: `_src_rank` returns None for Tizen sources with
+  >30 `MediaStreams` subtitle entries, so detail lists and ranking drop them
+  when a <=30-track source exists (never blanks: if every source is over the
+  cap the list is unchanged). Other classes keep all sources.
+- `_trim_unpinned_playbackinfo`: on `/PlaybackInfo` without an explicit
+  `MediaSourceId` (body or query), return only the ranked `[0]` and set
+  `MediaSourceCount=1`. Pinned requests from the detail version picker keep
+  the full source. This forces every client (Tizen/webOS/Roku/Core phone/desktop)
+  to start the source the server ranked, instead of letting Smart-TV's local
+  scoring reorder.
+- Verified live (Tizen 4.0 UA, Komal token): unpinned S2E5 -> EDITH 1080p
+  (30 subs), S2E6 -> EDITH 1080p (30), S2E7 -> mSD 480p (2), S2E8 -> mSD 480p
+  (2); detail lists show 12/14 sources after >30-sub removals; pinned
+  PlaybackInfo still returns the chosen version; Simrawr Tizen 5.5 S05E09
+  unpinned -> ViSUM 1080p (14 subs; FW gone); iOS phone unpinned -> its own
+  English playWEB top source (phone keeps >30-sub sources).
+
 ## VPS nginx configs captured in this directory
 
 Copies of the live VPS nginx files (were VPS-only until the 2026-12-18 DR audit):
