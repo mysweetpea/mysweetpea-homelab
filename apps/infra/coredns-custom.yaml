@@ -11,9 +11,19 @@
 # VPS relay -> Traefik -> authentik (verified HTTP 200 from the Synapse
 # pod). Public DNS is the correct resolution path. Do NOT re-add a
 # ClusterIP override here unless the relay breaks again.
+# Re-added after the 2026-12-18 DR audit: this entry was live in the cluster but
+# missing from the repo (repo had data: {}), so a rebuilt cluster would lose it.
+# Pins aiostreams.mysweetpea.cc to the VPS NetBird IP inside the cluster.
 apiVersion: v1
 kind: ConfigMap
 metadata:
   name: coredns-custom
   namespace: kube-system
-data: {}
+data:
+  aiostreams.server: |
+    aiostreams.mysweetpea.cc:53 {
+        hosts {
+            100.82.13.16 aiostreams.mysweetpea.cc
+            fallthrough
+        }
+    }

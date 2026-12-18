@@ -1,0 +1,18 @@
+# This is the network config written by 'subiquity'
+network:
+  ethernets:
+    ens18:
+      addresses:
+      - 192.168.20.40/24
+      match:
+        macaddress: bc:24:11:cb:54:af
+      nameservers:
+        addresses:
+        - 192.168.20.1
+        - 1.1.1.1
+        search: []
+      routes:
+      - to: default
+        via: 192.168.20.1
+      set-name: ens18
+  version: 2

@@ -1,0 +1,14 @@
+---
+apiVersion: bitnami.com/v1alpha1
+kind: SealedSecret
+metadata:
+  name: resend-api
+  namespace: dmz
+spec:
+  encryptedData:
+    RESEND_API_KEY: AgBj4K8/smRMAHjmRx1zHJf+oXGeWEDOi+fKGi8XK7AUKsIqfa1+su42Q2zuxZToM/7xLnITmK3AjjqrDa7SSp5g0Jar6Z/8OdNZTff8083j4X/8dHaRLy5Xyls6/GyLq9nnkeOlPDK+5/WilVl/+19qezMXUPSloV2498Y9MxBd++pzMTWDOBOflqovq30oOvph/n+db30zm4T8WO+7YGRD0AfaKsRtsSDLyFamOeuJz/4pomE3pyDnS3VXArbjWYCUkjDnftV8aWGecbYCrcvczXKb9oorctogW6fr8+Cq5XMFYPvRGpoL6TOZbQm5fDQFub9VrqqmeMHUfOoTGqusaxOsJp9MQZiBR3tsYPaaGnuxPc6RTiz/kureBHvRJ2IJDcPkfcK/kKLsiAAcr20fhRRoHBQ9UnRe0a8dNDkDj5WnkDeY78QH9kWlSi9IYTVMt/WNJIXMUYHmhV2MBNFBwmKRIVIdmZH4jXRoRScN7bV/OyD1S4msCYLzs3QFCwkyIIkOSsiapwP6IuRIJV7XKfwKlfiF3Wm05gyywvAeqrzGrZHzaRxvJMSSqYl/Uq6UpaCMzOMcZV6NcumeVMAOdOJuSoD/YwCzlhZ81Yd/S6bq/1+GV25Ub463jfEn2u5IiazVVy0ViUAkpznQFGe+1ski6KllFu2SGtiORE0HLIpY4wW28MJtt9rIompIOh/gx0NNFxPvb8zurXy5lfTAu+mU2IB9lc63NzhlnODDUyggZXSB
+  template:
+    metadata:
+      name: resend-api
+      namespace: dmz
+    type: Opaque

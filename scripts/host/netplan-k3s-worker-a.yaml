@@ -1,0 +1,17 @@
+network:
+ version: 2
+ ethernets:
+  enp1s0f0:
+   dhcp4: no
+ vlans:
+  vlan.20:
+   id: 20
+   link: enp1s0f0
+   addresses:
+    - 192.168.20.43/24
+   routes:
+    - to: default
+      via: 192.168.20.1
+   nameservers:
+    addresses:
+     - 192.168.1.1
