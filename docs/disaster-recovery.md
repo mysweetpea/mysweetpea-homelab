@@ -37,13 +37,15 @@ iPhone), `jellyfin-cache-lh`, `netdata-parent-database` (caches).
 
 | Store | Address | Passphrase |
 |---|---|---|
-| restic #1 (offsite) | `sftp:ubuntu@129.213.11.104:/home/ubuntu/restic-repo` | `/root/.restic-passphrase` on k3s-master — **also keep a copy offline** |
-| restic #2 (desktop pull) | `/mnt/software/homelab backup/restic-repo` on the PC (+ `…/stage` rsync) | `/mnt/software/homelab backup/pass` on the PC |
+| restic #1 (offsite) | `sftp:ubuntu@129.213.11.104:/home/ubuntu/restic-repo` | `/root/.restic-passphrase` on k3s-master — **the only copy; save it offline (not in Vaultwarden)** |
+| restic #2 (desktop pull) | `/mnt/software/homelab backup/restic-repo` on the PC (+ `…/stage` rsync) | `/mnt/software/homelab backup/pass` on the PC, also in a Vaultwarden entry |
 | Longhorn backups | VPS NFS export above (NetBird only) | none (NFS export restricted by IP) |
 
-⚠️ The two passphrases are different and each exists on one machine only. Before any
-rebuild: put **both** in an offline place (password manager entry or paper) — Vaultwarden
-is in the blast radius and cannot be the only copy.
+⚠️ The two passphrases are **different** — the Vaultwarden entry opens only one of them
+(#2, the PC repo). Vaultwarden runs in this cluster and is restored from these very
+backups, so a Vaultwarden entry is a convenience copy, not an offline copy: in a full
+outage the vault is down too. Keep at least one copy of each passphrase outside the
+cluster (paper, phone note, or — for #2 — the PC's own disk).
 If the master is gone but the PC is alive, the PC repo has the same stage content
 (sealed key, state.db, pg dumps, tars) and its own passphrase.
 If the VPS is alive, the offsite repo does too.
