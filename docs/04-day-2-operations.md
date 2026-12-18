@@ -53,6 +53,9 @@ sealed-secret backup of the sealed-secrets controller key is the one restore you
 
 ## Disaster recovery (cluster lost)
 
+> This section describes the installer product flow. For the live MySweetPea
+> cluster (3 nodes + VPS) the runbook is [disaster-recovery.md](disaster-recovery.md).
+
 1. Provision a new node (same one-liner from getting-started).
 2. Restore the **sealed-secrets controller key** first (documented location from install).
 3. Re-run `deploy.sh` with your plan file — in GitOps mode, your fork already holds everything;

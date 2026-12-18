@@ -207,6 +207,15 @@ if ssh -o BatchMode=yes -o ConnectTimeout=15 "$VPS_USER" 'sudo tar czf - -C /opt
 else
   echo "[$DATE] moonbase-lite snapshot FAILED - continuing" >> "$LOG"
 fi
+# 3z1b. VPS extras (added 2026-12-18 DR audit): nginx configs, /var/www/aiostreams
+# (logos + member avatars), vps-update keys, /etc/exports, /root dotfiles (warmer /
+# autofill creds, jf keys, moonfin state). Generated or secret VPS-only state that
+# is not in git; without it a rebuilt VPS loses member avatars and the vps-update keys.
+if ssh -o BatchMode=yes -o ConnectTimeout=15 "$VPS_USER" 'sudo sh -c "tar czf - --ignore-failed-read /etc/nginx /var/www/aiostreams /opt/vps-update /etc/exports /root/.[!.]*"' > "$STAGE/vps-extras.tar.gz" 2>>"$LOG" && [ -s "$STAGE/vps-extras.tar.gz" ]; then
+  echo "[$DATE] vps extras snapshot: $(du -h "$STAGE/vps-extras.tar.gz" | cut -f1)" >> "$LOG"
+else
+  echo "[$DATE] vps extras snapshot FAILED - continuing" >> "$LOG"
+fi
 # 3z2. LiteLLM gateway + Ollama spend history (added 2026-11-07; moved PC -> VPS)
 # pg_dumpall rather than the data dir: consistent snapshot, ~2 MB vs 70 MB, no ownership games.
 if ssh -o BatchMode=yes -o ConnectTimeout=15 "$VPS_USER" 'sudo sh -c "cd /opt/llm-proxy && tar czf - --ignore-failed-read compose.yaml .env config.yaml prices.json state.json keys.json ollama-spend history.jsonl"' > "$STAGE/llm-proxy-config.tar.gz" 2>>"$LOG" && [ -s "$STAGE/llm-proxy-config.tar.gz" ]; then
