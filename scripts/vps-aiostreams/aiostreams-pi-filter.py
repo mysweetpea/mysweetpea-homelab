@@ -734,26 +734,46 @@ def _token_key(auth):
     return hashlib.sha1(t.encode()).hexdigest()[:16] if t else ""
 
 
+def _ci(d, key, default=None):
+    """Case-insensitive dict get. BrightScript AAs are case-insensitive and a
+    retry profile comes back with lowercased keys ('directplayprofiles',
+    'silodirectplayprofiles') - same Roku quirk as its lowercased query args."""
+    if not isinstance(d, dict):
+        return default
+    if key in d:
+        return d[key]
+    low = key.lower()
+    for k, v in d.items():
+        if isinstance(k, str) and k.lower() == low:
+            return v
+    return default
+
+
 def _profile_caps(dp):
     """Per-container direct-play caps from a Jellyfin DeviceProfile, or None."""
     if not isinstance(dp, dict):
         return None
-    dpp = dp.get("DirectPlayProfiles")
+    dpp = _ci(dp, "DirectPlayProfiles")
+    if not isinstance(dpp, list) or not dpp:
+        # Moonfin's retry after a failed play ("force transcode" route) sends
+        # DirectPlayProfiles: [] and moves the Roku's real capability list to
+        # SiloDirectPlayProfiles - same entries, keep using it as the profile.
+        dpp = _ci(dp, "SiloDirectPlayProfiles")
     if not isinstance(dpp, list) or not dpp:
         return None
     conts = {}
     for p in dpp:
-        if not isinstance(p, dict) or str(p.get("Type") or "").lower() != "video":
+        if not isinstance(p, dict) or str(_ci(p, "Type") or "").lower() != "video":
             continue
-        cl = str(p.get("Container") or "").lower()
+        cl = str(_ci(p, "Container") or "").lower()
         if not cl:
             continue
         vset = None
-        v = p.get("VideoCodec")
+        v = _ci(p, "VideoCodec")
         if isinstance(v, str) and v.strip():
             vset = {_codec_alias(x, _VID_ALIAS) for x in v.split(",") if x.strip()}
         aset = None
-        a = p.get("AudioCodec")
+        a = _ci(p, "AudioCodec")
         if isinstance(a, str) and a.strip():
             aset = {_codec_alias(x, _AUD_ALIAS) for x in a.split(",") if x.strip()}
         for c in cl.split(","):
@@ -768,11 +788,11 @@ def _profile_caps(dp):
     if not conts:
         return None
     maxch, maxw, maxh = {}, {}, {}
-    for cp in dp.get("CodecProfiles") or []:
+    for cp in _ci(dp, "CodecProfiles") or []:
         if not isinstance(cp, dict):
             continue
-        t = str(cp.get("Type") or "").lower()
-        codec = str(cp.get("Codec") or "").lower()
+        t = str(_ci(cp, "Type") or "").lower()
+        codec = str(_ci(cp, "Codec") or "").lower()
         if not codec:
             continue
         if t in ("videoaudio", "audio"):
@@ -781,16 +801,16 @@ def _profile_caps(dp):
             codec = _codec_alias(codec, _VID_ALIAS)
         else:
             continue
-        for cond in cp.get("Conditions") or []:
+        for cond in _ci(cp, "Conditions") or []:
             if not isinstance(cond, dict):
                 continue
-            if str(cond.get("Condition") or "") != "LessThanEqual":
+            if str(_ci(cond, "Condition") or "") != "LessThanEqual":
                 continue
             try:
-                val = int(cond.get("Value"))
+                val = int(_ci(cond, "Value"))
             except (TypeError, ValueError):
                 continue
-            prop = str(cond.get("Property") or "")
+            prop = str(_ci(cond, "Property") or "")
             if t in ("videoaudio", "audio"):
                 if prop == "AudioChannels" and (codec not in maxch or val > maxch[codec]):
                     maxch[codec] = val            # loosest limit wins across profiles
@@ -799,11 +819,11 @@ def _profile_caps(dp):
             elif prop == "Height" and (codec not in maxh or val > maxh[codec]):
                 maxh[codec] = val
     out_maxch = None
-    for tp in dp.get("TranscodingProfiles") or []:
-        if not isinstance(tp, dict) or str(tp.get("Type") or "").lower() != "video":
+    for tp in _ci(dp, "TranscodingProfiles") or []:
+        if not isinstance(tp, dict) or str(_ci(tp, "Type") or "").lower() != "video":
             continue
         try:
-            v = int(tp.get("MaxAudioChannels"))
+            v = int(_ci(tp, "MaxAudioChannels"))
         except (TypeError, ValueError):
             continue
         if out_maxch is None or v > out_maxch:
@@ -821,7 +841,7 @@ def _caps_from_body(req_body):
         return None
     if not isinstance(b, dict):
         return None
-    return _profile_caps(b.get("DeviceProfile"))
+    return _profile_caps(_ci(b, "DeviceProfile"))
 
 
 def _caps_store(auth, caps):
@@ -1440,6 +1460,14 @@ def _selftest():
                        {"Condition": "LessThanEqual", "Property": "Width", "Value": "1920"}]}]}
     pcaps = _caps_from_body(json.dumps({"DeviceProfile": prof_dp}).encode())
     assert pcaps and pcaps["containers"]["mkv"]["audio"] == {"aac", "mp3"}
+    silo_dp = dict(prof_dp); silo_dp["DirectPlayProfiles"] = []
+    silo_dp["SiloDirectPlayProfiles"] = prof_dp["DirectPlayProfiles"]
+    assert _caps_from_body(json.dumps({"DeviceProfile": silo_dp}).encode())["containers"]["mkv"]["audio"] == {"aac", "mp3"}
+    # Moonfin's retry profile comes back with lowercased DirectPlay keys
+    low_dp = {"directplayprofiles": [], "silodirectplayprofiles": prof_dp["DirectPlayProfiles"],
+              "codecprofiles": prof_dp["CodecProfiles"]}
+    lc = _caps_from_body(json.dumps({"deviceprofile": low_dp}).encode())
+    assert lc and lc["containers"]["mkv"]["audio"] == {"aac", "mp3"} and lc["maxch"]["aac"] == 2
     assert pcaps["maxch"]["aac"] == 2 and pcaps["maxw"]["hevc"] == 1920
     def _cap_src(sid, vc, ac, ch=6, w=1920):
         return {"Id": sid, "Container": "mkv", "DefaultAudioStreamIndex": 1, "MediaStreams": [

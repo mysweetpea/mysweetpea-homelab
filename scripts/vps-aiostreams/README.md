@@ -1125,6 +1125,19 @@ only; pinned Rosy HEVC pin -> swapped to `a69c6c67`; B99 -> still the
 H.264 AAC source; Tizen list unchanged. Backup
 `/usr/local/bin/aiostreams-pi-filter.py.bak-20261218-rokuvideo`.
 
+**Retry bodies (2026-12-18 23:52):** after a failed play Moonfin Roku retries
+`PlaybackInfo` on its "force transcode" route: `DeviceProfile.DirectPlayProfiles`
+is empty and the real capability list is in `SiloDirectPlayProfiles`, and
+BrightScript serialises those two keys **lowercased**
+(`directplayprofiles`, `silodirectplayprofiles`) — so the first retries after
+the swap parsed to no profile and the app looped on the HEVC source every ~35s.
+`_profile_caps` now reads DeviceProfile keys case-insensitively (`_ci`) and
+falls back to `SiloDirectPlayProfiles` when DirectPlayProfiles is empty.
+Verified live on the Roku: retry 23:52:36 -> profile `0df273` ->
+`swapped a686df25 for a69c6c67` -> streamed
+`The.Boy.and.the.Heron.2023.BluRay.1080p.DDP.5.1.x264-hallowed.mkv` ->
+`/Sessions/Playing` 204 at 23:52:57 (video plays; audio still silent: DD+).
+
 **Residual:** titles whose only H.264 releases carry DD+/DTS/TrueHD stay silent
 on this Roku until either a non-Dolby H.264 release exists or a server-side
 audio transcode lane is built (not in the stack). The Roku's digital output is
