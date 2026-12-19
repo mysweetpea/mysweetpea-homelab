@@ -1138,6 +1138,37 @@ Verified live on the Roku: retry 23:52:36 -> profile `0df273` ->
 `The.Boy.and.the.Heron.2023.BluRay.1080p.DDP.5.1.x264-hallowed.mkv` ->
 `/Sessions/Playing` 204 at 23:52:57 (video plays; audio still silent: DD+).
 
+### Roku: the working release was below the 25-version cap (2026-12-19)
+
+Question: do the indexers have a release the Roku can play (H.264 + non-Dolby
+audio)? **Yes.** AIOStreams `/api/v1/search?type=movie&id=tt6587046` (admin
+basic auth uuid:password) returns 169 streams for The Boy and the Heron,
+including:
+- `The.Boy.and.the.Heron.2023.DUBBED.720p.AMZN.WEBRip.800MB.x264-GalaxyRG`
+  (a6abdfff) — H.264 + AAC 2.0 eng, 4 subs, 846 MB
+- `…DUBBED.720p.AMZN.WEBRip.x264-LAMA` (a62beafd) — same
+- `…1080p.TVBU.Web-DL.[TR-JA].AAC2.0.H.264-TURG` (Turkish/Japanese only),
+  `…1080p.WEBRip.5.1-WORLD` (AAC 5.1 = 6ch > Roku's aac 2ch cap)
+The Jellyfin detail only offers **25 versions** (`jellyfin.maxVersions` schema
+default 25, env `JELLYFIN_MAX_VERSIONS`, per-user `userData.jellyfin.maxVersions`
+capped by it) — `media.js offeredSources()` slices the sorted streams to that
+cap — so the 720p AAC releases (positions ~52/53) never reached the Roku.
+
+Fix, live, no restart: DB instance setting `jellyfin.maxVersions = 60`
+(`settings` row `jellyfin.maxVersions` = `60` + `settings_version.version + 1`;
+the `settings-sync` task reloads within 30 s — default
+`SETTINGS_REFRESH_INTERVAL=30`). Detail raw 332 KB / **gzip 24 KB** at 60
+sources. Tizen/iOS/desktop tops unchanged (Tizen 16 sources, [0] a69c6c67
+1080p DD+; desktop 37, [0] 4K HEVC TrueHD).
+Also `_src_rank`: with a Roku profile, a source whose audio codec is unknown
+(`None`) is no longer treated as playable while a known-good source exists
+(720p H.264 AAC beats 1080p H.264 unknown-audio; `video_only` fallback still
+keeps unknown-audio sources when nothing better exists).
+Verified: Roku detail -> `[a6abdfff, a62beafd]` (720p H.264 AAC 2.0); pinned
+PlaybackInfo for a69c6c67 / a686df25 -> swapped to a6abdfff; stream probe 206
+`video/x-matroska`, EBML header. Backup
+`/usr/local/bin/aiostreams-pi-filter.py.bak-20261219-rokuunknown`.
+
 **Residual:** titles whose only H.264 releases carry DD+/DTS/TrueHD stay silent
 on this Roku until either a non-Dolby H.264 release exists or a server-side
 audio transcode lane is built (not in the stack). The Roku's digital output is
