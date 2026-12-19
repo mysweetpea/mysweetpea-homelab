@@ -461,20 +461,6 @@ additionalObjects:
         permissions: []
         state: present
       - attrs:
-          description: ''
-          expires: '2026-08-17T03:17:02.578316Z'
-          expiring: false
-          identifier: branding-setup-2026
-          intent: api
-          managed: null
-          user: 4
-        conditions: []
-        identifiers:
-          pk: 750f4846-d91b-4c6f-ac37-dae101335c26
-        model: authentik_core.token
-        permissions: []
-        state: present
-      - attrs:
           name: authentik Internal JWT Certificate
         conditions: []
         identifiers:
