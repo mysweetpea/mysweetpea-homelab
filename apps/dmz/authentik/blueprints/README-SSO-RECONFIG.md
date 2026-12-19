@@ -1,7 +1,7 @@
 # Authentik SSO Reconfig — UI-First Runbook (Session 35)
 
 > **Target:** Authentik **2026.5.6** (latest stable; 2026.8.0 is RC — do NOT use).
-> **Admin URL:** https://auth.mysweetpea.cc  (user `akadmin`)
+> **Admin URL:** https://auth.mysweetpea.cc  (user `faraz`)
 > **Workflow:** Create objects in the UI → export each as a blueprint (`{ }` icon)
 > → sanitize → wire into `values.yaml`.
 
