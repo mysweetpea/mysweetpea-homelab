@@ -1004,6 +1004,11 @@ def _src_rank(ms, cls, orig_lang=None, prefer_eng=False, caps=None, video_only=F
                 return None
         elif acodec and acodec not in AUDIO_OK.get(cls, set()):
             return None
+        if cls == "roku" and not acodec:
+            # unknown audio codec on a box with no Dolby decoder: only as the
+            # last resort (video_only fallback), never over a known-good 720p
+            # AAC release.
+            return None
     if not _video_playable(ms, cls, caps):
         return None
     w = video.get("Width") or 0
@@ -1488,6 +1493,10 @@ def _selftest():
     fb2 = {"MediaSources": [_cap_src("hevc4k", "hevc", "aac", 8, 3840), _cap_src("h264dd", "h264", "eac3")]}
     assert _fix_media_sources(fb2, "Roku/DVP-16.0 (16.0.4.853-51)", caps=pcaps) is True
     assert [s["Id"] for s in fb2["MediaSources"]] == ["h264dd"]
+    # unknown-audio 1080p must not beat a known-good 720p AAC source on Roku
+    mix = {"MediaSources": [_cap_src("unk1080", "h264", "", 6, 1920), _cap_src("aac720", "h264", "aac", 2, 1280)]}
+    assert _fix_media_sources(mix, "Roku/DVP-16.0 (16.0.4.853-51)", caps=pcaps) is True
+    assert [s["Id"] for s in mix["MediaSources"]] == ["aac720"], [s["Id"] for s in mix["MediaSources"]]
     web = {"MediaSources": [_src("eac3", "h264", "eac3"), _src("aac", "h264", "aac")]}
     assert _fix_media_sources(web, "Mozilla/5.0 (X11; Linux x86_64) Firefox/135.0") is True
     assert [s["Id"] for s in web["MediaSources"]] == ["aac"]
