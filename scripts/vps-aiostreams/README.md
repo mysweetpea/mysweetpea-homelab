@@ -1169,6 +1169,26 @@ PlaybackInfo for a69c6c67 / a686df25 -> swapped to a6abdfff; stream probe 206
 `video/x-matroska`, EBML header. Backup
 `/usr/local/bin/aiostreams-pi-filter.py.bak-20261219-rokuunknown`.
 
+**Dynamic source pool (2026-12-19):** the 60 cap is no longer load-bearing —
+`_profile_fix_playbackinfo` now falls back to the **uncapped** stream list when
+the offered versions have nothing this device can fully play:
+`_search_id(item)` builds the Stremio id (`tt...` movie; `tt<s>:<season>:<ep>`
+episode from `Path /series/<tt>/...`), `_search_streams()` GETs
+`/api/v1/search?type=…&id=…` on the local AIOStreams with admin basic auth
+(`/opt/moonbase-lite/config.json` uuid:password, 10 min cache),
+`_ms_from_stream()` turns a search stream's `parsedFile` (videoIndex, encode,
+audioTracks|audioTags+audioChannels, subtitleTracks) into the Jellyfin
+MediaSource shape (Path = stream url, Protocol Http, md5 Id), and
+`_search_pick()` ranks those with the same `_src_rank` + `_source_playable`
+rules. Order: offered list fully-playable → search pick → video-only swap.
+`_source_playable`/`_video_playable` now return False for a container the
+device profile never listed (was None = pass). Verified: with the offered list
+trimmed to Dolby/HEVC-only (simulated 25 cap), PlaybackInfo swapped to the
+synthesized `The.Boy.and.the.Heron.2023.DUBBED.720p.AMZN.WEBRip.800MB.x264-GalaxyRG`
+(H.264 1280 + AAC 2.0 + 4 subs, stream probe 206 video/x-matroska); episode
+`tt2467372:5:14` search pick = `…1080p.ALL4.WEB-DL.AAC2.0.H.264-FUZEER`.
+Backup `/usr/local/bin/aiostreams-pi-filter.py.bak-20261219-searchpick`.
+
 **Residual:** titles whose only H.264 releases carry DD+/DTS/TrueHD stay silent
 on this Roku until either a non-Dolby H.264 release exists or a server-side
 audio transcode lane is built (not in the stack). The Roku's digital output is
