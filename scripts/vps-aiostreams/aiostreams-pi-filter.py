@@ -872,7 +872,14 @@ def _caps_get(auth):
     return None
 
 
-def _source_playable(ms, caps):
+RESTRICTED_VIDEO = ("roku", "phone", "browser")   # H.264-lane classes: unknown video is not playable
+# Measured on the Roku Express 3900X: roDeviceInfo answers CanDecodeAudio(aac, 6ch)=N (so
+# Moonfin's DeviceProfile caps aac at 2), but the player decodes and downmixes AAC 5.1
+# (a 6ch AAC title played for 30 min).  The profile is a false negative for AAC only.
+ROKU_AAC_MAXCH = 6
+
+
+def _source_playable(ms, caps, cls=None):
     """True / False from the client's DeviceProfile; None when it says nothing."""
     if not caps or not isinstance(ms, dict):
         return None
@@ -885,7 +892,13 @@ def _source_playable(ms, caps):
     streams = ms.get("MediaStreams") or []
     video = next((s for s in streams if isinstance(s, dict) and s.get("Type") == "Video"), None) or {}
     vcodec = _codec_alias(video.get("Codec"), _VID_ALIAS)
-    if vcodec and entry.get("video") is not None and vcodec not in entry["video"]:
+    if not vcodec:
+        # AIOStreams sometimes lists a release with no codec metadata (a 4K HEVC
+        # source shows up as Codec None).  A device with a codec lane cannot be
+        # given an unverified video stream over a known H.264 one.
+        if cls in RESTRICTED_VIDEO:
+            return False
+    elif entry.get("video") is not None and vcodec not in entry["video"]:
         return False
     try:
         w = int(video.get("Width") or 0)
@@ -901,10 +914,14 @@ def _source_playable(ms, caps):
         return True
     acodec = _codec_alias(dflt.get("Codec"), _AUD_ALIAS)
     if not acodec:
+        if cls == "roku":
+            return False                         # unknown audio on a no-Dolby box: last resort only
         return True                              # unknown codec: no verdict
     if entry.get("audio") is not None and acodec not in entry["audio"]:
         return False
     lim = caps["maxch"].get(acodec)
+    if lim and cls == "roku" and acodec == "aac":
+        lim = max(lim, ROKU_AAC_MAXCH)
     if lim:
         try:
             ch = int(dflt.get("Channels") or 0)
@@ -961,7 +978,10 @@ def _video_playable(ms, cls, caps):
             entry = caps["containers"].get("mkv")
         if entry is None:
             return not cont                   # container the device never listed
-        if vcodec and entry.get("video") is not None and vcodec not in entry["video"]:
+        if not vcodec:
+            # unverified codec: a restricted class must not prefer it over a known one
+            return cls not in RESTRICTED_VIDEO
+        if entry.get("video") is not None and vcodec not in entry["video"]:
             return False
         try:
             w = int(video.get("Width") or 0)
@@ -974,7 +994,7 @@ def _video_playable(ms, cls, caps):
             return False
         return True
     if cls in ("roku", "phone", "browser"):
-        return vcodec in ("", "h264", "avc1")
+        return vcodec in ("h264", "avc1")     # known H.264 only (unknown codec = unverified)
     if vcodec and vcodec not in VIDEO_OK:
         return False
     if cls in DV_DROP:
@@ -982,6 +1002,27 @@ def _video_playable(ms, cls, caps):
         if ("DOVI" in vr or "DOLBY" in vr) and "SDR" not in vr and "HDR" not in vr:
             return False                     # DV-only (profile 5) on a set with no decoder
     return True
+
+
+def _fully_playable(ms, cls, caps):
+    """True / False: can this client play the source's video AND default audio?
+
+    With a DeviceProfile the profile is the authority.  Without one (first
+    request after a sidecar restart, or a client that sent none) fall back to
+    the platform class table, so the swap path still works for every device.
+    """
+    if caps is not None:
+        return _source_playable(ms, caps, cls) is True
+    if not cls or not isinstance(ms, dict):
+        return None
+    dflt = _default_audio(ms)
+    acodec = str((dflt or {}).get("Codec") or "").strip().lower()
+    if cls in ("roku", "phone", "browser"):
+        if not acodec or acodec not in AUDIO_OK.get(cls, set()):
+            return False
+    elif acodec and acodec not in AUDIO_OK.get(cls, set()):
+        return False
+    return _video_playable(ms, cls, None) is True
 
 
 def _src_rank(ms, cls, orig_lang=None, prefer_eng=False, caps=None, video_only=False):
@@ -996,7 +1037,7 @@ def _src_rank(ms, cls, orig_lang=None, prefer_eng=False, caps=None, video_only=F
     acodec = str((dflt or {}).get("Codec") or "").strip().lower()
     if not video_only:
         if caps is not None:
-            if _source_playable(ms, caps) is False:
+            if _source_playable(ms, caps, cls) is False:
                 return None
             # Tizen/phone/browser players have fixed codec limits of their own;
             # the profile is the looser upper bound there.  Roku's audio support
@@ -1355,7 +1396,7 @@ def _search_pick(item, caps, cls):
     prefer_eng = "en" in langs
     orig = _orig_lang(item, item.get("Id"))
     ranked = [(_src_rank(m, cls, orig, prefer_eng, caps), i, m) for i, m in enumerate(cands)]
-    ranked = [x for x in ranked if x[0] is not None and _source_playable(x[2], caps) is True]
+    ranked = [x for x in ranked if x[0] is not None and _fully_playable(x[2], cls, caps) is True]
     if not ranked:
         return None
     ranked.sort(key=lambda t: (-t[0], t[1]))
@@ -1382,7 +1423,7 @@ def _profile_fix_playbackinfo(j, path, ua, auth, caps):
     cls = _client_class(ua, auth)
     if cls is None:
         return False
-    if _source_playable(ms[0], caps) is not False:
+    if _fully_playable(ms[0], cls, caps) is not False:
         return False
     m = re.match(r"(?i)^(.*/Items/)([0-9a-f]{32})/PlaybackInfo$", p0)
     if not m:
@@ -1399,7 +1440,7 @@ def _profile_fix_playbackinfo(j, path, ua, auth, caps):
     cands = item.get("MediaSources") or []
     picked = None
     via = ""
-    if cands and _source_playable(cands[0], caps) is True:
+    if cands and _fully_playable(cands[0], cls, caps) is True:
         picked = cands[0]
     if picked is None:
         # the offered version list has nothing this device can fully play:
@@ -1416,8 +1457,11 @@ def _profile_fix_playbackinfo(j, path, ua, auth, caps):
     j["MediaSources"] = [picked]
     if isinstance(j.get("MediaSourceCount"), int):
         j["MediaSourceCount"] = 1
-    sys.stderr.write("pi-filter: playbackinfo swapped %s for %s (%s%s)\n"
-                     % ((ms[0].get("Id") or "")[:8], (picked.get("Id") or "")[:8], cls, via))
+    _ce = (caps or {}).get("containers", {}).get("mkv") or {}
+    sys.stderr.write("pi-filter: playbackinfo swapped %s for %s (%s%s) caps[video=%s audio=%s maxch=%s]\n"
+                     % ((ms[0].get("Id") or "")[:8], (picked.get("Id") or "")[:8], cls, via,
+                        sorted(_ce.get("video") or []), sorted(_ce.get("audio") or []),
+                        (caps or {}).get("maxch")))
     return True
 
 
@@ -1480,7 +1524,7 @@ def _filter(data, ua, path, auth, req_body=None):
             for it in j:
                 if _filt_obj(it, require_h264, max_br):
                     changed = True
-    if caps is not None and _profile_fix_playbackinfo(j, path, ua, auth, caps):
+    if _profile_fix_playbackinfo(j, path, ua, auth, caps):
         changed = True
     if _trim_unpinned_playbackinfo(j, path, req_body):
         changed = True
@@ -1848,6 +1892,27 @@ def _selftest():
         "/items/x/images/Primary?maxheight=240&maxwidth=427"
     assert _roku_image_path("/Items/x/Images/Backdrop?tag=z&maxwidth=1920") == \
         "/Items/x/Images/Backdrop?tag=z&maxwidth=1280"
+    # Unknown video/audio codecs (AIOStreams sometimes omits them) must never be
+    # ranked as playable for a restricted class: a 4K HEVC source with Codec None
+    # used to outrank a real 1080p H.264 one (a69d7a20 in a 29-source list).
+    def _unk(sid, vc, w, ac=None, ch=6):
+        return {"Id": sid, "Container": "mkv", "DefaultAudioStreamIndex": 1, "MediaStreams": [
+            {"Type": "Video", "Index": 0, "Codec": vc, "Width": w, "Height": 2160 if w > 2000 else 1080},
+            {"Type": "Audio", "Index": 1, "Codec": ac, "Channels": ch}]}
+    assert _source_playable(_unk("u", None, 3840, None, 6), pcaps, "roku") is False
+    assert _fully_playable(_unk("u", None, 3840, None, 6), "roku", pcaps) is False
+    assert _fully_playable(_unk("u", None, 3840, None, 6), "roku", None) is False
+    assert _video_playable(_unk("u", None, 3840, "aac", 2), "roku", pcaps) is False
+    # AAC 5.1 plays on the Roku (player downmixes) even though its profile caps aac at 2
+    assert _source_playable(_unk("a51", "h264", 1920, "aac", 6), pcaps, "roku") is True
+    # with a codec-less 4K HEVC entry + a real 1080p H.264 entry, H.264 must win
+    amb = {"MediaSources": [_unk("unk4k", None, 3840, None, 6), _unk("h264", "h264", 1920, "eac3", 6)]}
+    assert _fix_media_sources(amb, "Roku/DVP-16.0 (16.0.4.853-51)", "", None, caps=pcaps) is True
+    assert [s["Id"] for s in amb["MediaSources"]] == ["h264"], [s["Id"] for s in amb["MediaSources"]]
+    # swap path works from the class table when no DeviceProfile was sent
+    assert _fully_playable(_unk("h", "h264", 1920, "eac3", 6), "tizen", None) is True
+    assert _fully_playable(_unk("h", "h264", 1920, "eac3", 6), "roku", None) is False
+    assert _fully_playable(_unk("a", "h264", 1280, "aac", 2), "roku", None) is True
     print("selftest ok")
 
 
