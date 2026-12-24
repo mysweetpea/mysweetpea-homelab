@@ -637,7 +637,7 @@ _ORIG_CACHE = {}          # (kind, tmdb_id) -> (canonical lang, ts, ttl)
 _ITEM_ORIG = {}           # Jellyfin item id -> (canonical lang, ts)
 _ORIG_LOCK = threading.Lock()
 _ORIG_TTL = 21600
-_ORIG_MISS_TTL = 120     # a transient TMDB miss must not park the ranking for 10 min
+_ORIG_MISS_TTL = 30      # a transient TMDB miss must not park the ranking for minutes
 _ORIG_TRIED = {}         # item id -> last upstream prime attempt (negative cache)
 _ORIG_TRIED_TTL = 600
 
@@ -946,7 +946,7 @@ def _source_playable(ms, caps, cls=None):
     return True
 
 
-def _lang_tier(dflt, orig_lang=None, prefer_eng=False):
+def _lang_tier(dflt, orig_lang=None, prefer_eng=False, en_subs=False):
     """3 original, 2 English, 1 unknown, 0 foreign dub (TV plays the default)."""
     if dflt and dflt.get("IsOriginal"):
         return 3
@@ -960,8 +960,13 @@ def _lang_tier(dflt, orig_lang=None, prefer_eng=False):
     if lang == "en":
         return 2
     # Without a TMDB answer, demote a foreign default only when the item has
-    # English-default sources; an all-Japanese anime list must not reorder.
-    return 0 if prefer_eng else 2
+    # English-default sources and the release carries no English text
+    # subtitles: a subbed original (jpn default + eng subs) is not a "foreign
+    # dub", and letting it fall under an English dub picked a 540p dub over a
+    # 1080p sub anytime the original-language lookup was cold.
+    if prefer_eng:
+        return 2 if en_subs else 0
+    return 2
 
 
 def _client_class(ua, auth):
@@ -1213,7 +1218,7 @@ def _src_rank(ms, cls, orig_lang=None, prefer_eng=False, caps=None, video_only=F
     elif not acodec:
         rank += 1                                    # unknown codec: playable last, before nothing
     rank += _stream_quality_bonus(ms, w)
-    lang = _lang_tier(dflt, orig_lang, prefer_eng)
+    lang = _lang_tier(dflt, orig_lang, prefer_eng, _eng_tracks(ms)[1])
     if orig_lang and orig_lang != "en":
         # Non-English title (anime): a source without English text subtitles on a
         # non-English default is not compliant and goes below every compliant one
@@ -1234,7 +1239,12 @@ def _fix_media_sources(j, ua, auth="", item_hint=None, caps=None):
         return False
     langs = [_norm_lang((_default_audio(s) or {}).get("Language")) for s in ms]
     prefer_eng = "en" in langs
-    orig = _orig_lang(j, item_hint) if any(l and l != "en" for l in langs) else None
+    # Every source whose default audio is not a known English track can be a
+    # non-English title — ask for the original language even when the defaults
+    # are all English or unknown (an anime list that happens to hold only dubs
+    # and unknown-language releases still needs the compliance gate; skipping
+    # the lookup there let a 540p English dub win over the 1080p subbed release).
+    orig = _orig_lang(j, item_hint) if any(l != "en" for l in langs) else None
     if not cls:
         # Native desktop: no capability filtering, but the same ranking decides
         # [0] (English compliance on non-English titles, resolution, quality,
@@ -1387,7 +1397,8 @@ def _prime_item_orig(path, item_id, auth, ua):
     item = _upstream_item_json(m.group(1), item_id, auth, ua)
     if isinstance(item, dict):
         try:
-            _orig_lang(item, item_id)
+            got = _orig_lang(item, item_id)
+            sys.stderr.write("pi-filter: prime %s -> %s\n" % (item_id[:8], got or "miss"))
         except Exception:
             pass
 
@@ -1750,6 +1761,16 @@ def _filter(data, ua, path, auth, req_body=None):
         changed = True
     if _trim_unpinned_playbackinfo(j, path, req_body):
         changed = True
+    if isinstance(j, dict) and path.split("?")[0].lower().endswith("/playbackinfo"):
+        _top = (j.get("MediaSources") or [None])[0]
+        if isinstance(_top, dict):
+            _fn = ((_top.get("aiostreams") or {}).get("filename") or _top.get("Name") or "")
+            sys.stderr.write("pi-filter: pick %s%s orig=%s top=%s %s\n" % (
+                item_hint[:8] if item_hint else "-",
+                " pinned" if _pinned_source_id(path, req_body) else "",
+                _orig_lang(j, item_hint) or "-",
+                str(_top.get("Id") or "")[:8],
+                str(_fn).split("\n")[0][:72]))
     if not changed:
         return data, False
     out = json.dumps(j, ensure_ascii=False, separators=(",", ":")).encode()
@@ -2186,6 +2207,22 @@ def _selftest():
     # resolution still beats the dual-audio bonus inside the compliant band
     assert (_src_rank(_anime_src("s1080", ["jpn"], [("eng", "subrip")], w=1920), "tizen", "ja", True)
             > _src_rank(_anime_src("d720", ["jpn", "eng"], [("eng", "subrip")], w=1280), "tizen", "ja", True))
+    # TMDB miss: a subbed original is not a foreign dub — the 1080p sub must
+    # beat a 540p English dub instead of being demoted under it
+    assert (_src_rank(_anime_src("sub1080", ["jpn"], [("eng", "subrip")], w=1920), "tizen", None, True)
+            > _src_rank(_anime_src("dub540", ["eng"], [("eng", "subrip")], w=960), "tizen", None, True))
+    assert _lang_tier(_default_audio(_anime_src("no", ["jpn"], [])), None, True, False) == 0
+    # orig is asked for even when every default is eng/unknown (anime dub list)
+    _called2 = []
+    _saved_orig2 = _orig_lang
+    globals()["_orig_lang"] = lambda item, hint=None: (_called2.append(item.get("Id")), None)[1]
+    try:
+        _unk2 = {"MediaSources": [_anime_src("u", [None], [("eng", "subrip")], w=1920),
+                                  _anime_src("e", ["eng"], [], w=1280)]}
+        _fix_media_sources(_unk2, "Mozilla/5.0 (SMART-TV; LINUX; Tizen 4.0)")
+        assert _called2, "orig lookup skipped for unknown-default sources"
+    finally:
+        globals()["_orig_lang"] = _saved_orig2
     # starved HD rip (444 kbps 720p) loses to a healthy 720p; BluRay beats WEBRip
     assert (_src_rank(_anime_src("g", ["eng"], [("eng", "subrip")], w=1280, br=2_500_000), "tizen", None, True)
             > _src_rank(_anime_src("t", ["eng"], [("eng", "subrip")], w=1280, br=444_682), "tizen", None, True))
