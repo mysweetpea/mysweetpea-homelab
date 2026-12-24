@@ -29,6 +29,7 @@ HYD_FIELDS = [
 HYD_MAP = {f.lower(): f for f in HYD_FIELDS}
 CACHE_TTL = 6 * 3600
 CACHE_MAX = 20000
+MISS_TTL = 300          # an empty/None answer (upstream blip) is retried after 5 min
 
 _cache = {}
 _lock = threading.Lock()
@@ -184,7 +185,8 @@ def hydrate_list(payload, path, auth):
         with _lock:
             to_fetch = [
                 i for i in ids
-                if not (_cache.get(i) and now - _cache[i][0] <= CACHE_TTL)
+                if not (_cache.get(i) and now - _cache[i][0] <=
+                        (CACHE_TTL if _cache[i][1] else MISS_TTL))
             ]
         fetched = {}
         for at in range(0, len(to_fetch), 100):

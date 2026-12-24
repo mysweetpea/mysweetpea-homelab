@@ -136,7 +136,7 @@ def _genre_counts(items, hdrs):
                 "&EnableTotalRecordCount=true&IncludeItemTypes=Movie,Series" % (uid, gid), hdrs)
             return gid, max(int(json.loads(data).get("TotalRecordCount") or 0), 1)
         except Exception:
-            return gid, 0
+            return gid, 1     # transient failure: keep the genre visible (count floor)
 
     out = {}
     with ThreadPoolExecutor(max_workers=8) as ex:
