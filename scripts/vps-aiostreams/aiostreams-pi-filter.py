@@ -637,7 +637,9 @@ _ORIG_CACHE = {}          # (kind, tmdb_id) -> (canonical lang, ts, ttl)
 _ITEM_ORIG = {}           # Jellyfin item id -> (canonical lang, ts)
 _ORIG_LOCK = threading.Lock()
 _ORIG_TTL = 21600
-_ORIG_MISS_TTL = 600
+_ORIG_MISS_TTL = 120     # a transient TMDB miss must not park the ranking for 10 min
+_ORIG_TRIED = {}         # item id -> last upstream prime attempt (negative cache)
+_ORIG_TRIED_TTL = 600
 
 
 def _norm_lang(code):
@@ -669,7 +671,7 @@ def _orig_from_tmdb(kind, tid):
     if keyv:
         try:
             u = "https://api.themoviedb.org/3/%s/%s?api_key=%s" % (kind, tid, keyv)
-            with urllib.request.urlopen(u, timeout=2) as r:
+            with urllib.request.urlopen(u, timeout=4) as r:
                 lang = _norm_lang(json.loads(r.read().decode("utf-8")).get("original_language"))
         except Exception:
             lang = ""
@@ -1299,20 +1301,41 @@ def _trim_unpinned_playbackinfo(j, path, req_body=None):
     release pi-filter had demoted, or the French-default FW release). Returning
     one source makes every platform start what the server ranked first; an
     explicit MediaSourceId from the detail version picker is left untouched.
+
+    The single source is also re-stamped with its real msid (ETag) when
+    AIOStreams handed it out under the item-id alias: a stream request with
+    mediaSourceId=<itemId> is read back as "no pin" and the engine re-picks by
+    its own list order (again after any memo re-resolve), which need not be the
+    source ranked here.
     """
     if not isinstance(j, dict):
         return False
-    if not path.split("?")[0].lower().endswith("/playbackinfo"):
+    p0 = path.split("?")[0]
+    if not p0.lower().endswith("/playbackinfo"):
         return False
     ms = j.get("MediaSources")
-    if not isinstance(ms, list) or len(ms) < 2:
+    if not isinstance(ms, list) or not ms:
         return False
     if _pinned_source_id(path, req_body):
         return False
-    j["MediaSources"] = ms[:1]
-    if isinstance(j.get("MediaSourceCount"), int):
-        j["MediaSourceCount"] = 1
-    return True
+    changed = False
+    if len(ms) > 1:
+        j["MediaSources"] = ms = ms[:1]
+        if isinstance(j.get("MediaSourceCount"), int):
+            j["MediaSourceCount"] = 1
+        changed = True
+    src = ms[0]
+    if isinstance(src, dict):
+        m = re.search(r"(?i)/items/([0-9a-f]{32})(?:/|\?|$)", p0)
+        item_id = m.group(1).lower() if m else None
+        msid = src.get("ETag")
+        if not msid and isinstance(src.get("aiostreams"), dict):
+            msid = src["aiostreams"].get("id")
+        sid = str(src.get("Id") or "")
+        if msid and (not sid or (item_id and sid.lower() == item_id)):
+            src["Id"] = str(msid)
+            changed = True
+    return changed
 
 
 def _upstream_item_json(prefix, item_id, auth, ua):
@@ -1335,6 +1358,38 @@ def _upstream_item_json(prefix, item_id, auth, ua):
         return json.loads(raw)
     except Exception:
         return None
+
+
+def _prime_item_orig(path, item_id, auth, ua):
+    """Warm _ITEM_ORIG for a PlaybackInfo the detail GET has never primed.
+
+    The PlaybackInfo response carries no Path/Id, so _orig_lang() can only read
+    _ITEM_ORIG — filled when a detail GET for that item was filtered in this
+    process (and its TMDB lookup succeeded). Play Next / autoplay, "play from
+    the episode list" and resume cards fire PlaybackInfo before any detail GET:
+    with a cold cache the English-compliance ranking is skipped and the wrong
+    version wins (Spy x Family S3E5 on Tizen: VARYG DUAL AAC instead of Kitsune
+    DDP2). Fetch the item once from upstream to learn its tmdb Path.
+    """
+    now = time.time()
+    with _ORIG_LOCK:
+        hit = _ITEM_ORIG.get(item_id)
+        if hit and now - hit[1] < _ORIG_TTL:
+            return
+        if now - _ORIG_TRIED.get(item_id, 0) < _ORIG_TRIED_TTL:
+            return
+        if len(_ORIG_TRIED) > 5000:
+            _ORIG_TRIED.clear()
+        _ORIG_TRIED[item_id] = now
+    m = re.match(r"(?i)^(.*/Items/)([0-9a-f]{32})/PlaybackInfo$", path.split("?")[0])
+    if not m:
+        return
+    item = _upstream_item_json(m.group(1), item_id, auth, ua)
+    if isinstance(item, dict):
+        try:
+            _orig_lang(item, item_id)
+        except Exception:
+            pass
 
 
 # ---- the uncapped stream list: AIOStreams Search API ------------------------
@@ -1665,6 +1720,8 @@ def _filter(data, ua, path, auth, req_body=None):
         caps = _caps_get(auth)
     hint_m = re.search(r"(?i)/items/([0-9a-f]{32})(?:/|\?|$)", path.split("?")[0])
     item_hint = hint_m.group(1) if hint_m else None
+    if item_hint and path.split("?")[0].lower().endswith("/playbackinfo"):
+        _prime_item_orig(path, item_hint, auth, ua)
     if _fix_media_sources(j, ua, auth, item_hint, caps=caps):
         changed = True
     for _it in (j.get("Items") or []) if isinstance(j, dict) else []:
@@ -2034,6 +2091,26 @@ def _selftest():
     assert not ch7 and out7 == raw2
     detail, ch8 = _filter(raw2, tz, "/Items/x", "", None)
     assert not ch8 and detail == raw2
+    # the trimmed source's item-id alias is re-stamped with its msid (ETag) so
+    # the stream request pins the ranked source instead of re-picking by order
+    pi3 = {"MediaSources": [{"Id": "a" * 32, "ETag": "msid1"}, {"Id": "b", "ETag": "msid2"}]}
+    out9, ch9 = _filter(json.dumps(pi3).encode(), tz, "/Items/" + "a" * 32 + "/PlaybackInfo", "", b"{}")
+    got9 = json.loads(out9)["MediaSources"]
+    assert ch9 and len(got9) == 1 and got9[0]["Id"] == "msid1", got9
+    # a PlaybackInfo with no cached original language is primed from upstream
+    # once (negative cache stops a repeat hit for an item with no tmdb Path)
+    _calls = []
+    _saved_up = _upstream_item_json
+    globals()["_upstream_item_json"] = lambda prefix, iid, auth, ua: (
+        _calls.append(iid), {"Id": iid, "Path": ""})[1]
+    try:
+        _ITEM_ORIG.clear(); _ORIG_TRIED.clear()
+        _prime_item_orig("/jellyfin/u/t/Items/" + "c" * 32 + "/PlaybackInfo", "c" * 32, "", tz)
+        _prime_item_orig("/jellyfin/u/t/Items/" + "c" * 32 + "/PlaybackInfo", "c" * 32, "", tz)
+        assert _calls == ["c" * 32], _calls
+    finally:
+        globals()["_upstream_item_json"] = _saved_up
+        _ITEM_ORIG.clear(); _ORIG_TRIED.clear()
     # LatestItemsExcludes injection on /Users/<id> + /Users/Me (latest-loader no-op)
     assert USERS_CFG_RE.search("/jellyfin/u/t/Users/" + "a" * 32)
     assert USERS_CFG_RE.search("/Users/Me")
