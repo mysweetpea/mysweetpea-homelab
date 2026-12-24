@@ -991,6 +991,26 @@ def _bitrate_cap(ua, auth=""):
     return CLASS_BITRATE_CAP.get(_client_class(ua, auth), BITRATE_CAP)
 
 
+def _dual_audio_only(ms):
+    """Release carries the "Dual Audio" marker and no per-track languages.
+
+    The Newznab addon builds MediaStreams from the indexer's audioLanguages /
+    subtitleLanguages attributes; when an indexer returns no attributes the
+    payload has no per-track language (or subtitle) rows at all, and the only
+    language fact is the extension's language list parsed from the release
+    name ("Dual Audio").  Treated as unprobed, such a release scored class 0
+    and lost to a filename-"ESub" release (Play Next picked the sub-only rip
+    on the first resolve of an episode).
+    """
+    for s in ms.get("MediaStreams") or []:
+        if isinstance(s, dict) and s.get("Type") == "Audio" and s.get("Language"):
+            return False
+    for l in ((ms.get("aiostreams") or {}).get("languages") or []):
+        if "dual" in str(l).lower():
+            return True
+    return False
+
+
 def _eng_tracks(ms):
     """(English audio, non-forced English text subtitles) of a MediaSource."""
     en_audio = en_subs = False
@@ -1225,6 +1245,15 @@ def _src_rank(ms, cls, orig_lang=None, prefer_eng=False, caps=None, video_only=F
         # (the 720p Japanese-only rip).  Within compliant, resolution still wins
         # and the dual-audio + subs release (sub and dub) breaks ties first.
         comp = _en_class(ms, orig_lang, dflt)
+        if comp == 0 and lang <= 1 and _dual_audio_only(ms):
+            # Indexer result without media-info: the release's own "Dual
+            # Audio" marker is the only language fact.  It is the same
+            # sub+dub release the probed list ranks class 4 (original
+            # default, English audio and subs); score it there instead of
+            # letting a filename-"ESub" only release win by default.  One
+            # point below a probed dual: on a tie the indexer's track list
+            # (verified English subs) stays first.
+            lang, comp, rank = 3, 4, rank - 1
         return ((1 if comp >= 1 else 0) * 100000 + lang * 10000 + rank
                 + (0, 2, 4, 5, 6)[comp])
     return lang * 10000 + rank
@@ -1854,6 +1883,24 @@ class Handler(BaseHTTPRequestHandler):
             req_path = self.path
             if "roku" in self.headers.get("User-Agent", "").lower():
                 req_path = _roku_image_path(req_path)
+            if (self.command == "POST" and body
+                    and req_path.split("?")[0].lower().endswith("/playbackinfo")
+                    and not _pinned_source_id(req_path, body)):
+                # AIOStreams reuses a PlaybackInfo memo for up to 4 h (detail
+                # GETs re-resolve after streamCacheTtl, 30 min): Play Next
+                # could be served a list produced hours earlier while opening
+                # the episode detail gave a fresh one.  "Fresh" makes the
+                # PlaybackInfo apply the same freshness rule as the detail.
+                try:
+                    bj = json.loads(body)
+                    if isinstance(bj, dict) and bj.get("Fresh") is None and bj.get("Refresh") is None:
+                        bj["Fresh"] = True
+                        body = json.dumps(bj).encode()
+                        for k in list(hdrs):
+                            if k.lower() == "content-length":
+                                hdrs[k] = str(len(body))
+                except Exception:
+                    pass
             conn.request(self.command, req_path, body=body, headers=hdrs)
             resp = conn.getresponse()
             data = resp.read()
@@ -2199,6 +2246,17 @@ def _selftest():
     assert _ecls(_anime_src("na", ["jpn", "eng"], [], br=0)) == 1
     assert _ecls(_anime_src("n", ["jpn"], [], br=0)) == 0
     assert _ecls(_anime_src("pgs", ["jpn"], [("eng", "hdmv_pgs_subtitle")], br=0)) == 0
+    # unprobed "Dual Audio" indexer result (no per-track languages, no subtitle
+    # rows): the release's own language marker scores it as the sub+dub release
+    # instead of class 0 under a filename-"ESub" only rip
+    _udual = _anime_src("ud", [None], [], w=1920, br=8_600_000)
+    _udual["aiostreams"]["languages"] = ["Dual Audio"]
+    assert _dual_audio_only(_udual) is True
+    assert _dual_audio_only(_anime_src("probed", ["jpn", "eng"], [], br=0)) is False
+    assert _ecls(_udual) == 0
+    _esub = _anime_src("es", ["jpn"], [("eng", "subrip")], w=1920, br=4_300_000)
+    assert (_src_rank(_udual, "tizen", "ja", False)
+            > _src_rank(_esub, "tizen", "ja", False))
     assert (_src_rank(_anime_src("d", ["jpn", "eng"], [("eng", "subrip")]), "tizen", "ja", True)
             > _src_rank(_anime_src("s", ["jpn"], [("eng", "subrip")]), "tizen", "ja", True)
             > _src_rank(_anime_src("ds", ["eng"], [("eng", "subrip")]), "tizen", "ja", True)
