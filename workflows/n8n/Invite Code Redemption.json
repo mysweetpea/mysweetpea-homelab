@@ -342,7 +342,7 @@
         "options": {
           "timeout": 15000
         },
-        "jsonBody": "={\n  \"username\": \"{{ $('Validate Input').item.json.username }}\",\n  \"name\": \"{{ $('Check Code').item.json.name }}\",\n  \"tier\": \"{{ $('Check Code').item.json.tier }}\"\n}",
+        "jsonBody": "={\n  \"username\": \"{{ $('Validate Input').item.json.username }}\",\n  \"name\": \"{{ $('Validate Input').item.json.username }}\",\n  \"tier\": \"{{ $('Check Code').item.json.tier }}\"\n}",
         "sendBody": true,
         "sendHeaders": true,
         "specifyBody": "json",
@@ -711,7 +711,7 @@
     "binaryMode": "separate",
     "availableInMCP": false
   },
-  "versionId": "9c2913ba-6d0c-4f19-b5c8-ca1b4e00e919",
+  "versionId": "0ec69d91-53a2-4831-b376-932ae9854d76",
   "meta": {
     "templateCredsSetupCompleted": true,
     "instanceId": "fbcbb570d3c4d02836cf7b18fe1c11743532a362cdeb07b67a4d9dc4b22c3cf9"
