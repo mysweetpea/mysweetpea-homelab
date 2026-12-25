@@ -1034,7 +1034,12 @@ Komal's Tizen 4.0 reported audio cutting out then video pixelating every
 - `TIZEN_MAX_TEXT_TRACKS = 30`: `_src_rank` returns None for Tizen sources with
   >30 `MediaStreams` subtitle entries, so detail lists and ranking drop them
   when a <=30-track source exists (never blanks: if every source is over the
-  cap the list is unchanged). Other classes keep all sources.
+  cap the list is unchanged). Other classes keep all sources. **Waived** in
+  `_fix_media_sources` when the cap would leave no dual-audio (compliance
+  class 4) source at all — e.g. Firefly Wedding, whose dual 1080p releases all
+  carry 31-33 text tracks while the in-cap sources are sub-only or a
+  Japanese/Portuguese DUAL: those capped class-4 sources are ranked back in
+  (`subs_cap=False`).
 - `_trim_unpinned_playbackinfo`: on `/PlaybackInfo` without an explicit
   `MediaSourceId` (body or query), return only the ranked `[0]` and set
   `MediaSourceCount=1`. Pinned requests from the detail version picker keep
