@@ -1051,12 +1051,23 @@ def _en_class(ms, orig_lang, dflt):
     return 1 if (en_audio or en_subs) else 0
 
 
+def _dual_hint(ms, orig_lang, dflt, lang, comp):
+    """An unprobed "Dual Audio" release behaves like compliance class 4.
+
+    The release's own language marker is the only language fact when the
+    indexer returned no media info (see _dual_audio_only); _src_rank scores it
+    lang tier 3 / class 4 / one rank point below a probed dual.
+    """
+    return bool(orig_lang and orig_lang != "en" and comp == 0 and lang <= 1
+                and _dual_audio_only(ms))
+
+
 def _compliance_class(ms, orig_lang, prefer_eng):
     """_en_class as _src_rank scores it (Dual Audio hint included)."""
     dflt = _default_audio(ms) or {}
     comp = _en_class(ms, orig_lang, dflt)
-    if (comp == 0 and _dual_audio_only(ms)
-            and _lang_tier(dflt, orig_lang, prefer_eng, _eng_tracks(ms)[1]) <= 1):
+    lang = _lang_tier(dflt, orig_lang, prefer_eng, _eng_tracks(ms)[1])
+    if _dual_hint(ms, orig_lang, dflt, lang, comp):
         return 4
     return comp
 
@@ -1256,7 +1267,7 @@ def _src_rank(ms, cls, orig_lang=None, prefer_eng=False, caps=None, video_only=F
         # (the 720p Japanese-only rip).  Within compliant, resolution still wins
         # and the dual-audio + subs release (sub and dub) breaks ties first.
         comp = _en_class(ms, orig_lang, dflt)
-        if comp == 0 and lang <= 1 and _dual_audio_only(ms):
+        if _dual_hint(ms, orig_lang, dflt, lang, comp):
             # Indexer result without media-info: the release's own "Dual
             # Audio" marker is the only language fact.  It is the same
             # sub+dub release the probed list ranks class 4 (original
