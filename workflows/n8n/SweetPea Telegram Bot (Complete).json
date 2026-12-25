@@ -201,7 +201,7 @@
       "parameters": {
         "query": "WITH inserted AS (INSERT INTO invite_codes (code, tier, name, email) VALUES ($1, $2, $3, $4) ON CONFLICT (code) DO NOTHING RETURNING code, tier, 'new' AS status) SELECT * FROM inserted UNION ALL SELECT NULL, NULL, 'duplicate' WHERE NOT EXISTS (SELECT 1 FROM inserted)",
         "options": {
-          "queryReplacement": "={{ $json.code }}, {{ $json.tier }}, {{ $json.name }}, {{ $json.email }}"
+          "queryReplacement": "={{ [ $json.code, $json.tier, $json.name, $json.email ] }}"
         },
         "operation": "executeQuery"
       },
@@ -2302,7 +2302,7 @@
       "parameters": {
         "query": "INSERT INTO invite_codes (code, tier, name, email) VALUES ($1, $2, $3, $4) RETURNING id;",
         "options": {
-          "queryReplacement": "={{ $json.invite_code }}, {{ $json.tier }}, {{ $json.name }}, {{ $json.email }}"
+          "queryReplacement": "={{ [ $json.invite_code, $json.tier, $json.name, $json.email ] }}"
         },
         "operation": "executeQuery"
       },
@@ -3168,7 +3168,7 @@
       "parameters": {
         "query": "WITH inserted AS (INSERT INTO invite_codes (code, tier, name, email) VALUES ($1, $2, $3, $4) ON CONFLICT (code) DO NOTHING RETURNING code, tier, 'new' AS status) SELECT * FROM inserted UNION ALL SELECT NULL, NULL, 'duplicate' WHERE NOT EXISTS (SELECT 1 FROM inserted)",
         "options": {
-          "queryReplacement": "={{ $json.code }}, {{ $json.tier }}, {{ $json.name }}, {{ $json.email }}"
+          "queryReplacement": "={{ [ $json.code, $json.tier, $json.name, $json.email ] }}"
         },
         "operation": "executeQuery"
       },
@@ -4688,7 +4688,7 @@
     "binaryMode": "separate",
     "availableInMCP": false
   },
-  "versionId": "aa15eee6-3088-4936-96e5-6b3e0a30aded",
+  "versionId": "a10b0387-f969-451d-93ed-b8d1dd7c3f1a",
   "meta": {
     "templateCredsSetupCompleted": true,
     "instanceId": "fbcbb570d3c4d02836cf7b18fe1c11743532a362cdeb07b67a4d9dc4b22c3cf9"

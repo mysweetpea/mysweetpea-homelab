@@ -134,7 +134,7 @@
         "operation": "executeQuery",
         "query": "UPDATE donors SET status = 'bounced' WHERE email = $1 AND status = 'pending' AND $2 ILIKE '%bounced%';",
         "options": {
-          "queryReplacement": "={{ $json.recipient }}, {{ $json.event_type }}"
+          "queryReplacement": "={{ [ $('Normalize Events').item.json.recipient, $('Normalize Events').item.json.event_type ] }}"
         }
       },
       "id": "100f34a6-452b-4edc-9b73-a8fcc19305b4",
@@ -215,5 +215,5 @@
     "instanceId": "homelab"
   },
   "active": true,
-  "versionId": "e8fbd6ca-f2d9-4ef7-b3a5-db62746d7f4e"
+  "versionId": "7385f928-31c3-4566-968f-169b9468d4b9"
 }
