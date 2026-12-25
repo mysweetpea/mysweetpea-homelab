@@ -1051,6 +1051,16 @@ def _en_class(ms, orig_lang, dflt):
     return 1 if (en_audio or en_subs) else 0
 
 
+def _compliance_class(ms, orig_lang, prefer_eng):
+    """_en_class as _src_rank scores it (Dual Audio hint included)."""
+    dflt = _default_audio(ms) or {}
+    comp = _en_class(ms, orig_lang, dflt)
+    if (comp == 0 and _dual_audio_only(ms)
+            and _lang_tier(dflt, orig_lang, prefer_eng, _eng_tracks(ms)[1]) <= 1):
+        return 4
+    return comp
+
+
 _QUALITY_BONUS = {"BluRay REMUX": 3, "BluRay": 2, "WEB-DL": 1, "WEBRip": 1}
 AIOS_DB = "/opt/aiostreams/data/db.sqlite"   # stream_sessions + usenet_library history
 _TRUST = {"at": 0.0, "groups": set(), "lock": threading.Lock()}
@@ -1196,10 +1206,11 @@ def _fully_playable(ms, cls, caps):
     return _video_playable(ms, cls, None) is True
 
 
-def _src_rank(ms, cls, orig_lang=None, prefer_eng=False, caps=None, video_only=False):
+def _src_rank(ms, cls, orig_lang=None, prefer_eng=False, caps=None, video_only=False,
+              subs_cap=True):
     """Sort rank for a MediaSource on a client class; None = not direct-playable."""
     streams = ms.get("MediaStreams") or []
-    if cls == "tizen":
+    if cls == "tizen" and subs_cap:
         nsub = sum(1 for s in streams if isinstance(s, dict) and s.get("Type") == "Subtitle")
         if nsub > TIZEN_MAX_TEXT_TRACKS:
             return None
@@ -1297,6 +1308,17 @@ def _fix_media_sources(j, ua, auth="", item_hint=None, caps=None):
         return True
     good = [(_src_rank(s, cls, orig, prefer_eng, caps), i, s) for i, s in enumerate(ms)]
     good = [(r, i, s) for r, i, s in good if r is not None]
+    if (cls == "tizen" and orig and orig != "en"
+            and not any(_compliance_class(s, orig, prefer_eng) == 4 for _, _, s in good)):
+        # The 30-text-track cap is a Tizen 4.0 AVPlay hazard, not a rule: when it
+        # removes every dual-audio (sub+dub) release — Firefly Wedding's dual
+        # 1080p releases all carry 31-33 text tracks — put those back in the
+        # ranking instead of falling back to a sub-only / Portuguese DUAL rip.
+        unc = [(_src_rank(s, cls, orig, prefer_eng, caps, subs_cap=False), i, s)
+               for i, s in enumerate(ms)]
+        good = good + [x for x in unc
+                       if x[0] is not None
+                       and _compliance_class(x[2], orig, prefer_eng) == 4]
     if not good:
         # nothing the client can fully play: prefer the best source whose VIDEO
         # it can play.  A wrong video codec is a stuck loading spinner; a wrong
@@ -2146,6 +2168,30 @@ def _selftest():
     assert _src_rank(sub30, "tizen", "en", True) is not None
     assert _src_rank(sub31, "tizen", "en", True) is None
     assert _src_rank(sub31, "phone", "en", True) is not None
+    assert _src_rank(sub31, "tizen", "en", True, subs_cap=False) is not None
+    # The cap is waived only when it would drop every dual-audio (class 4)
+    # release: Firefly Wedding's dual 1080p releases carry 31-33 text tracks
+    # and the in-cap sources are sub-only / Portuguese-DUAL rips.
+    def _dual_src(sid, nsub, br=8_000_000):
+        q = _src_lang(sid, "jpn")
+        q["Bitrate"] = br
+        q["MediaStreams"].append({"Type": "Audio", "Index": 2, "Codec": "aac", "Language": "eng"})
+        q["MediaStreams"] += [{"Type": "Subtitle", "Index": 3 + i, "Codec": "ass",
+                               "Language": "eng", "IsTextSubtitleStream": True}
+                              for i in range(nsub)]
+        return q
+    _so = _orig_lang
+    globals()["_orig_lang"] = lambda item, hint=None: "ja"
+    try:
+        waive = {"MediaSources": [_src_subs("in3", 15), _dual_src("capped4", 31)]}
+        assert _fix_media_sources(waive, tizen) is True
+        assert waive["MediaSources"][0]["Id"] == "capped4", [s["Id"] for s in waive["MediaSources"]]
+        keepcap = {"MediaSources": [_dual_src("capped4b", 31),
+                                     _dual_src("incap4", 15, br=20_000_000)]}
+        assert _fix_media_sources(keepcap, tizen) is True
+        assert keepcap["MediaSources"][0]["Id"] == "incap4", [s["Id"] for s in keepcap["MediaSources"]]
+    finally:
+        globals()["_orig_lang"] = _so
     # PlaybackInfo with no MediaSourceId returns only the ranked [0]; a
     # pinned MediaSourceId (detail version picker) keeps the full list.
     pi2 = {"MediaSources": [_src_lang("a", "eng"), _src_lang("b", "eng")], "MediaSourceCount": 2}
