@@ -8,6 +8,7 @@ Lanes
   B  llm-proxy    weekly  digest-gated image refresh (litellm + postgres); health-gate plus
                           a real chat-completion probe; retag rollback to previous images.
   C  report       daily   apt pending / reboot-required / disk ride the Kuma push message.
+  M  moonfin      daily   Moonfin-Client release watcher (clients are sideloaded; Gotify note on a new tag).
 
 Notifications (Gotify, Update Sentinel lane) fire only on change or failure - silence means
 boring. Every non-check run ends in a Kuma push heartbeat, so a dead updater pages on its own.
@@ -268,6 +269,50 @@ def lane_llm():
     return "llm-proxy update failed, rolled back"
 
 
+# ---------------------------------------------------------------- moonfin
+# Moonfin ships as sideloaded client apps (Tizen/webOS .wgt/.ipk, Roku zip,
+# Core desktop/mobile): the VPS cannot install them.  This lane is a release
+# watcher - a new tag fires one Gotify note, then silence until the next one.
+MOONFIN_REPOS = (
+    ("Smart-TV", "Moonfin-Client/Smart-TV"),
+    ("Roku", "Moonfin-Client/Roku"),
+    ("Core", "Moonfin-Client/Moonfin-Core"),
+)
+MOONFIN_STATE = "/opt/vps-update/moonfin-state.json"
+
+
+def lane_moonfin():
+    try:
+        state = json.load(open(MOONFIN_STATE))
+    except Exception:
+        state = {}
+    news, dirty = [], False
+    for name, repo in MOONFIN_REPOS:
+        try:
+            latest = latest_release(repo)
+        except Exception:
+            news.append(f"{name} check failed")
+            continue
+        seen = state.get(repo)
+        if seen is None or not vtuple(seen) or not vtuple(latest):
+            state[repo] = latest
+            dirty = dirty or seen != latest
+        elif vtuple(latest) > vtuple(seen):
+            news.append(f"{name} {seen} -> {latest}")
+            if not CHECK:
+                notify(f"Moonfin {name} {latest} released",
+                       f"Was {seen}. Sideloaded TV/Roku/desktop apps do not self-update - "
+                       f"reinstall from the dashboard downloads.", 4)
+            state[repo] = latest
+            dirty = True
+    if dirty and not CHECK:
+        os.makedirs(os.path.dirname(MOONFIN_STATE), exist_ok=True)
+        with open(MOONFIN_STATE, "w") as fh:
+            json.dump(state, fh)
+    cur = ", ".join(f"{n} {state.get(r, '?')}" for n, r in MOONFIN_REPOS)
+    return "Moonfin: " + ("; ".join(news) if news else "no new releases (" + cur + ")")
+
+
 # ---------------------------------------------------------------- lane C
 def lane_report():
     _, apt = sh("apt-get -s -q upgrade 2>/dev/null | grep -c '^Inst'")
@@ -305,7 +350,7 @@ def refresh_logo_map():
 
 def main():
     results = []
-    for name, fn in (("AIOStreams", lane_aiostreams), ("llm-proxy", lane_llm), ("logo-map", refresh_logo_map), ("report", lane_report)):
+    for name, fn in (("AIOStreams", lane_aiostreams), ("llm-proxy", lane_llm), ("moonfin", lane_moonfin), ("logo-map", refresh_logo_map), ("report", lane_report)):
         try:
             r = fn()
             log(f"{name}: {r}")
