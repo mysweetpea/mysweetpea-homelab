@@ -92,7 +92,7 @@
       "parameters": {
         "query": "INSERT INTO donors (name, email, username, services, message, status, tier, donation_amount) VALUES ($1, $2, $3, $4, $5, 'pending', 'sweetpea', 0.00) RETURNING id;",
         "options": {
-          "queryReplacement": "={{ $('Validate Input').item.json.name }}, {{ $('Validate Input').item.json.email }}, {{ $('Validate Input').item.json.username }}, '{{ $('Validate Input').item.json.services || '' }}', {{ JSON.stringify($('Validate Input').item.json.message || '') }}"
+          "queryReplacement": "={{ $('Validate Input').first().json.name }}, {{ $('Validate Input').first().json.email }}, {{ $('Validate Input').first().json.username }}, '{{ $('Validate Input').first().json.services || '' }}', {{ JSON.stringify($('Validate Input').first().json.message || '') }}"
         },
         "operation": "executeQuery"
       },
@@ -113,7 +113,7 @@
         0
       ],
       "parameters": {
-        "message": "={{ 'New Sweet Pea request from ' + $('Validate Input').item.json.name + '\\nEmail: ' + $('Validate Input').item.json.email + ($('Validate Input').item.json.message ? '\\nNote: ' + $('Validate Input').item.json.message : '') }}",
+        "message": "={{ 'New Sweet Pea request from ' + $('Validate Input').first().json.name + '\\nEmail: ' + $('Validate Input').first().json.email + ($('Validate Input').first().json.message ? '\\nNote: ' + $('Validate Input').first().json.message : '') }}",
         "options": {},
         "additionalFields": {
           "title": "Sweet Pea Request",
@@ -152,9 +152,9 @@
         -208
       ],
       "parameters": {
-        "query": "SELECT COUNT(*)::int AS cnt FROM donors WHERE email = $1;",
+        "query": "SELECT\n  COUNT(*) FILTER (WHERE coalesce(status,'') <> 'bounced')::int AS cnt,\n  COUNT(*) FILTER (WHERE status = 'bounced')::int AS bounced\nFROM donors WHERE email = $1;",
         "options": {
-          "queryReplacement": "={{ $json.email }}"
+          "queryReplacement": "={{ $('Validate Input').first().json.email }}"
         },
         "operation": "executeQuery"
       },
@@ -225,11 +225,11 @@
         0
       ],
       "parameters": {
-        "html": "=<div style=\"background-color:#08090F;padding:26px 12px;width:100%;\">\n  <div style=\"max-width:560px;margin:0 auto;background-color:#121320;border:1px solid #24273A;border-radius:16px;padding:28px 26px 24px;font-family:-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;font-size:15px;line-height:1.7;color:#C9CCE4;\">\n      <div style=\"background:#08090F;padding:28px 0;font-family:-apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;\">\n  <table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\"><tr><td align=\"center\">\n    <table role=\"presentation\" width=\"560\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\" style=\"width:560px;max-width:92%;background:#121320;border:1px solid #24273A;border-radius:14px;\">\n      <tr><td style=\"padding:30px 32px 8px;\">\n        <div style=\"font-size:11px;letter-spacing:2px;text-transform:uppercase;color:#7E85AE;\">MySweetPea</div>\n        <h1 style=\"margin:12px 0 0;font-size:22px;line-height:1.3;color:#EEF0FB;font-weight:600;\">Your request is in</h1>\n      </td></tr>\n      <tr><td style=\"padding:16px 32px 0;font-size:15px;line-height:1.7;color:#C9CCE4;\">\n        <p style=\"margin:0 0 14px;\">Hi {{ $('Validate Input').item.json.name }},</p>\n        <p style=\"margin:0 0 14px;\">Thanks for asking. Your request came through and I will look at it myself, usually the same day.</p>\n        <p style=\"margin:0 0 14px;\">If it is a fit, you will get a second email with an invite code, and you can set up your account from there. Nothing else is needed from you right now. If you want to add something, just reply to this email.</p>\n      </td></tr>\n      <tr><td style=\"padding:6px 32px 30px;font-size:13px;line-height:1.7;color:#A9AFC9;\">\n        <p style=\"margin:0 0 6px;\">If you did not ask for access, ignore this email and you will not hear from me again.</p>\n        <p style=\"margin:0;\">&mdash; Sweet Pea</p>\n      </td></tr>\n    </table>\n  </td></tr></table>\n</div>\n  </div>\n</div>",
-        "text": "=MySweetPea\n\nYour request is in\n\nHi {{ $('Validate Input').item.json.name }},\n\nThanks for asking. Your request came through and I will look at it myself, usually the same day.\n\nIf it is a fit, you will get a second email with an invite code, and you can set up your account from there. Nothing else is needed from you right now. If you want to add something, just reply to this email.\n\nIf you did not ask for access, ignore this email and you will not hear from me again.\n\n— Sweet Pea\nMySweetPea · https://mysweetpea.cc",
+        "html": "=<div style=\"background-color:#08090F;padding:26px 12px;width:100%;\">\n  <div style=\"max-width:560px;margin:0 auto;background-color:#121320;border:1px solid #24273A;border-radius:16px;padding:28px 26px 24px;font-family:-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;font-size:15px;line-height:1.7;color:#C9CCE4;\">\n      <div style=\"background:#08090F;padding:28px 0;font-family:-apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;\">\n  <table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\"><tr><td align=\"center\">\n    <table role=\"presentation\" width=\"560\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\" style=\"width:560px;max-width:92%;background:#121320;border:1px solid #24273A;border-radius:14px;\">\n      <tr><td style=\"padding:30px 32px 8px;\">\n        <div style=\"font-size:11px;letter-spacing:2px;text-transform:uppercase;color:#7E85AE;\">MySweetPea</div>\n        <h1 style=\"margin:12px 0 0;font-size:22px;line-height:1.3;color:#EEF0FB;font-weight:600;\">Your request is in</h1>\n      </td></tr>\n      <tr><td style=\"padding:16px 32px 0;font-size:15px;line-height:1.7;color:#C9CCE4;\">\n        <p style=\"margin:0 0 14px;\">Hi {{ $('Validate Input').first().json.name }},</p>\n        <p style=\"margin:0 0 14px;\">Thanks for asking. Your request came through and I will look at it myself, usually the same day.</p>\n        <p style=\"margin:0 0 14px;\">If it is a fit, you will get a second email with an invite code, and you can set up your account from there. Nothing else is needed from you right now. If you want to add something, just reply to this email.</p>\n      </td></tr>\n      <tr><td style=\"padding:6px 32px 30px;font-size:13px;line-height:1.7;color:#A9AFC9;\">\n        <p style=\"margin:0 0 6px;\">If you did not ask for access, ignore this email and you will not hear from me again.</p>\n        <p style=\"margin:0;\">&mdash; Sweet Pea</p>\n      </td></tr>\n    </table>\n  </td></tr></table>\n</div>\n  </div>\n</div>",
+        "text": "=MySweetPea\n\nYour request is in\n\nHi {{ $('Validate Input').first().json.name }},\n\nThanks for asking. Your request came through and I will look at it myself, usually the same day.\n\nIf it is a fit, you will get a second email with an invite code, and you can set up your account from there. Nothing else is needed from you right now. If you want to add something, just reply to this email.\n\nIf you did not ask for access, ignore this email and you will not hear from me again.\n\n— Sweet Pea\nMySweetPea · https://mysweetpea.cc",
         "options": {},
         "subject": "Got it: your MySweetPea request is in",
-        "toEmail": "={{ $('Validate Input').item.json.email }}",
+        "toEmail": "={{ $('Validate Input').first().json.email }}",
         "fromEmail": "MySweetPea <support@mysweetpea.cc>",
         "emailFormat": "both"
       },
@@ -239,7 +239,187 @@
           "name": "Resend"
         }
       },
-      "typeVersion": 2.1
+      "typeVersion": 2.1,
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "url": "=https://dns.google/resolve?name={{ encodeURIComponent((($('Validate Input').first().json.email || '').split('@').pop() || '').trim().toLowerCase()) }}&type=MX",
+        "options": {
+          "timeout": 5000
+        },
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Accept",
+              "value": "application/json"
+            }
+          ]
+        }
+      },
+      "id": "6161da92-9c96-4325-b92e-d716487616aa",
+      "name": "MX Lookup",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        560,
+        -40
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "const r = $input.first().json || {};\n// A transport/DNS failure fails OPEN (never block a request on a DoH hiccup).\nif (r.Status === undefined) return [{ json: { mx_ok: true, reason: 'dns-check-failed' } }];\nconst answers = Array.isArray(r.Answer) ? r.Answer : [];\nconst hasMx = answers.some((a) => a && a.type === 15);\nreturn [{ json: { mx_ok: r.Status === 0 && hasMx, reason: r.Status === 3 ? 'nxdomain' : (hasMx ? 'mx' : 'no-mx') } }];"
+      },
+      "id": "05e99dbc-7d96-4776-9976-af13b1d85310",
+      "name": "MX Verdict",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        760,
+        -40
+      ]
+    },
+    {
+      "parameters": {
+        "options": {},
+        "conditions": {
+          "options": {
+            "version": 1,
+            "leftValue": "",
+            "caseSensitive": true,
+            "typeValidation": "strict"
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "mx-ok",
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              },
+              "leftValue": "={{ $json.mx_ok }}",
+              "rightValue": true
+            }
+          ]
+        }
+      },
+      "id": "1241df1f-955a-4999-b417-bc2ee8f22c43",
+      "name": "Email Deliverable?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        960,
+        -40
+      ]
+    },
+    {
+      "parameters": {
+        "options": {
+          "responseCode": 400
+        },
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ok: false, msg: 'That email address does not look like it can receive mail \\u2014 mind checking it?'}) }}"
+      },
+      "id": "f001bd9e-8227-471b-9b75-0107caeb87e8",
+      "name": "Bad Email Response",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1160,
+        120
+      ]
+    },
+    {
+      "parameters": {
+        "options": {},
+        "conditions": {
+          "options": {
+            "version": 1,
+            "leftValue": "",
+            "caseSensitive": true,
+            "typeValidation": "loose"
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "was-bounced",
+              "operator": {
+                "type": "number",
+                "operation": "gt"
+              },
+              "leftValue": "={{ Number($json.bounced) }}",
+              "rightValue": "0"
+            }
+          ]
+        }
+      },
+      "id": "6baf23dc-442b-49d9-af40-c44369d6226a",
+      "name": "Previously Bounced?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        820,
+        160
+      ]
+    },
+    {
+      "parameters": {
+        "options": {
+          "responseCode": 400
+        },
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ok: false, msg: 'We tried to email you at that address before and it bounced back \\u2014 mind checking the spelling? Fix it and send the request again.'}) }}"
+      },
+      "id": "a4c477a3-a3be-4e57-b3f2-9bd8ff42d5ae",
+      "name": "Bounced Response",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1040,
+        260
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "DELETE FROM donors WHERE email = $1 AND status = 'pending';",
+        "options": {
+          "queryReplacement": "={{ $('Validate Input').first().json.email }}"
+        }
+      },
+      "id": "9f311491-c551-4128-853a-9058fdcd6999",
+      "name": "Delete Failed Request",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.3,
+      "position": [
+        1160,
+        -220
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "yPSJ6t0yTl3JfbWz",
+          "name": "Postgres"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "options": {
+          "responseCode": 502
+        },
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ok: false, msg: \"We couldn't send the confirmation email right now \\u2014 please try again in a minute.\"}) }}"
+      },
+      "id": "5a05a9cc-6aac-45d8-b7fa-cdc660a4cf54",
+      "name": "Send Failed Response",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1360,
+        -220
+      ]
     }
   ],
   "pinData": {},
@@ -263,6 +443,13 @@
             "type": "main",
             "index": 0
           }
+        ],
+        [
+          {
+            "node": "Delete Failed Request",
+            "type": "main",
+            "index": 0
+          }
         ]
       ]
     },
@@ -281,7 +468,7 @@
       "main": [
         [
           {
-            "node": "Check Email",
+            "node": "MX Lookup",
             "type": "main",
             "index": 0
           }
@@ -306,7 +493,7 @@
         ],
         [
           {
-            "node": "Insert Request",
+            "node": "Previously Bounced?",
             "type": "main",
             "index": 0
           }
@@ -345,6 +532,75 @@
           }
         ]
       ]
+    },
+    "MX Lookup": {
+      "main": [
+        [
+          {
+            "node": "MX Verdict",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "MX Verdict": {
+      "main": [
+        [
+          {
+            "node": "Email Deliverable?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Email Deliverable?": {
+      "main": [
+        [
+          {
+            "node": "Check Email",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Bad Email Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Previously Bounced?": {
+      "main": [
+        [
+          {
+            "node": "Bounced Response",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Insert Request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Delete Failed Request": {
+      "main": [
+        [
+          {
+            "node": "Send Failed Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
     }
   },
   "active": true,
@@ -356,7 +612,7 @@
     "errorWorkflow": "gLkoZII7mE0R3CBY",
     "callerPolicy": "workflowsFromSameOwner"
   },
-  "versionId": "3cf6f030-341d-4782-8fdb-0b621da09611",
+  "versionId": "0ece1165-0f7f-4ade-9d27-2aeed0040d0a",
   "meta": {
     "templateCredsSetupCompleted": true,
     "instanceId": "fbcbb570d3c4d02836cf7b18fe1c11743532a362cdeb07b67a4d9dc4b22c3cf9"
