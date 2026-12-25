@@ -475,12 +475,13 @@
       "id": "75e39880-f65f-438f-baae-e090b55b3454",
       "name": "Send Account Email",
       "type": "n8n-nodes-base.emailSend",
+      "onError": "continueRegularOutput",
       "position": [
         3090,
         0
       ],
       "parameters": {
-        "html": "=<div style=\"background-color:#08090F;padding:26px 12px;width:100%;\">\n  <div style=\"max-width:560px;margin:0 auto;background-color:#121320;border:1px solid #24273A;border-radius:16px;padding:28px 26px 24px;font-family:-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;font-size:15px;line-height:1.7;color:#C9CCE4;\">\n    <div style=\"background:#08090F;padding:28px 0;font-family:-apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;\">\n  <table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\"><tr><td align=\"center\">\n    <table role=\"presentation\" width=\"560\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\" style=\"width:560px;max-width:92%;background:#121320;border:1px solid #24273A;border-radius:14px;\">\n      <tr><td style=\"padding:30px 32px 8px;\">\n        <div style=\"font-size:11px;letter-spacing:2px;text-transform:uppercase;color:#7E85AE;\">MySweetPea</div>\n        <h1 style=\"margin:12px 0 0;font-size:22px;line-height:1.3;color:#EEF0FB;font-weight:600;\">Your account is ready</h1>\n      </td></tr>\n      <tr><td style=\"padding:16px 32px 0;font-size:15px;line-height:1.7;color:#C9CCE4;\">\n        <p style=\"margin:0 0 14px;\">Hi {{ $('Check Code').item.json.name }},</p>\n        <p style=\"margin:0 0 14px;\">Your MySweetPea account is ready. Your username is below &mdash; keep this email safe in case you ever forget it.</p>\n      </td></tr>\n      <tr><td style=\"padding:0 32px;\">\n        <table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\" bgcolor=\"#08120F\" style=\"background-color:#08120F;border:1px solid #24273A;border-radius:10px;\">\n          <tr><td style=\"padding:18px 20px;text-align:center;\">\n            <div style=\"font-size:11px;letter-spacing:2px;text-transform:uppercase;color:#9BA1C7;margin-bottom:6px;\">Your username</div>\n            <div style=\"font-size:22px;font-weight:700;color:#45D6C8;font-family:Consolas,'Courier New',monospace;\">{{ $('Validate Input').item.json.username }}</div>\n          </td></tr>\n        </table>\n      </td></tr>\n      <tr><td align=\"center\" style=\"padding:22px 32px 6px;\">\n        <a href=\"https://dashboard.mysweetpea.cc/\" style=\"display:inline-block;padding:14px 40px;background-color:#45D6C8;color:#08120F;font-size:15px;font-weight:600;text-decoration:none;border-radius:10px;\">Go to your dashboard</a>\n      </td></tr>\n      <tr><td style=\"padding:10px 32px 30px;font-size:13px;line-height:1.7;color:#A9AFC9;\">\n        <p style=\"margin:0 0 6px;\">Any trouble, reply to this email and I will help.</p>\n        <p style=\"margin:0;\">&mdash; Sweet Pea</p>\n      </td></tr>\n    </table>\n  </td></tr></table>\n</div>\n  </div>\n</div>",
+        "html": "    <div style=\"background:#08090F;padding:28px 0;font-family:-apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;\">\n  <table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\"><tr><td align=\"center\">\n    <table role=\"presentation\" width=\"560\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\" style=\"width:560px;max-width:92%;background:#121320;border:1px solid #24273A;border-radius:14px;\">\n      <tr><td style=\"padding:30px 32px 8px;\">\n        <div style=\"font-size:11px;letter-spacing:2px;text-transform:uppercase;color:#7E85AE;\">MySweetPea</div>\n        <h1 style=\"margin:12px 0 0;font-size:22px;line-height:1.3;color:#EEF0FB;font-weight:600;\">Your account is ready</h1>\n      </td></tr>\n      <tr><td style=\"padding:16px 32px 0;font-size:15px;line-height:1.7;color:#C9CCE4;\">\n        <p style=\"margin:0 0 14px;\">Hi {{ $('Check Code').item.json.name }},</p>\n        <p style=\"margin:0 0 14px;\">Your MySweetPea account is ready. Your username is below &mdash; keep this email safe in case you ever forget it.</p>\n      </td></tr>\n      <tr><td style=\"padding:0 32px;\">\n        <table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\" bgcolor=\"#08120F\" style=\"background-color:#08120F;border:1px solid #24273A;border-radius:10px;\">\n          <tr><td style=\"padding:18px 20px;text-align:center;\">\n            <div style=\"font-size:11px;letter-spacing:2px;text-transform:uppercase;color:#9BA1C7;margin-bottom:6px;\">Your username</div>\n            <div style=\"font-size:22px;font-weight:700;color:#45D6C8;font-family:Consolas,'Courier New',monospace;\">{{ $('Validate Input').item.json.username }}</div>\n          </td></tr>\n        </table>\n      </td></tr>\n      <tr><td align=\"center\" style=\"padding:22px 32px 6px;\">\n        <a href=\"https://dashboard.mysweetpea.cc/\" style=\"display:inline-block;padding:14px 40px;background-color:#45D6C8;color:#08120F;font-size:15px;font-weight:600;text-decoration:none;border-radius:10px;\">Go to your dashboard</a>\n      </td></tr>\n      <tr><td style=\"padding:10px 32px 30px;font-size:13px;line-height:1.7;color:#A9AFC9;\">\n        <p style=\"margin:0 0 6px;\">Any trouble, reply to this email and I will help.</p>\n        <p style=\"margin:0;\">&mdash; Sweet Pea</p>\n      </td></tr>\n    </table>\n  </td></tr></table>\n</div>",
         "text": "=Your account is ready.\n\nHi {{ $('Check Code').item.json.name }},\n\nYour MySweetPea account is ready. Your username is:\n\n{{ $('Validate Input').item.json.username }}\n\nSign in here:\nhttps://dashboard.mysweetpea.cc/\n\nKeep this email somewhere safe — if you ever forget your username, it is right here.\n\n— Sweet Pea\nMySweetPea · https://mysweetpea.cc",
         "options": {},
         "subject": "Your MySweetPea account is ready",
@@ -494,8 +495,7 @@
           "name": "Resend"
         }
       },
-      "typeVersion": 2,
-      "onError": "continueRegularOutput"
+      "typeVersion": 2
     }
   ],
   "pinData": {},
@@ -711,7 +711,7 @@
     "binaryMode": "separate",
     "availableInMCP": false
   },
-  "versionId": "0ec69d91-53a2-4831-b376-932ae9854d76",
+  "versionId": "aa01405f-d6f3-4207-a2b3-50b7282190cc",
   "meta": {
     "templateCredsSetupCompleted": true,
     "instanceId": "fbcbb570d3c4d02836cf7b18fe1c11743532a362cdeb07b67a4d9dc4b22c3cf9"
