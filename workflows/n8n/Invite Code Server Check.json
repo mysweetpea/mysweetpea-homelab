@@ -54,7 +54,7 @@
       ],
       "parameters": {
         "operation": "executeQuery",
-        "query": "SELECT \n  CASE \n    WHEN NOT EXISTS (SELECT 1 FROM invite_codes WHERE code = $1) \n      THEN 'invalid'\n    WHEN EXISTS (SELECT 1 FROM invite_codes WHERE code = $1 AND used = true) \n      THEN 'used'\n    ELSE 'valid'\n  END as status;",
+        "query": "SELECT\n  CASE\n    WHEN NOT EXISTS (SELECT 1 FROM invite_codes WHERE code = $1)\n      THEN 'invalid'\n    WHEN EXISTS (SELECT 1 FROM invite_codes WHERE code = $1 AND used = true)\n      THEN 'used'\n    WHEN EXISTS (SELECT 1 FROM invite_codes WHERE code = $1 AND (coalesce(name,'') = '' OR coalesce(email,'') = ''))\n      THEN 'invalid'\n    ELSE 'valid'\n  END as status;",
         "options": {
           "queryReplacement": "={{ $json.code || 'invalid-missing-code' }}"
         }
@@ -184,7 +184,7 @@
     "binaryMode": "separate",
     "availableInMCP": false
   },
-  "versionId": "1d0774ad-b334-440f-8dc0-80a62b485cf9",
+  "versionId": "437dae51-716c-461c-9151-95d1ed2be1f5",
   "meta": {
     "templateCredsSetupCompleted": true,
     "instanceId": "fbcbb570d3c4d02836cf7b18fe1c11743532a362cdeb07b67a4d9dc4b22c3cf9"

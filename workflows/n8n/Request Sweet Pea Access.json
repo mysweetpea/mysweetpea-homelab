@@ -27,7 +27,7 @@
         0
       ],
       "parameters": {
-        "jsCode": "const d = $input.first().json.body || {};\nlet err = null;\nif (!d.name || d.name.trim().length < 2) err = 'Could you add your name? (2+ characters)';\nelse if (!d.email || !/^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$/.test(d.email.trim())) err = 'That email does not look quite right — mind checking it?';\nelse if (d.services && d.services.trim().length > 0 && d.services.trim().length < 2) err = 'Tell us a little about what you are looking for — a few words is plenty.';\n// Form does not send a username - generate a unique placeholder from the email\nconst base = (d.email || '').split('@')[0].toLowerCase().replace(/[^a-z0-9_]/g, '_').slice(0, 20) || 'user';\nd.username = base + '_' + Math.random().toString(36).slice(2, 6);\nreturn [{json: {...d, validation_error: err}}];"
+        "jsCode": "const d = $input.first().json.body || {};\n\n/* Coerce + normalise first: anything posted straight to the webhook used to\n   crash .trim() on non-strings (-> 500), and an untrimmed/uppercase address\n   defeated both the MX lookup and the duplicate check. */\nconst name = String(d.name ?? '').trim();\nconst email = String(d.email ?? '').trim().toLowerCase();\nconst message = String(d.message ?? '').trim();\nconst services = String(d.services ?? '').trim();\n\nlet err = null;\nif (name.length < 2) err = 'Could you add your name? (2+ characters)';\nelse if (!/^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$/.test(email)) err = 'That email does not look quite right \\u2014 mind checking it?';\nelse if (services.length > 0 && services.length < 2) err = 'Tell us a little about what you are looking for \\u2014 a few words is plenty.';\n\n// Form does not send a username - generate a unique placeholder from the email\nconst base = (email.split('@')[0] || '').toLowerCase().replace(/[^a-z0-9_]/g, '_').slice(0, 20) || 'user';\nconst username = base + '_' + Math.random().toString(36).slice(2, 6);\n\nreturn [{ json: { ...d, name, email, message, services, username, validation_error: err } }];"
       },
       "typeVersion": 2
     },
@@ -92,7 +92,7 @@
       "parameters": {
         "query": "INSERT INTO donors (name, email, username, services, message, status, tier, donation_amount) VALUES ($1, $2, $3, $4, $5, 'pending', 'sweetpea', 0.00) RETURNING id;",
         "options": {
-          "queryReplacement": "={{ $('Validate Input').first().json.name }}, {{ $('Validate Input').first().json.email }}, {{ $('Validate Input').first().json.username }}, '{{ $('Validate Input').first().json.services || '' }}', {{ JSON.stringify($('Validate Input').first().json.message || '') }}"
+          "queryReplacement": "={{ [ $('Validate Input').first().json.name, $('Validate Input').first().json.email, $('Validate Input').first().json.username, $('Validate Input').first().json.services || '', $('Validate Input').first().json.message || '' ] }}"
         },
         "operation": "executeQuery"
       },
@@ -612,7 +612,7 @@
     "errorWorkflow": "gLkoZII7mE0R3CBY",
     "callerPolicy": "workflowsFromSameOwner"
   },
-  "versionId": "0ece1165-0f7f-4ade-9d27-2aeed0040d0a",
+  "versionId": "4642758c-80b5-43fa-aa3f-44be9a463909",
   "meta": {
     "templateCredsSetupCompleted": true,
     "instanceId": "fbcbb570d3c4d02836cf7b18fe1c11743532a362cdeb07b67a4d9dc4b22c3cf9"

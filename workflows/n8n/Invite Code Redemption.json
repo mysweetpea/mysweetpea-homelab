@@ -90,7 +90,7 @@
         0
       ],
       "parameters": {
-        "query": "SELECT id, code, tier, used, name, email,\n  CASE WHEN coalesce(used,false) = false AND coalesce(name,'') <> '' AND coalesce(email,'') <> '' THEN true ELSE false END AS valid,\n  CASE WHEN coalesce(used,false) = true THEN 'Invite code already redeemed.'\n       WHEN coalesce(name,'') = '' OR coalesce(email,'') = '' THEN 'This invite is missing its request details \\u2014 ask for a fresh invite.'\n       ELSE 'Invite code is valid.' END AS msg\nFROM invite_codes WHERE code = $1\nUNION ALL\nSELECT NULL::int, NULL::text, NULL::text, false, NULL::text, NULL::text, false, 'Invite code not found.'\nWHERE NOT EXISTS (SELECT 1 FROM invite_codes WHERE code = $2);",
+        "query": "SELECT id, code, tier, used, name, email,\n  CASE WHEN coalesce(used,false) = false AND coalesce(name,'') <> '' AND coalesce(email,'') <> '' THEN true ELSE false END AS valid,\n  CASE WHEN coalesce(used,false) = true THEN 'Invite code already redeemed.'\n       WHEN coalesce(name,'') = '' OR coalesce(email,'') = '' THEN 'This invite is missing its request details — ask for a fresh invite.'\n       ELSE 'Invite code is valid.' END AS msg\nFROM invite_codes WHERE code = $1\nUNION ALL\nSELECT NULL::int, NULL::text, NULL::text, false, NULL::text, NULL::text, false, 'Invite code not found.'\nWHERE NOT EXISTS (SELECT 1 FROM invite_codes WHERE code = $2);",
         "options": {
           "queryReplacement": "={{ $json.invite_code }}, {{ $json.invite_code }}"
         },
@@ -674,7 +674,7 @@
     "binaryMode": "separate",
     "availableInMCP": false
   },
-  "versionId": "9f8e62e6-ef42-4950-8c7e-c9666f955e8c",
+  "versionId": "285ebb80-8015-4f90-94bd-60f610972f44",
   "meta": {
     "templateCredsSetupCompleted": true,
     "instanceId": "fbcbb570d3c4d02836cf7b18fe1c11743532a362cdeb07b67a4d9dc4b22c3cf9"
