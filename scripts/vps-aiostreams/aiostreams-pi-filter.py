@@ -1364,6 +1364,111 @@ def _pinned_source_id(path, req_body):
     return False
 
 
+_MSID_SEEN = {}                 # mediaSourceId -> (item id, filename, release hash)
+_MSID_SEEN_MAX = 20000
+_MSID_SEEN_LOCK = threading.Lock()
+
+_PLAYING = {}                   # item id -> last stream request (monotonic s)
+_PLAYING_TTL = 120.0
+
+
+def _playing_note(item):
+    with _MSID_SEEN_LOCK:
+        _PLAYING[str(item).lower()] = time.monotonic()
+        if len(_PLAYING) > 500:
+            for k, v in sorted(_PLAYING.items(), key=lambda kv: kv[1])[:100]:
+                _PLAYING.pop(k, None)
+
+
+def _is_playing(item):
+    with _MSID_SEEN_LOCK:
+        t = _PLAYING.get(str(item).lower())
+    return bool(t and time.monotonic() - t < _PLAYING_TTL)
+
+
+def _msid_note(j, item_hint=None):
+    """Remember which release each mediaSourceId stands for.
+
+    AIOStreams replaces an item's playback memo whenever the pipeline runs
+    again (a detail GET past jellyfin.streamCacheTtl — 180 s — or a Fresh
+    PlaybackInfo) and its stream picker only looks in the CURRENT memo: a
+    stream URL the client kept from the previous list answers 404 "No
+    playable stream".  The TV re-opens that URL for every seek / skip, so
+    scrubbing dies until the URL resolves again.
+    """
+    if not isinstance(j, dict):
+        return
+    rows = []
+
+    def _take(it, iid):
+        for s in it.get("MediaSources") or []:
+            if not isinstance(s, dict):
+                continue
+            ex = s.get("aiostreams") or {}
+            fn = str(ex.get("filename") or "")
+            msid = str(s.get("ETag") or ex.get("id") or s.get("Id") or "").strip().lower()
+            if msid and fn:
+                rows.append((msid, (str(iid or ""), fn, str(ex.get("release") or ""))))
+
+    if isinstance(j.get("MediaSources"), list):
+        _take(j, item_hint or j.get("Id"))
+    for it in j.get("Items") or []:
+        if isinstance(it, dict) and isinstance(it.get("MediaSources"), list):
+            _take(it, it.get("Id"))
+    if not rows:
+        return
+    with _MSID_SEEN_LOCK:
+        for msid, key in rows:
+            _MSID_SEEN[msid] = key
+        while len(_MSID_SEEN) > _MSID_SEEN_MAX:
+            _MSID_SEEN.pop(next(iter(_MSID_SEEN)), None)
+
+
+def _msid_match(sources, fn, rel):
+    """The msid of the same release in a freshly resolved source list."""
+    for s in sources or []:
+        if not isinstance(s, dict):
+            continue
+        ex = s.get("aiostreams") or {}
+        sid = str(s.get("ETag") or ex.get("id") or s.get("Id") or "").strip().lower()
+        if not sid:
+            continue
+        if rel and str(ex.get("release") or "") == rel:
+            return sid
+        if fn and str(ex.get("filename") or "") == fn:
+            return sid
+    return None
+
+
+def _stream_msid_fix(path, ua, auth):
+    """Redirect a stream URL whose mediaSourceId a memo re-resolve dropped.
+
+    Fetches the item again (which re-resolves the memo) and matches the
+    release the old msid stood for by release hash / filename.  Returns the
+    Location (same URL, new mediaSourceId + Tag) or None.
+    """
+    p0, _, q = (path or "").partition("?")
+    m = re.search(r"(?i)^(.*/)(?:Videos|Items)/[0-9a-f]{32}/(?:stream|original)", p0)
+    qm = re.search(r"(?i)(?:^\||&)mediasourceid=([0-9a-f]{32})", "|" + q)
+    if not m or not qm or "mspmsid=" in q:
+        return None
+    old = qm.group(1).lower()
+    with _MSID_SEEN_LOCK:
+        key = _MSID_SEEN.get(old)
+    if not key or not key[1] or not re.match(r"^[0-9a-f]{32}$", key[0]):
+        return None
+    iid, fn, rel = key
+    raw = _upstream_item_json(m.group(1) + "Items/", iid, auth, ua)
+    if not isinstance(raw, dict):
+        return None
+    new = _msid_match(raw.get("MediaSources"), fn, rel)
+    if not new or new == old:
+        return None
+    q2 = re.sub(r"(?i)(mediasourceid=)[0-9a-f]{32}", lambda mm: mm.group(1) + new, q)
+    q2 = re.sub(r"(?i)(tag=)[0-9a-f]{32}", lambda mm: mm.group(1) + new, q2)
+    return p0 + "?" + q2 + "&mspmsid=1"
+
+
 def _trim_unpinned_playbackinfo(j, path, req_body=None):
     """PlaybackInfo without a MediaSourceId returns only the ranked [0].
 
@@ -1823,6 +1928,7 @@ def _filter(data, ua, path, auth, req_body=None):
         changed = True
     if _trim_unpinned_playbackinfo(j, path, req_body):
         changed = True
+    _msid_note(j, item_hint)
     if isinstance(j, dict) and path.split("?")[0].lower().endswith("/playbackinfo"):
         _top = (j.get("MediaSources") or [None])[0]
         if isinstance(_top, dict):
@@ -1914,11 +2020,16 @@ class Handler(BaseHTTPRequestHandler):
                     return
             conn = http.client.HTTPConnection(*UPSTREAM, timeout=60)
             req_path = self.path
+            _vm = re.search(r"(?i)/Videos/([0-9a-f]{32})/", req_path)
+            if _vm:
+                _playing_note(_vm.group(1))
             if "roku" in self.headers.get("User-Agent", "").lower():
                 req_path = _roku_image_path(req_path)
             if (self.command == "POST" and body
                     and req_path.split("?")[0].lower().endswith("/playbackinfo")
-                    and not _pinned_source_id(req_path, body)):
+                    and not _pinned_source_id(req_path, body)
+                    and not _is_playing((re.search(r"(?i)/Items/([0-9a-f]{32})/playbackinfo",
+                                                   req_path.split("?")[0]) or [None, ""])[1])):
                 # AIOStreams reuses a PlaybackInfo memo for up to 4 h (detail
                 # GETs re-resolve after streamCacheTtl, 30 min): Play Next
                 # could be served a list produced hours earlier while opening
@@ -1938,6 +2049,18 @@ class Handler(BaseHTTPRequestHandler):
             resp = conn.getresponse()
             data = resp.read()
             conn.close()
+            if resp.status == 404 and b"No playable stream" in data:
+                # A memo re-resolve dropped the mediaSourceId this stream URL
+                # still names; point the client at the same release's new id.
+                loc = _stream_msid_fix(self.path, self.headers.get("User-Agent", ""), auth)
+                if loc:
+                    sys.stderr.write("pi-filter: stream msid re-pointed (%s)\n" % loc.split("&mspmsid=")[0][-64:])
+                    self.send_response(302)
+                    self.send_header("Location", loc)
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
             if resp.status == 200:
                 data, changed = _filter(
                     data,
@@ -2379,6 +2502,19 @@ def _selftest():
         assert [s["Id"] for s in dk["MediaSources"]] == ["dn", "n"], [s["Id"] for s in dk["MediaSources"]]
     finally:
         globals()["_orig_lang"] = _saved_orig
+    # a memo re-resolve replaces msids: the 404 stream URL is re-pointed at the
+    # same release in the fresh list (release hash first, then filename)
+    _old = {"Id": "a" * 32, "ETag": "1" * 32,
+            "aiostreams": {"filename": "Show.S01E06.DUAL.mkv", "release": "relhash"}}
+    _new = {"Id": "b" * 32, "ETag": "2" * 32,
+            "aiostreams": {"filename": "Show.S01E06.DUAL.mkv", "release": "relhash"}}
+    _other = {"Id": "c" * 32, "ETag": "3" * 32,
+              "aiostreams": {"filename": "Other.S01E06.mkv", "release": "zzz"}}
+    _msid_note({"Id": "d" * 32, "MediaSources": [_old]})
+    assert _MSID_SEEN.get("1" * 32) == ("d" * 32, "Show.S01E06.DUAL.mkv", "relhash")
+    assert _msid_match([_other, _new], "Show.S01E06.DUAL.mkv", "relhash") == "2" * 32
+    assert _msid_match([_other], "Show.S01E06.DUAL.mkv", "relhash") is None
+    assert _msid_match([_new], "", "relhash") == "2" * 32      # release hash wins
     print("selftest ok")
 
 

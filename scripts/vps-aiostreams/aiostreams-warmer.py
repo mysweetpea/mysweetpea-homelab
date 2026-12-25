@@ -343,6 +343,20 @@ def main():
                 log('  FAIL detail-seed %s: %s' % (dp.split('?')[0], type(exc).__name__))
         seen_d = set()
         detail_ids = [i for i in detail_ids if not (i in seen_d or seen_d.add(i))][:20]
+        # Never re-resolve an item someone is playing right now: a detail GET
+        # past the memo TTL replaces the memo and its mediaSourceIds, and the
+        # player re-opens its stream URL on every seek -> 404 mid-playback.
+        playing = set()
+        try:
+            sd, _ = call('/Sessions?ActiveWithinSeconds=1800', utok, timeout=30)
+            for _s in (sd if isinstance(sd, list) else items_of(sd)):
+                _np = (_s or {}).get('NowPlayingItem') or {}
+                if _np.get('Id'):
+                    playing.add(_np['Id'])
+        except Exception as exc:
+            log('  FAIL sessions: %s' % type(exc).__name__)
+        if playing:
+            detail_ids = [i for i in detail_ids if i not in playing]
         det_ok = det_bad = 0
         for iid in detail_ids:
             if time.time() - t_start > BUDGET_S:
