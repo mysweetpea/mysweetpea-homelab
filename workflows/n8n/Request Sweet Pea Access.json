@@ -243,6 +243,13 @@
       "onError": "continueErrorOutput"
     },
     {
+      "id": "6161da92-9c96-4325-b92e-d716487616aa",
+      "name": "MX Lookup",
+      "type": "n8n-nodes-base.httpRequest",
+      "position": [
+        560,
+        -40
+      ],
       "parameters": {
         "url": "=https://dns.google/resolve?name={{ encodeURIComponent((($('Validate Input').first().json.email || '').split('@').pop() || '').trim().toLowerCase()) }}&type=MX",
         "options": {
@@ -258,30 +265,30 @@
           ]
         }
       },
-      "id": "6161da92-9c96-4325-b92e-d716487616aa",
-      "name": "MX Lookup",
-      "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
-      "position": [
-        560,
-        -40
-      ],
       "onError": "continueRegularOutput"
     },
     {
-      "parameters": {
-        "jsCode": "const r = $input.first().json || {};\n// A transport/DNS failure fails OPEN (never block a request on a DoH hiccup).\nif (r.Status === undefined) return [{ json: { mx_ok: true, reason: 'dns-check-failed' } }];\nconst answers = Array.isArray(r.Answer) ? r.Answer : [];\nconst hasMx = answers.some((a) => a && a.type === 15);\nreturn [{ json: { mx_ok: r.Status === 0 && hasMx, reason: r.Status === 3 ? 'nxdomain' : (hasMx ? 'mx' : 'no-mx') } }];"
-      },
       "id": "05e99dbc-7d96-4776-9976-af13b1d85310",
       "name": "MX Verdict",
       "type": "n8n-nodes-base.code",
-      "typeVersion": 2,
       "position": [
         760,
         -40
-      ]
+      ],
+      "parameters": {
+        "jsCode": "const r = $input.first().json || {};\n// A transport/DNS failure fails OPEN (never block a request on a DoH hiccup).\nif (r.Status === undefined) return [{ json: { mx_ok: true, reason: 'dns-check-failed' } }];\nconst answers = Array.isArray(r.Answer) ? r.Answer : [];\nconst hasMx = answers.some((a) => a && a.type === 15);\nreturn [{ json: { mx_ok: r.Status === 0 && hasMx, reason: r.Status === 3 ? 'nxdomain' : (hasMx ? 'mx' : 'no-mx') } }];"
+      },
+      "typeVersion": 2
     },
     {
+      "id": "1241df1f-955a-4999-b417-bc2ee8f22c43",
+      "name": "Email Deliverable?",
+      "type": "n8n-nodes-base.if",
+      "position": [
+        960,
+        -40
+      ],
       "parameters": {
         "options": {},
         "conditions": {
@@ -305,16 +312,16 @@
           ]
         }
       },
-      "id": "1241df1f-955a-4999-b417-bc2ee8f22c43",
-      "name": "Email Deliverable?",
-      "type": "n8n-nodes-base.if",
-      "typeVersion": 2,
-      "position": [
-        960,
-        -40
-      ]
+      "typeVersion": 2
     },
     {
+      "id": "f001bd9e-8227-471b-9b75-0107caeb87e8",
+      "name": "Bad Email Response",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "position": [
+        1160,
+        120
+      ],
       "parameters": {
         "options": {
           "responseCode": 400
@@ -322,16 +329,16 @@
         "respondWith": "json",
         "responseBody": "={{ JSON.stringify({ok: false, msg: 'That email address does not look like it can receive mail \\u2014 mind checking it?'}) }}"
       },
-      "id": "f001bd9e-8227-471b-9b75-0107caeb87e8",
-      "name": "Bad Email Response",
-      "type": "n8n-nodes-base.respondToWebhook",
-      "typeVersion": 1.1,
-      "position": [
-        1160,
-        120
-      ]
+      "typeVersion": 1.1
     },
     {
+      "id": "6baf23dc-442b-49d9-af40-c44369d6226a",
+      "name": "Previously Bounced?",
+      "type": "n8n-nodes-base.if",
+      "position": [
+        820,
+        160
+      ],
       "parameters": {
         "options": {},
         "conditions": {
@@ -355,16 +362,16 @@
           ]
         }
       },
-      "id": "6baf23dc-442b-49d9-af40-c44369d6226a",
-      "name": "Previously Bounced?",
-      "type": "n8n-nodes-base.if",
-      "typeVersion": 2,
-      "position": [
-        820,
-        160
-      ]
+      "typeVersion": 2
     },
     {
+      "id": "a4c477a3-a3be-4e57-b3f2-9bd8ff42d5ae",
+      "name": "Bounced Response",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "position": [
+        1040,
+        260
+      ],
       "parameters": {
         "options": {
           "responseCode": 400
@@ -372,39 +379,39 @@
         "respondWith": "json",
         "responseBody": "={{ JSON.stringify({ok: false, msg: 'We tried to email you at that address before and it bounced back \\u2014 mind checking the spelling? Fix it and send the request again.'}) }}"
       },
-      "id": "a4c477a3-a3be-4e57-b3f2-9bd8ff42d5ae",
-      "name": "Bounced Response",
-      "type": "n8n-nodes-base.respondToWebhook",
-      "typeVersion": 1.1,
-      "position": [
-        1040,
-        260
-      ]
+      "typeVersion": 1.1
     },
     {
-      "parameters": {
-        "operation": "executeQuery",
-        "query": "DELETE FROM donors WHERE email = $1 AND status = 'pending';",
-        "options": {
-          "queryReplacement": "={{ $('Validate Input').first().json.email }}"
-        }
-      },
       "id": "9f311491-c551-4128-853a-9058fdcd6999",
       "name": "Delete Failed Request",
       "type": "n8n-nodes-base.postgres",
-      "typeVersion": 2.3,
       "position": [
         1160,
         -220
       ],
+      "parameters": {
+        "query": "DELETE FROM donors WHERE email = $1 AND status = 'pending';",
+        "options": {
+          "queryReplacement": "={{ $('Validate Input').first().json.email }}"
+        },
+        "operation": "executeQuery"
+      },
       "credentials": {
         "postgres": {
           "id": "yPSJ6t0yTl3JfbWz",
           "name": "Postgres"
         }
-      }
+      },
+      "typeVersion": 2.3
     },
     {
+      "id": "5a05a9cc-6aac-45d8-b7fa-cdc660a4cf54",
+      "name": "Send Failed Response",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "position": [
+        1360,
+        -220
+      ],
       "parameters": {
         "options": {
           "responseCode": 502
@@ -412,14 +419,78 @@
         "respondWith": "json",
         "responseBody": "={{ JSON.stringify({ok: false, msg: \"We couldn't send the confirmation email right now \\u2014 please try again in a minute.\"}) }}"
       },
-      "id": "5a05a9cc-6aac-45d8-b7fa-cdc660a4cf54",
-      "name": "Send Failed Response",
-      "type": "n8n-nodes-base.respondToWebhook",
-      "typeVersion": 1.1,
+      "typeVersion": 1.1
+    },
+    {
+      "id": "289d9e3b-f8f3-418a-825f-7d1ab25a5399",
+      "name": "Verify Turnstile",
+      "type": "n8n-nodes-base.httpRequest",
       "position": [
-        1360,
-        -220
-      ]
+        672,
+        192
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "https://challenges.cloudflare.com/turnstile/v0/siteverify",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ secret: 'REDACTED-TURNSTILE-SECRET', response: (($('Webhook').first().json.body || {})['cf-turnstile-response']) || '' }) }}",
+        "options": {
+          "timeout": 5000
+        }
+      },
+      "typeVersion": 4.2,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "ad1809a2-7e71-41ee-810f-9168c90a3e5f",
+      "name": "Turnstile OK?",
+      "type": "n8n-nodes-base.if",
+      "position": [
+        896,
+        192
+      ],
+      "parameters": {
+        "options": {},
+        "conditions": {
+          "options": {
+            "version": 1,
+            "leftValue": "",
+            "caseSensitive": true,
+            "typeValidation": "strict"
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "488f1f0e-8caa-47b0-a23f-81cd7ebd3e59",
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              },
+              "leftValue": "={{ $json.success === true }}",
+              "rightValue": true
+            }
+          ]
+        }
+      },
+      "typeVersion": 2
+    },
+    {
+      "id": "bc7bcfdf-f91a-4df3-9734-4c807aba95c5",
+      "name": "Human Check Failed",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "position": [
+        1120,
+        320
+      ],
+      "parameters": {
+        "options": {
+          "responseCode": 400
+        },
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ok: false, msg: 'Human check failed \\u2014 refresh the page and try again.'}) }}"
+      },
+      "typeVersion": 1.1
     }
   ],
   "pinData": {},
@@ -468,7 +539,7 @@
       "main": [
         [
           {
-            "node": "MX Lookup",
+            "node": "Verify Turnstile",
             "type": "main",
             "index": 0
           }
@@ -601,6 +672,35 @@
           }
         ]
       ]
+    },
+    "Verify Turnstile": {
+      "main": [
+        [
+          {
+            "node": "Turnstile OK?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Turnstile OK?": {
+      "main": [
+        [
+          {
+            "node": "MX Lookup",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Human Check Failed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
     }
   },
   "active": true,
@@ -612,7 +712,7 @@
     "errorWorkflow": "gLkoZII7mE0R3CBY",
     "callerPolicy": "workflowsFromSameOwner"
   },
-  "versionId": "0c7fa309-7510-4569-acd4-ed47fe4f2c73",
+  "versionId": "0c25b2be-5020-4f46-a38e-a953ef9aa9ee",
   "meta": {
     "templateCredsSetupCompleted": true,
     "instanceId": "fbcbb570d3c4d02836cf7b18fe1c11743532a362cdeb07b67a4d9dc4b22c3cf9"
