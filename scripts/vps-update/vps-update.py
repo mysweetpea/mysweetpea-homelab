@@ -17,6 +17,7 @@ Usage:  vps-update.py [--check] [--force]
         --check  report what would happen, change nothing, no heartbeat
         --force  run the weekly lane regardless of weekday
 """
+import fcntl
 import json
 import os
 import re
@@ -24,6 +25,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.parse
 import urllib.request
@@ -49,6 +51,7 @@ GOTIFY_KEY = "/opt/vps-update/gotify.key"
 KUMA_PUSH = "/opt/vps-update/kuma_push.url"
 UA = "Mozilla/5.0 (X11; Linux x86_64) vps-update/1.0"  # Cloudflare challenges python-urllib's default UA
 SNAP_KEEP = 2
+LOCK_FILE = "/run/vps-update.lock"
 
 
 def log(msg):
@@ -60,11 +63,74 @@ def sh(cmd, cwd=None, timeout=600):
     return p.returncode, ((p.stdout or "") + (p.stderr or "")).strip()
 
 
+def sh_argv(argv, cwd=None, timeout=600):
+    p = subprocess.run(argv, shell=False, cwd=cwd, capture_output=True, text=True, timeout=timeout)
+    return p.returncode, ((p.stdout or "") + (p.stderr or "")).strip()
+
+
 def readf(path):
     try:
-        return open(path).read().strip()
+        with open(path, "r", encoding="utf-8") as fh:
+            return fh.read().strip()
     except FileNotFoundError:
         return ""
+
+
+def atomic_write_bytes(path, data, mode=None, uid=None, gid=None):
+    d = os.path.dirname(path) or "."
+    fd, tmp = tempfile.mkstemp(dir=d, prefix=".tmp-")
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        if mode is not None:
+            os.chmod(tmp, mode)
+        if uid is not None and gid is not None:
+            os.chown(tmp, uid, gid)
+        os.replace(tmp, path)
+    except Exception:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        raise
+
+
+def stable_vtuple(tag):
+    m = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)", tag or "")
+    return tuple(int(x) for x in m.groups()) if m else None
+
+
+def backup_sqlite(db_path, snap_path):
+    if not os.path.exists(db_path):
+        raise FileNotFoundError(f"sqlite DB missing: {db_path}")
+    st = os.stat(db_path)
+    tmp = snap_path + ".tmp"
+    src = dst = None
+    try:
+        src = sqlite3.connect(db_path, timeout=30)
+        dst = sqlite3.connect(tmp)
+        src.backup(dst)
+    finally:
+        if dst is not None:
+            dst.close()
+        if src is not None:
+            src.close()
+    os.chmod(tmp, st.st_mode & 0o777)
+    os.chown(tmp, st.st_uid, st.st_gid)
+    os.replace(tmp, snap_path)
+
+
+def restore_sqlite(snap_path, db_path):
+    if not os.path.exists(snap_path):
+        raise FileNotFoundError(f"sqlite snapshot missing: {snap_path}")
+    st = os.stat(db_path) if os.path.exists(db_path) else os.stat(snap_path)
+    for suf in ("-wal", "-shm"):
+        fp = db_path + suf
+        if os.path.exists(fp):
+            os.remove(fp)
+    with open(snap_path, "rb") as fh:
+        data = fh.read()
+    atomic_write_bytes(db_path, data, mode=st.st_mode & 0o777, uid=st.st_uid, gid=st.st_gid)
 
 
 def notify(title, message, prio=4):
@@ -87,23 +153,26 @@ def notify(title, message, prio=4):
     log(f"NOTIFY FAILED (all transports) {title}")
 
 
-def kuma_push(msg):
+def kuma_push(msg, status="up"):
     url = readf(KUMA_PUSH)
     if not url:
         return
     m = re.match(r"https://([^/]+)(/.*)", url)
     lan = f"http://192.168.20.210{m.group(2)}" if m else ""
-    full = lambda base: base + "?status=up&msg=" + urllib.parse.quote(msg[:220]) + "&ping="
-    for base, extra in ((url, {}), (lan, {"Host": m.group(1)} if m else {})):
+    sep = lambda base: "&" if "?" in base else "?"
+    full = lambda base: f"{base}{sep(base)}status={status}&msg={urllib.parse.quote(msg[:220])}&ping="
+    for label, base, extra in (("public", url, {}), ("lan", lan, {"Host": m.group(1)} if m else {})):
         if not base:
             continue
         try:
             req = urllib.request.Request(full(base), headers={"User-Agent": UA, **extra})
-            urllib.request.urlopen(req, timeout=15)
-            log("kuma push ok")
+            with urllib.request.urlopen(req, timeout=15):
+                pass
+            log(f"kuma push ok ({label}, {status})")
             return
         except Exception as e:
-            log(f"kuma push failed ({base}): {e}")
+            # Never log `base` (it carries the push token) or a raw exception string.
+            log(f"kuma push failed ({label}): {type(e).__name__}")
 
 
 def vtuple(tag):
@@ -140,8 +209,9 @@ def rotate_snapshots():
 
 # ---------------------------------------------------------------- lane A
 def lane_aiostreams():
-    txt = open(AIOS_COMPOSE).read()
-    m = re.search(re.escape(AIOS_IMAGE) + r":([\w.\-]+)", txt)
+    with open(AIOS_COMPOSE, "r", encoding="utf-8") as fh:
+        txt = fh.read()
+    m = re.search(r"^\s*image:\s*" + re.escape(AIOS_IMAGE) + r":([\w.\-]+)(?:\s+#.*)?\s*$", txt, re.M)
     if not m:
         return "AIOStreams: image pin not found in compose - skipped"
     cur = m.group(1)
@@ -149,7 +219,8 @@ def lane_aiostreams():
         latest = latest_release(AIOS_REPO)
     except Exception as e:
         return f"AIOStreams {cur}: release check failed ({e})"
-    if not (vtuple(latest) and vtuple(cur) and vtuple(latest) > vtuple(cur)):
+    lt, ct = stable_vtuple(latest), stable_vtuple(cur)
+    if not (lt and ct and lt > ct):
         return f"AIOStreams {cur} (latest {latest})"
     if CHECK:
         return f"AIOStreams {cur} -> {latest} (would update)"
@@ -157,38 +228,49 @@ def lane_aiostreams():
     log(f"updating AIOStreams {cur} -> {latest}")
     ts = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M")
     snap = f"{AIOS_DB}.pre-{latest}"
-    src = sqlite3.connect(AIOS_DB)
-    dst = sqlite3.connect(snap)
-    src.backup(dst)
-    dst.close()
-    src.close()
+    st_c = os.stat(AIOS_COMPOSE)
+    backup_sqlite(AIOS_DB, snap)
     shutil.copy2(AIOS_COMPOSE, f"{AIOS_COMPOSE}.bak-{ts}")
-    open(AIOS_COMPOSE, "w").write(txt.replace(f"{AIOS_IMAGE}:{cur}", f"{AIOS_IMAGE}:{latest}", 1))
-
-    rc, out = sh("docker compose pull aiostreams && docker compose up -d aiostreams", cwd=AIOS_DIR)
-    ok = rc == 0 and healthy("aiostreams")
-    if ok:
-        _, code = sh('curl -sf -o /dev/null -w "%{http_code}" --max-time 20 https://aiostreams.mysweetpea.cc/')
-        ok = code.strip() == "200"
+    atomic_write_bytes(
+        AIOS_COMPOSE,
+        txt.replace(f"{AIOS_IMAGE}:{cur}", f"{AIOS_IMAGE}:{latest}", 1).encode(),
+        mode=st_c.st_mode & 0o777, uid=st_c.st_uid, gid=st_c.st_gid,
+    )
+    ok = False
+    try:
+        rc, _ = sh_argv(["docker", "compose", "pull", "aiostreams"], cwd=AIOS_DIR)
+        if rc == 0:
+            rc, _ = sh_argv(["docker", "compose", "up", "-d", "aiostreams"], cwd=AIOS_DIR)
+        ok = rc == 0 and healthy("aiostreams")
+        if ok:
+            _, code = sh_argv(["curl", "-sf", "-o", "/dev/null", "-w", "%{http_code}",
+                               "--max-time", "20", "https://aiostreams.mysweetpea.cc/"])
+            ok = code.strip() == "200"
+    except Exception as e:
+        log(f"AIOStreams {latest} upgrade exception: {e}")
+        ok = False
     if ok:
         rotate_snapshots()
         # Old AIOStreams images pile up after each pull/up (6.1G by Dec 15) and
         # the root disk is 45G; drop the now-dangling previous image.
-        sh("docker image prune -f")
+        sh_argv(["docker", "image", "prune", "-f"])
         notify(f"VPS: AIOStreams {cur} -> {latest}",
                f"Updated, healthy, public 200. Rollback snapshot: {snap}", 4)
         return f"AIOStreams updated {cur} -> {latest}"
 
     log(f"{latest} failed its gate - rolling back to {cur}")
-    sh("docker compose stop aiostreams", cwd=AIOS_DIR)
-    open(AIOS_COMPOSE, "w").write(txt)
-    shutil.copy2(snap, AIOS_DB)
-    sh("docker compose up -d aiostreams", cwd=AIOS_DIR)
-    back = healthy("aiostreams")
+    stop_rc, stop_out = sh_argv(["docker", "compose", "stop", "aiostreams"], cwd=AIOS_DIR)
+    if stop_rc != 0:
+        raise RuntimeError(f"rollback aborted: stop failed ({stop_out})")
+    atomic_write_bytes(AIOS_COMPOSE, txt.encode(),
+                       mode=st_c.st_mode & 0o777, uid=st_c.st_uid, gid=st_c.st_gid)
+    restore_sqlite(snap, AIOS_DB)
+    up_rc, _ = sh_argv(["docker", "compose", "up", "-d", "aiostreams"], cwd=AIOS_DIR)
+    back = up_rc == 0 and healthy("aiostreams")
     notify(f"VPS: AIOStreams {latest} FAILED - rolled back to {cur}",
            f"Health gate failed on {latest}; compose + DB restored. Old version healthy: {back}. "
            f"Pin stays on {cur} until a later release passes.", 8)
-    return f"AIOStreams {latest} failed, rolled back to {cur}"
+    raise RuntimeError(f"AIOStreams {latest} failed, rolled back to {cur}")
 
 
 # ---------------------------------------------------------------- lane B
@@ -213,7 +295,7 @@ def llm_probe():
     except Exception:
         for line in readf(LLM_DIR + "/.env").splitlines():
             if line.startswith("LITELLM_MASTER_KEY="):
-                key = line.split("=", 1)[1]
+                key = line.split("=", 1)[1].strip().strip("\"'")
     if not key:
         log("llm probe: no key found")
         return False
@@ -250,8 +332,12 @@ def lane_llm():
     if not changed:
         return "llm-proxy: images already current"
     log("llm-proxy image change: " + ", ".join(changed))
-    sh("docker compose up -d", cwd=LLM_DIR)
-    ok = llm_healthy() and llm_probe()
+    try:
+        up_rc, up_out = sh_argv(["docker", "compose", "up", "-d"], cwd=LLM_DIR)
+        ok = up_rc == 0 and llm_healthy() and llm_probe()
+    except Exception as e:
+        log(f"llm-proxy upgrade exception: {e}")
+        ok = False
     if ok:
         sh("docker image prune -f")
         notify("VPS: llm-proxy images refreshed",
@@ -260,8 +346,8 @@ def lane_llm():
 
     log("llm-proxy update failed its gate - restoring previous images")
     for ref, ident in old.items():
-        sh(f"docker tag {ident} {ref}")
-    sh("docker compose up -d --force-recreate --pull never", cwd=LLM_DIR)
+        sh_argv(["docker", "tag", ident, ref])
+    sh_argv(["docker", "compose", "up", "-d", "--force-recreate", "--pull", "never"], cwd=LLM_DIR)
     back = llm_healthy() and llm_probe()
     notify("VPS: llm-proxy update FAILED - rolled back",
            "New image failed health/model probe; previous images restored (serving: " + str(back) + "). "
@@ -283,8 +369,14 @@ MOONFIN_STATE = "/opt/vps-update/moonfin-state.json"
 
 def lane_moonfin():
     try:
-        state = json.load(open(MOONFIN_STATE))
-    except Exception:
+        with open(MOONFIN_STATE, "r", encoding="utf-8") as fh:
+            state = json.load(fh)
+        if not isinstance(state, dict):
+            state = {}
+    except FileNotFoundError:
+        state = {}
+    except Exception as e:
+        log(f"moonfin state read failed: {e}")
         state = {}
     news, dirty = [], False
     for name, repo in MOONFIN_REPOS:
@@ -307,8 +399,7 @@ def lane_moonfin():
             dirty = True
     if dirty and not CHECK:
         os.makedirs(os.path.dirname(MOONFIN_STATE), exist_ok=True)
-        with open(MOONFIN_STATE, "w") as fh:
-            json.dump(state, fh)
+        atomic_write_bytes(MOONFIN_STATE, json.dumps(state, indent=1).encode())
     cur = ", ".join(f"{n} {state.get(r, '?')}" for n, r in MOONFIN_REPOS)
     return "Moonfin: " + ("; ".join(news) if news else "no new releases (" + cur + ")")
 
@@ -336,32 +427,57 @@ def refresh_logo_map():
         return "logo map: generator missing"
     if CHECK:
         return "logo map: check mode, not run"
-    before = {p: readf(p) for p in files}
-    rc, out = sh("/usr/bin/python3 %s" % gen, timeout=120)
+    before = {}
+    for p in files:
+        try:
+            with open(p, "rb") as fh:
+                before[p] = fh.read()
+        except FileNotFoundError:
+            before[p] = None
+    rc, out = sh_argv(["/usr/bin/python3", gen], timeout=120)
     if rc != 0:
-        return "logo map: generator failed: %s" % out[-200:]
-    if all(readf(p) == before[p] for p in files):
+        notify("VPS: logo-map generator failed", out[-200:], 6)
+        raise RuntimeError(f"logo map: generator failed: {out[-200:]}")
+    if all(((open(p, "rb").read() if os.path.exists(p) else None) == before[p]) for p in files):
         return "logo map: unchanged"
-    rc, out = sh("nginx -t && systemctl reload nginx", timeout=60)
+    rc, out = sh_argv(["nginx", "-t"], timeout=30)
+    if rc == 0:
+        rc, out = sh_argv(["systemctl", "reload", "nginx"], timeout=30)
     if rc != 0:
-        return "logo map: nginx reload failed: %s" % out[-200:]
+        for p, raw in before.items():
+            if raw is not None:
+                atomic_write_bytes(p, raw)
+            elif os.path.exists(p):
+                os.remove(p)
+        notify("VPS: logo-map nginx test/reload failed (reverted)", out[-200:], 8)
+        raise RuntimeError(f"logo map: nginx reload failed (reverted): {out[-200:]}")
     return "logo map: refreshed (nginx reloaded)"
 
 
 def main():
-    results = []
-    for name, fn in (("AIOStreams", lane_aiostreams), ("llm-proxy", lane_llm), ("moonfin", lane_moonfin), ("logo-map", refresh_logo_map), ("report", lane_report)):
+    os.makedirs(os.path.dirname(LOCK_FILE), exist_ok=True)
+    with open(LOCK_FILE, "w") as lock_fh:
         try:
-            r = fn()
-            log(f"{name}: {r}")
-            results.append(r)
-        except Exception as e:
-            log(f"{name}: CRASHED {e}")
-            results.append(f"{name} lane crashed: {e}")
-            if not CHECK:
-                notify(f"VPS: {name} lane crashed", str(e), 8)
-    if not CHECK:
-        kuma_push(" | ".join(results))
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            log("another vps-update instance is running; exiting")
+            return
+        results, had_err = [], False
+        for name, fn in (("AIOStreams", lane_aiostreams), ("llm-proxy", lane_llm),
+                         ("moonfin", lane_moonfin), ("logo-map", refresh_logo_map),
+                         ("report", lane_report)):
+            try:
+                r = fn()
+                log(f"{name}: {r}")
+                results.append(r)
+            except Exception as e:
+                had_err = True
+                log(f"{name}: FAILED/CRASHED {e}")
+                results.append(f"{name}: {e}")
+                if not CHECK:
+                    notify(f"VPS: {name} lane failed", str(e), 8)
+        if not CHECK:
+            kuma_push(" | ".join(results), status="down" if had_err else "up")
 
 
 if __name__ == "__main__":
