@@ -46,12 +46,16 @@ Endpoints (Stremio catalog protocol):
 
 ponytail: single-process ThreadingHTTPServer is plenty (<1 req/s from aios); no config knobs.
 """
+from collections import OrderedDict
 import difflib
 import json
+import os
 import re
 import sys
+import threading
 import time
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
+import urllib.error
 import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -62,6 +66,8 @@ TMDB = "https://api.themoviedb.org/3"
 TMDB_TIMEOUT = 4          # hard ceiling: on expiry return empty rather than hang aios search
 CACHE_TTL = 600           # per (kind, term); aios layers its own 6h cache above
 DEEP_TTL = 21600          # discover pages change slowly; 6h matches aios catalog cache
+_WINDOW_BUDGET = 12.0     # max wall seconds across sequential pages in one window call
+_MAX_TMDB_BYTES = 16 * 1024 * 1024
 LIMIT = 20
 # Stremio search results per intent catalog. TMDB pages are 20, so a 55-item
 # window spans 3 pages; the client grid shows one window per catalog.
@@ -365,7 +371,7 @@ for _base, _name, _mv, _ser in DISCOVER_TABLE:
 # --- dynamic catalogs (params computed per request) ---
 
 def _today():
-    return date.today().isoformat()
+    return datetime.now(timezone.utc).date().isoformat()
 
 
 def _new_releases_params(kind, today):
@@ -434,8 +440,10 @@ _GENRE_MAP = {          # word -> (movie genre, series genre | None)
     "music": ("10402", None),
 }
 for _g, (_m, _s) in _GENRE_MAP.items():
-    INTENTS[_g] = (_d(with_genres=_m, **{"vote_count.gte": "200"}) if _m else None,
-                   _d(with_genres=_s, **{"vote_count.gte": "100"}) if _s else None)
+    INTENTS.setdefault(
+        _g,
+        (_d(with_genres=_m, **{"vote_count.gte": "200"}) if _m else None,
+         _d(with_genres=_s, **{"vote_count.gte": "100"}) if _s else None))
 # series horror has no TMDB genre; keyword it
 INTENTS["horror"] = (_d(with_genres="27", **{"vote_count.gte": "200"}),
                      _d(with_keywords="315058", **{"vote_count.gte": "100"}))
@@ -621,43 +629,143 @@ def match_intent(term):
 # title searches get a word-pool rescue.
 _FUZZY_INTENT = 0.82
 _FUZZY_MIN = 0.5
+_STOPWORDS = {
+    "that", "this", "with", "from", "have", "your", "what", "when", "where",
+    "they", "them", "been", "were", "will", "over", "some", "more",
+}
 
 
 def fuzzy_intent(term):
     """Closest category for a misspelled one ('chines drama' -> cdrama)."""
     t = " ".join(term.lower().split())
-    if not t:
+    for sfx in _SUFFIXES:
+        if t.endswith(sfx):
+            t = t[:-len(sfx)].strip()
+            break
+    if len(t) < 5:
         return None
     hit = difflib.get_close_matches(t, PHRASE_MAP, n=1, cutoff=_FUZZY_INTENT)
     return PHRASE_MAP[hit[0]] if hit else None
 
-# ---------------------------------------------------------------------------
 # TMDB fetch layer
 # ---------------------------------------------------------------------------
 
-_cache = {}
-_pcache: dict = {}   # ponytail: unbounded, but keys are human-typed search terms
-_dcache = {}  # (kind, cache_key, page) -> (ts, metas)
+_cache = OrderedDict()
+_pcache = OrderedDict()       # (kind, norm_term, page) -> (ts, (metas, total_pages))
+_dcache = OrderedDict()       # (kind, cache_key, page) -> (ts, (metas, total_pages))
+_meta_cache = OrderedDict()   # (kind, tmdb_id) -> (ts, meta)
+_cache_lock = threading.Lock()
+_key_lock = threading.Lock()
+_key_state = {"sig": None, "val": ""}
+_KEY_REDACT_RE = re.compile(r"api_key=[^&\s'\"]+")
+
+
+def _redact(msg):
+    return _KEY_REDACT_RE.sub("api_key=REDACTED", str(msg))
+
+
+def _norm(term):
+    return " ".join((term or "").lower().split())
+
+
+def _cache_get(cache, key, ttl):
+    now = time.monotonic()
+    with _cache_lock:
+        hit = cache.get(key)
+        if hit and now - hit[0] < ttl:
+            cache.move_to_end(key)
+            return hit[1]
+    return None
+
+
+def _cache_put(cache, key, val, cap=4000):
+    now = time.monotonic()
+    with _cache_lock:
+        cache[key] = (now, val)
+        cache.move_to_end(key)
+        while len(cache) > cap:
+            cache.popitem(last=False)
 
 
 def _key():
-    with open(KEY_FILE) as f:
-        return f.read().strip()
+    try:
+        st = os.stat(KEY_FILE)
+        sig = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        with _key_lock:
+            if _key_state["val"]:
+                return _key_state["val"]
+        raise
+    with _key_lock:
+        if _key_state["sig"] != sig or not _key_state["val"]:
+            with open(KEY_FILE, "r", encoding="utf-8") as f:
+                val = f.read().strip()
+            if not val:
+                if _key_state["val"]:
+                    return _key_state["val"]
+                raise ValueError("empty TMDB key file")
+            _key_state["sig"] = sig
+            _key_state["val"] = val
+        return _key_state["val"]
+
+
+def _tmdb_get(path, params=None, timeout=TMDB_TIMEOUT, deadline=None):
+    """GET a JSON object from TMDB with capped read and one bounded 429 retry."""
+    q = dict(params or {})
+    q["api_key"] = _key()
+    url = f"{TMDB}{path}?{urllib.parse.urlencode(q)}"
+    for attempt in range(2):
+        t = timeout
+        if deadline is not None:
+            rem = deadline - time.monotonic()
+            if rem <= 0.2:
+                raise TimeoutError("TMDB request budget exhausted")
+            t = min(t, rem)
+        try:
+            with urllib.request.urlopen(url, timeout=t) as r:
+                raw = r.read(_MAX_TMDB_BYTES + 1)
+            if len(raw) > _MAX_TMDB_BYTES:
+                raise ValueError("TMDB response too large")
+            data = json.loads(raw.decode("utf-8", "replace"))
+            if not isinstance(data, dict):
+                raise ValueError("TMDB response is not a JSON object")
+            return data
+        except urllib.error.HTTPError as e:
+            if e.code == 429 and attempt == 0:
+                try:
+                    wait = float(e.headers.get("Retry-After") or 0.75)
+                except (TypeError, ValueError):
+                    wait = 0.75
+                try:
+                    e.close()
+                except Exception:
+                    pass
+                wait = max(0.25, min(wait, 2.0))
+                if deadline is not None and deadline - time.monotonic() <= wait + 0.2:
+                    raise
+                time.sleep(wait)
+                continue
+            raise
 
 
 def _metas(results, stype):
     """TMDB result list -> Stremio MetaPreview list (shared by search + discover)."""
     out = []
-    for m in (results or [])[:LIMIT]:
+    if not isinstance(results, list):
+        return out
+    for m in results[:LIMIT]:
+        if not isinstance(m, dict):
+            continue
         name = m.get("title") or m.get("name")
         if not m.get("id") or not name:
             continue
         item = {"id": f"tmdb:{m['id']}", "type": stype, "name": name}
-        if m.get("poster_path"):
+        if isinstance(m.get("poster_path"), str) and m["poster_path"]:
             item["poster"] = "https://image.tmdb.org/t/p/w500" + m["poster_path"]
-        if m.get("backdrop_path"):
+        if isinstance(m.get("backdrop_path"), str) and m["backdrop_path"]:
             item["background"] = "https://image.tmdb.org/t/p/w780" + m["backdrop_path"]
-        rel = (m.get("release_date") or m.get("first_air_date") or "")[:4]
+        rel_raw = m.get("release_date") or m.get("first_air_date") or ""
+        rel = rel_raw[:4] if isinstance(rel_raw, str) else ""
         if rel:
             item["releaseInfo"] = rel
         out.append(item)
@@ -669,11 +777,13 @@ def _fuzzy_title(kind, term):
     2-char-short prefix - tail typos like 'intersteller' only match as
     'interstell'), then rank by similarity to the full query ('sprited away'
     -> the 'away' pool contains Spirited Away)."""
-    ck = (kind, "fuzzy:" + term.lower(), 0)
-    hit = _cache.get(ck)
-    if hit and time.time() - hit[0] < CACHE_TTL:
-        return hit[1]
-    words = [w for w in re.findall(r"[a-z0-9]+", term.lower()) if len(w) >= 4]
+    norm = _norm(term)
+    ck = ("fuzzy", kind, norm)
+    hit = _cache_get(_cache, ck, CACHE_TTL)
+    if hit is not None:
+        return hit
+    words = [w for w in re.findall(r"[a-z0-9]+", norm)
+             if len(w) >= 4 and w not in _STOPWORDS]
     if not words:
         return []
     probes = []
@@ -681,31 +791,35 @@ def _fuzzy_title(kind, term):
         probes.append(w)
         if len(w) >= 6:
             probes.append(w[:-2])
+    probes = list(dict.fromkeys(probes))[:5]
     pool = {}
-    for p in probes[:5]:  # ponytail: 5 TMDB calls cap; only runs on zero-result quirks
+    ok_probes = 0
+    deadline = time.monotonic() + _WINDOW_BUDGET
+    for p in probes:  # ponytail: 5 TMDB calls cap; only runs on zero-result quirks
         try:
-            q = urllib.parse.urlencode({"query": p, "api_key": _key(),
-                                        "include_adult": "false", "page": 1})
-            with urllib.request.urlopen(f"{TMDB}/search/{kind}?{q}",
-                                        timeout=TMDB_TIMEOUT) as r:
-                for m in json.loads(r.read().decode()).get("results", []):
-                    if m.get("id"):
-                        pool[m["id"]] = m
+            data = _tmdb_get(f"/search/{kind}",
+                             {"query": p, "include_adult": "false", "page": 1},
+                             deadline=deadline)
+            ok_probes += 1
+            for m in data.get("results") or []:
+                if isinstance(m, dict) and m.get("id"):
+                    pool[m["id"]] = m
         except Exception:
             continue
+    if ok_probes == 0:
+        return None  # all probes failed: do NOT cache outage as empty
     if not pool:
         return []
-    query = " ".join(term.lower().split())
 
     def score(m):
         name = (m.get("title") or m.get("name") or "").lower()
-        return difflib.SequenceMatcher(None, query, name).ratio()
+        return difflib.SequenceMatcher(None, norm, name).ratio()
 
     ranked = sorted(pool.values(),
-                    key=lambda m: (score(m), m.get("popularity", 0)), reverse=True)
+                    key=lambda m: (score(m), m.get("popularity") or 0.0), reverse=True)
     hits = [m for m in ranked if score(m) >= _FUZZY_MIN]
     out = _metas(hits, "movie" if kind == "movie" else "series")
-    _cache[ck] = (time.time(), out)
+    _cache_put(_cache, ck, out, 4000)
     print(f"tmdb-search: fuzzy {kind} {term!r} -> {len(out)}", flush=True)
     return out
 
@@ -718,114 +832,105 @@ def metas_for(kind, term, skip=0):
         if params is None:
             return []  # intent recognised, nothing on this side (e.g. "thriller" series)
         if params == "__DYNAMIC__":
-            params = _new_releases_params(kind, _today())
-            out = discover_window(kind, params, f"intent:{intent}:{_today()}", skip)
+            today = _today()
+            params = _new_releases_params(kind, today)
+            out = discover_window(kind, params, f"intent:{intent}:{today}", skip)
         else:
             out = discover_window(kind, params, f"intent:{intent}", skip)
         if out is None:
             return None
         print(f"tmdb-search: intent {term!r} -> {intent} -> {len(out)}", flush=True)
         return out
-    ck = (kind, term.lower(), skip)
-    hit = _cache.get(ck)
-    if hit and time.time() - hit[0] < CACHE_TTL:
-        return hit[1]
+    ck = ("search", kind, _norm(term), skip)
+    hit = _cache_get(_cache, ck, CACHE_TTL)
+    if hit is not None:
+        return hit
     out = _search_window(kind, term, skip)
     if out is None:
         return None   # upstream failure: propagate, never cache as empty
     if not out and skip == 0:
-        # misspell rescue, cheapest first (live audit 2026-10-16: TMDB turns
-        # away "sprited away", "intersteller", "chines drama" with zero hits).
-        # NOTE: the empty strict result must NOT be cached before this ran -
-        # a cached [] short-circuits the rescue for the next CACHE_TTL.
         fi = fuzzy_intent(term)
         if fi:
             params = INTENTS.get(fi, (None, None))[0 if kind == "movie" else 1]
             if params:
                 if params == "__DYNAMIC__":
-                    params = _new_releases_params(kind, _today())
-                    fout = discover_window(kind, params, f"intent:{fi}:{_today()}", 0)
+                    today = _today()
+                    params = _new_releases_params(kind, today)
+                    fout = discover_window(kind, params, f"intent:{fi}:{today}", 0)
                 else:
                     fout = discover_window(kind, params, f"intent:{fi}", 0)
+                if fout is None:
+                    return None  # upstream failure during fuzzy intent: do not fall through or cache []
                 if fout:
                     print(f"tmdb-search: fuzzy-intent {term!r} -> {fi} -> {len(fout)}", flush=True)
                     out = fout
         if not out:
             out = _fuzzy_title(kind, term)
-    _trim(_cache, 4000)
-    _cache[ck] = (time.time(), out)
+            if out is None:
+                return None  # all fuzzy probes failed: do not cache []
+    _cache_put(_cache, ck, out, 4000)
     print(f"tmdb-search: {kind} {term!r} -> {len(out)}", flush=True)
     return out
 
 
-def _trim(cache, cap):
-    """Bound a TTL cache's growth (TTL only affects hits, not memory)."""
-    if len(cache) > cap:
-        for k in list(cache)[: cap // 4]:
-            cache.pop(k, None)
-
-
-def _search_page(kind, term, page):
-    """One TMDB title-search page (20 metas). None = fetch failed (not cached)."""
-    k = (kind, term.lower(), page)
-    hit = _pcache.get(k)
-    if hit and time.time() - hit[0] < CACHE_TTL:
-        return hit[1]
+def _search_page(kind, term, page, deadline=None):
+    """One TMDB title-search page -> (metas, total_pages) or None on failure."""
+    norm = _norm(term)
+    k = (kind, norm, page)
+    hit = _cache_get(_pcache, k, CACHE_TTL)
+    if hit is not None:
+        return hit
     try:
-        q = urllib.parse.urlencode(
-            {"query": term, "api_key": _key(), "include_adult": "false",
-             "page": page})
-        with urllib.request.urlopen(f"{TMDB}/search/{kind}?{q}",
-                                    timeout=TMDB_TIMEOUT) as r:
-            data = json.loads(r.read().decode())
+        data = _tmdb_get(f"/search/{kind}",
+                         {"query": term, "include_adult": "false", "page": page},
+                         deadline=deadline)
     except Exception as e:  # fail-soft: search must never hang on us
-        print(f"tmdb-search: {kind} {term!r} p{page} failed: {e}", flush=True)
+        print(f"tmdb-search: {kind} {term!r} p{page} failed: {_redact(e)}", flush=True)
         return None
     metas = _metas(data.get("results"), "movie" if kind == "movie" else "series")
-    _trim(_pcache, 4000)
-    _pcache[k] = (time.time(), metas)
-    return metas
+    tp = data.get("total_pages")
+    total_pages = tp if isinstance(tp, int) and tp >= 0 else 0
+    val = (metas, total_pages)
+    _cache_put(_pcache, k, val, 4000)
+    return val
 
 
 def _search_window(kind, term, skip, want=SEARCH_WINDOW):
-    """Absolute slice of TMDB title search: items[skip:skip+want].
-
-    Same index-based paging as discover_window so a 55-item first window and a
-    later skip=55 window never overlap or gap. ponytail: hard stop at want+off
-    pages, no total_results probing.
-    """
     if skip < 0:
         return []
     page, off = skip // LIMIT + 1, skip % LIMIT
+    deadline = time.monotonic() + _WINDOW_BUDGET
     out, p = [], page
     while len(out) < want + off and p <= 500:
-        chunk = _search_page(kind, term, p)
-        if chunk is None:
+        res = _search_page(kind, term, p, deadline=deadline)
+        if res is None:
             return None   # upstream failure: propagate, never cache as empty
+        chunk, total_pages = res
         if not chunk:
             break
         out += chunk
+        if total_pages and p >= total_pages:
+            break
         p += 1
     return out[off:off + want]
 
 
-def _discover_page(kind, params, cache_key, page):
+def _discover_page(kind, params, cache_key, page, deadline=None):
     k = (kind, cache_key, page)
-    hit = _dcache.get(k)
-    if hit and time.time() - hit[0] < DEEP_TTL:
-        return hit[1]
+    hit = _cache_get(_dcache, k, DEEP_TTL)
+    if hit is not None:
+        return hit
     try:
-        q = urllib.parse.urlencode({**params, "page": page, "api_key": _key()})
-        with urllib.request.urlopen(f"{TMDB}/discover/{kind}?{q}",
-                                    timeout=TMDB_TIMEOUT) as r:
-            data = json.loads(r.read().decode())
+        data = _tmdb_get(f"/discover/{kind}", {**params, "page": page}, deadline=deadline)
     except Exception as e:
-        print(f"tmdb-search: discover {cache_key} p{page} failed: {e}", flush=True)
+        print(f"tmdb-search: discover {cache_key} p{page} failed: {_redact(e)}", flush=True)
         return None  # not cached; recovery is immediate
     metas = _metas(data.get("results"), "movie" if kind == "movie" else "series")
-    _trim(_dcache, 4000)
-    _dcache[k] = (time.time(), metas)
-    return metas
+    tp = data.get("total_pages")
+    total_pages = tp if isinstance(tp, int) and tp >= 0 else 0
+    val = (metas, total_pages)
+    _cache_put(_dcache, k, val, 4000)
+    return val
 
 
 def discover_metas(kind, params, cache_key, skip):
@@ -834,121 +939,145 @@ def discover_metas(kind, params, cache_key, skip):
     off = skip % LIMIT
     if skip < 0 or page > 500:  # TMDB hard cap
         return []
-    first = _discover_page(kind, params, cache_key, page)
-    if first is None:
+    res = _discover_page(kind, params, cache_key, page)
+    if res is None:
         return None   # upstream failure: propagate, never cache as empty
+    first, total_pages = res
     out = first[off:off + LIMIT]
-    if off and len(out) < LIMIT:
+    if off and len(out) < LIMIT and (not total_pages or page < total_pages):
         nxt = _discover_page(kind, params, cache_key, page + 1)
         if nxt:
-            out = out + nxt[:LIMIT - len(out)]
+            out = out + nxt[0][:LIMIT - len(out)]
     return out
 
 
 def discover_window(kind, params, cache_key, skip, want=SEARCH_WINDOW):
-    """Absolute slice of a discover catalog for search: items[skip:skip+want].
-
-    Unlike discover_metas (20/page, catalog paging) this is index-based, so a
-    55-item first window and a later skip=55 window never overlap or gap.
-    """
     if skip < 0:
         return []
     page = skip // LIMIT + 1          # TMDB page holding item `skip`
     off = skip % LIMIT
+    deadline = time.monotonic() + _WINDOW_BUDGET
     out, p = [], page
     while len(out) < want + off and p <= 500:   # TMDB hard cap
-        chunk = _discover_page(kind, params, cache_key, p)
-        if chunk is None:
+        res = _discover_page(kind, params, cache_key, p, deadline=deadline)
+        if res is None:
             return None   # upstream failure: propagate, never cache as empty
+        chunk, total_pages = res
         if not chunk:
             break
         out += chunk
+        if total_pages and p >= total_pages:
+            break
         p += 1
     return out[off:off + want]
 
 
-def _parsed_skip(parts, u):
+_EXTRA_SPLIT_RE = re.compile(r"&(?=(?:search|skip|genre)=)")
+_ASCII_INT_RE = re.compile(r"-?[0-9]+")
+
+
+def _extra_pairs(parts, raw_parts=None):
+    """Split Stremio path-extra segments without breaking literal '&' inside values."""
+    src = list(raw_parts) if raw_parts is not None else list(parts)
+    if not src:
+        return []
+    if src[-1].endswith(".json"):
+        src[-1] = src[-1][:-5]
+    pairs = []
+    for seg in src:
+        for piece in _EXTRA_SPLIT_RE.split(seg):
+            if "=" in piece:
+                k, v = piece.split("=", 1)
+                if raw_parts is not None:
+                    v = urllib.parse.unquote(v)
+                pairs.append((k, v))
+    return pairs
+
+
+def _parsed_skip(parts, u, raw_parts=None):
     skip = 0
-    for seg in parts[3:]:
-        for piece in seg.split("&"):
-            if piece.startswith("skip="):
-                digits = "".join(c for c in piece[5:] if c.isdigit())
-                skip = int(digits) if digits else 0
-    qskip = (urllib.parse.parse_qs(u.query).get("skip") or [""])[0]
-    if qskip.lstrip("-").isdigit():
+    src_raw = raw_parts[3:] if raw_parts is not None else None
+    for k, v in _extra_pairs(parts[3:], src_raw):
+        if k == "skip":
+            skip = int(v) if _ASCII_INT_RE.fullmatch(v.strip()) else 0
+    qskip = (urllib.parse.parse_qs(u.query).get("skip") or [""])[0].strip()
+    if _ASCII_INT_RE.fullmatch(qskip):
         skip = int(qskip)
     return skip
 
 
-def _search_term(parts, u):
+def _search_term(parts, u, raw_parts=None):
     """Search term from the path segments / query. Segments arrive percent-
     decoded, so a term containing a literal '&' ("law & order") must be taken
     from its OWN segment whole - splitting it on '&' would truncate it."""
     term = (urllib.parse.parse_qs(u.query).get("search") or [""])[0]
-    for seg in parts:
-        if seg.startswith("search="):
-            term = seg[len("search="):]
+    for k, v in _extra_pairs(parts, raw_parts):
+        if k == "search":
+            term = v
             break
-        for piece in seg.split("&"):
-            if piece.startswith("search="):
-                term = piece[len("search="):]
-    if term.endswith(".json"):
-        term = term[:-5]
     return term.strip()
 
 
 # ---------------------------------------------------------------------------
-# Meta resource (v1.8.0): full Stremio meta for tmdb:<id>, built straight from
-# the TMDB API. Replaces the public tmdb.elfhosted.com addon, which started
-# 429-ing this VPS (~900 meta failures/day 2026-11-08). Episode video ids keep
-# the upstream `imdb:season:episode` form so existing watch-state keys and
-# minted item ids do NOT move when the provider changes.
+# Meta resource (v1.8.0)
 # ---------------------------------------------------------------------------
 META_TTL = 21600
-_meta_cache = {}
 
 
-def _tmdb(path, params=None):
-    q = dict(params or {})
-    q["api_key"] = _key()
-    url = f"{TMDB}{path}?{urllib.parse.urlencode(q)}"
-    with urllib.request.urlopen(url, timeout=TMDB_TIMEOUT) as r:
-        return json.loads(r.read().decode())
+def _tmdb(path, params=None, deadline=None):
+    return _tmdb_get(path, params, timeout=TMDB_TIMEOUT, deadline=deadline)
 
 
 def _base_meta(d, kind):
     """Shared TMDB -> Stremio field mapping for movies and series."""
     tid = d.get("id")
-    imdb = (d.get("external_ids") or {}).get("imdb_id")
-    year = (d.get("release_date") or d.get("first_air_date") or "")[:4]
+    ext = d.get("external_ids")
+    imdb = ext.get("imdb_id") if isinstance(ext, dict) else None
+    raw_rel = d.get("release_date") or d.get("first_air_date") or ""
+    year = raw_rel[:4] if isinstance(raw_rel, str) else ""
     if kind == "series":
-        last = (d.get("last_air_date") or "")[:4]
-        if d.get("status") in ("Ended", "Canceled"):
+        raw_last = d.get("last_air_date") or ""
+        last = raw_last[:4] if isinstance(raw_last, str) else ""
+        if not year:
+            release_info = ""
+        elif d.get("status") in ("Ended", "Canceled"):
             release_info = year + ("-" + last if last and last != year else "")
         else:
             release_info = year + "-"
     else:
         release_info = year
-    genres = [g.get("name") for g in d.get("genres") or [] if g.get("name")]
+    genres = [g.get("name") for g in (d.get("genres") or [])
+              if isinstance(g, dict) and g.get("name")]
     runtime = d.get("runtime")
     if not runtime:
         erts = d.get("episode_run_time") or []
-        runtime = erts[0] if erts else None
-    credits = d.get("credits") or {}
+        runtime = erts[0] if isinstance(erts, list) and erts else None
+    if not runtime and isinstance(d.get("last_episode_to_air"), dict):
+        runtime = d["last_episode_to_air"].get("runtime")
+    credits = d.get("credits") if isinstance(d.get("credits"), dict) else {}
     cast = [{"name": c.get("name"), "character": c.get("character"),
              "profile": ("https://image.tmdb.org/t/p/w185" + c["profile_path"])
-             if c.get("profile_path") else None}
-            for c in (credits.get("cast") or [])[:12]]
-    writers = [c.get("name") for c in (d.get("created_by") or []) if c.get("name")]
+             if isinstance(c.get("profile_path"), str) and c["profile_path"] else None}
+            for c in (credits.get("cast") or [])[:12] if isinstance(c, dict)]
+    writers = [c.get("name") for c in (d.get("created_by") or [])
+               if isinstance(c, dict) and c.get("name")]
     directors = []
     if not writers:
         writers = [c.get("name") for c in (credits.get("crew") or [])
-                   if c.get("job") in ("Screenplay", "Writer")][:4]
+                   if isinstance(c, dict) and c.get("job") in ("Screenplay", "Writer")][:4]
     if kind == "movie":
         directors = [c.get("name") for c in (credits.get("crew") or [])
-                     if c.get("job") == "Director"][:2]
+                     if isinstance(c, dict) and c.get("job") == "Director"][:2]
     writers = list(dict.fromkeys(writers))  # dedupe, keep order
-    rating = d.get("vote_average")
+    try:
+        raw_r = d.get("vote_average")
+        rating = float(raw_r) if raw_r not in (None, "", False) else 0.0
+    except (TypeError, ValueError):
+        rating = 0.0
+    countries = d.get("origin_country") if isinstance(d.get("origin_country"), list) else []
+    if not countries and isinstance(d.get("production_countries"), list):
+        countries = [c.get("iso_3166_1") for c in d["production_countries"]
+                     if isinstance(c, dict) and c.get("iso_3166_1")]
     meta = {
         "id": f"tmdb:{tid}", "type": kind,
         "name": d.get("title") or d.get("name") or "",
@@ -961,35 +1090,38 @@ def _base_meta(d, kind):
         "status": d.get("status"),
         "writer": writers or None,
         "director": directors or None,
-        "country": ", ".join(d.get("origin_country") or []) or None,
+        "country": ", ".join(str(c) for c in countries if c) or None,
         "app_extras": {"cast": cast},
     }
     if imdb:
         meta["imdb_id"] = imdb
         meta["links"] = [{"name": meta["imdbRating"] or "IMDb", "category": "imdb",
                           "url": f"https://imdb.com/title/{imdb}"}]
-    if d.get("poster_path"):
+    if isinstance(d.get("poster_path"), str) and d["poster_path"]:
         meta["poster"] = "https://image.tmdb.org/t/p/w500" + d["poster_path"]
-    if d.get("backdrop_path"):
+    if isinstance(d.get("backdrop_path"), str) and d["backdrop_path"]:
         meta["background"] = "https://image.tmdb.org/t/p/original" + d["backdrop_path"]
-    logos = (d.get("images") or {}).get("logos") or []
+    images = d.get("images")
+    logos = [l for l in ((images.get("logos") if isinstance(images, dict) else None) or [])
+             if isinstance(l, dict) and isinstance(l.get("file_path"), str) and l["file_path"]]
     if logos:
         pick = next((l for l in logos if l.get("iso_639_1") == "en"), logos[0])
-        if pick.get("file_path"):
-            meta["logo"] = "https://image.tmdb.org/t/p/w500" + pick["file_path"]
-    trailers = [v for v in (d.get("videos") or {}).get("results", [])
-                if v.get("type") == "Trailer" and v.get("site") == "YouTube"]
+        meta["logo"] = "https://image.tmdb.org/t/p/w500" + pick["file_path"]
+    videos = d.get("videos")
+    trailers = [v for v in ((videos.get("results") if isinstance(videos, dict) else None) or [])
+                if isinstance(v, dict) and v.get("type") == "Trailer"
+                and v.get("site") == "YouTube" and isinstance(v.get("key"), str) and v["key"]]
     if trailers:
         meta["trailers"] = [{"source": v["key"], "type": "Trailer"} for v in trailers[:3]]
     return meta, imdb
 
-
 def _movie_meta(d):
     meta, _imdb = _base_meta(d, "movie")
-    for rd in (d.get("release_dates") or {}).get("results", []):
-        if rd.get("iso_3166_1") == "US":
-            cert = next((x.get("certification") for x in rd.get("release_dates", [])
-                         if x.get("certification")), None)
+    rel = d.get("release_dates")
+    for rd in (rel.get("results") if isinstance(rel, dict) else None) or []:
+        if isinstance(rd, dict) and rd.get("iso_3166_1") == "US":
+            cert = next((x.get("certification") for x in (rd.get("release_dates") if isinstance(rd.get("release_dates"), list) else [])
+                         if isinstance(x, dict) and x.get("certification")), None)
             if cert:
                 meta["ageRating"] = cert
             break
@@ -1000,7 +1132,12 @@ def _episodes_from(d, imdb_id, total_seasons):
     """season/N documents -> Stremio video list, upstream id format preserved."""
     videos = []
     for n in range(0, total_seasons + 1):
-        for ep in (d.get(f"season/{n}") or {}).get("episodes") or []:
+        sdoc = d.get(f"season/{n}")
+        if not isinstance(sdoc, dict):
+            continue
+        for ep in sdoc.get("episodes") or []:
+            if not isinstance(ep, dict):
+                continue
             sn = ep.get("season_number", n)
             en = ep.get("episode_number")
             if en is None:
@@ -1012,9 +1149,9 @@ def _episodes_from(d, imdb_id, total_seasons):
                 "overview": ep.get("overview") or "",
                 "description": ep.get("overview") or "",
             }
-            if ep.get("still_path"):
+            if isinstance(ep.get("still_path"), str) and ep["still_path"]:
                 vid["thumbnail"] = "https://image.tmdb.org/t/p/w500" + ep["still_path"]
-            if ep.get("air_date"):
+            if isinstance(ep.get("air_date"), str) and len(ep["air_date"]) == 10:
                 vid["released"] = ep["air_date"] + "T00:00:00.000Z"
             if ep.get("runtime"):
                 vid["runtime"] = f"{ep['runtime']}min"
@@ -1023,15 +1160,22 @@ def _episodes_from(d, imdb_id, total_seasons):
 
 
 def _series_meta(tmdb_id):
-    # TMDB caps append_to_response at 20 resources: base fields + 16 seasons
-    # per call, then the remaining seasons in 16-season chunks.
+    # TMDB caps append_to_response at 20 resources: 5 base fields + 15 seasons
+    # on the first call, then remaining seasons in 15-season chunks.
+    deadline = time.monotonic() + _WINDOW_BUDGET
+
     def call(appends):
-        return _tmdb(f"/tv/{tmdb_id}", {"append_to_response": ",".join(appends)})
+        return _tmdb(f"/tv/{tmdb_id}", {"append_to_response": ",".join(appends)}, deadline=deadline)
+
     base = ["external_ids", "credits", "videos", "content_ratings", "images"]
     d = call(base + [f"season/{n}" for n in range(0, 15)])
-    total = d.get("number_of_seasons") or 0
+    raw_total = d.get("number_of_seasons")
+    total = min(max(raw_total, 0), 100) if isinstance(raw_total, int) and not isinstance(raw_total, bool) else 0
     for start in range(15, total + 1, 15):
-        more = call([f"season/{n}" for n in range(start, min(start + 15, total + 1))])
+        try:
+            more = call([f"season/{n}" for n in range(start, min(start + 15, total + 1))])
+        except Exception as e:
+            raise RuntimeError(f"season chunk {start} failed: {_redact(e)}") from e
         for k, v in more.items():
             if k.startswith("season/"):
                 d[k] = v
@@ -1039,23 +1183,23 @@ def _series_meta(tmdb_id):
     videos = _episodes_from(d, imdb or f"tmdb:{tmdb_id}", total)
     if videos:
         meta["videos"] = videos
-    for cr in (d.get("content_ratings") or {}).get("results", []):
-        if cr.get("iso_3166_1") == "US" and cr.get("rating"):
+    ratings = d.get("content_ratings")
+    for cr in (ratings.get("results") if isinstance(ratings, dict) else None) or []:
+        if isinstance(cr, dict) and cr.get("iso_3166_1") == "US" and cr.get("rating"):
             meta["ageRating"] = cr["rating"]
             break
     return meta
 
 
-def _meta_for(kind, tmdb_id):
-    # Episode-style ids (tmdb:456:20:1) resolve to their series; canonicalize to
-    # the base numeric id so the cache key and TMDB path never fragment.
+def _meta_result(kind, tmdb_id):
+    """-> (meta | None, http_status). Distinguishes 404 from upstream 503."""
     tmdb_id = str(tmdb_id).split(":")[0]
-    if not tmdb_id.isdigit():
-        return None
+    if not (tmdb_id and tmdb_id.isascii() and tmdb_id.isdigit() and int(tmdb_id) > 0):
+        return None, 404
     ck = (kind, tmdb_id)
-    hit = _meta_cache.get(ck)
-    if hit and time.time() - hit[0] < META_TTL:
-        return hit[1]
+    hit = _cache_get(_meta_cache, ck, META_TTL)
+    if hit is not None:
+        return hit, 200
     try:
         if kind == "movie":
             d = _tmdb(f"/movie/{tmdb_id}",
@@ -1063,78 +1207,117 @@ def _meta_for(kind, tmdb_id):
             meta = _movie_meta(d)
         else:
             meta = _series_meta(tmdb_id)
+    except urllib.error.HTTPError as e:
+        code = 404 if e.code == 404 else 503
+        print(f"tmdb-search: meta {kind} {tmdb_id} HTTP {e.code}", flush=True)
+        try:
+            e.close()
+        except Exception:
+            pass
+        return None, code
     except Exception as e:
-        print(f"tmdb-search: meta {kind} {tmdb_id} failed: {e}", flush=True)
-        return None   # not cached: the next caller retries immediately
+        print(f"tmdb-search: meta {kind} {tmdb_id} failed: {_redact(e)}", flush=True)
+        return None, 503   # not cached: the next caller retries immediately
     if meta:
-        if len(_meta_cache) > 4000:  # ponytail: simple insertion-order trim
-            for k in list(_meta_cache)[:1000]:
-                _meta_cache.pop(k, None)
-        _meta_cache[ck] = (time.time(), meta)
+        _cache_put(_meta_cache, ck, meta, 4000)
+        return meta, 200
+    return None, 404
+
+
+def _meta_for(kind, tmdb_id):
+    meta, _ = _meta_result(kind, tmdb_id)
     return meta
 
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    timeout = 30
 
-    def _send(self, obj, code=200):
-        body = json.dumps(obj).encode()
-        self.send_response(code)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+    def _send(self, obj, code=200, head_only=False):
+        body = json.dumps(obj).encode("utf-8")
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            if code >= 400:
+                self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            if not head_only:
+                self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
-    def _metas_response(self, metas):
+    def _metas_response(self, metas, head_only=False):
         if metas is None:
             # Upstream failure: 503 with NO cacheMaxAge (never cache an outage
             # as an empty catalog). 200/[] is reserved for genuine empty results.
-            return self._send({"err": "upstream failure"}, code=503)
-        return self._send({"metas": metas, "cacheMaxAge": 3600})
+            return self._send({"err": "upstream failure"}, code=503, head_only=head_only)
+        return self._send({"metas": metas, "cacheMaxAge": 3600}, head_only=head_only)
+
+    def _handle(self, head_only=False):
+        try:
+            u = urllib.parse.urlparse(self.path)
+            raw_parts = u.path.strip("/").split("/")
+            parts = [urllib.parse.unquote(p) for p in raw_parts]
+            if parts == ["manifest.json"]:
+                return self._send(MANIFEST, head_only=head_only)
+            if len(parts) >= 3 and parts[0] == "meta":
+                stype = parts[1]
+                mid = parts[2]
+                if mid.endswith(".json"):
+                    mid = mid[:-5]
+                if stype in ("movie", "series") and mid.startswith("tmdb:"):
+                    meta, status = _meta_result(stype, mid[5:])
+                    if meta:
+                        return self._send({"meta": meta}, head_only=head_only)
+                    return self._send(
+                        {"err": "upstream failure" if status == 503 else "not found"},
+                        code=status, head_only=head_only)
+                return self._send({"err": "not found"}, code=404, head_only=head_only)
+            if len(parts) >= 3 and parts[0] == "catalog":
+                stype = parts[1]
+                kind = {"movie": "movie", "series": "tv"}.get(stype)
+                if kind:
+                    cid = parts[2]
+                    if cid.endswith(".json"):
+                        cid = cid[:-5]
+                    if cid == "search":
+                        term = _search_term(parts[3:], u, raw_parts=raw_parts[3:])
+                        if not term:
+                            return self._send({"metas": []}, head_only=head_only)
+                        return self._metas_response(
+                            metas_for(kind, term, _parsed_skip(parts, u, raw_parts=raw_parts)),
+                            head_only=head_only)
+                    skip = _parsed_skip(parts, u, raw_parts=raw_parts)
+                    if (stype, cid) in CATALOG_DEFS:
+                        provider_id, region = CATALOG_DEFS[(stype, cid)]
+                        params = {"with_watch_providers": str(provider_id), "watch_region": region,
+                                  "sort_by": "popularity.desc"}
+                        return self._metas_response(
+                            discover_metas(kind, params, f"svc:{provider_id}:{region}", skip),
+                            head_only=head_only)
+                    if cid in DYNAMIC_DEFS:
+                        today = _today()
+                        return self._metas_response(
+                            discover_metas(kind, DYNAMIC_DEFS[cid](today), f"dyn:{cid}:{today}", skip),
+                            head_only=head_only)
+                    if (stype, cid) in DISCOVER_DEFS:
+                        return self._metas_response(
+                            discover_metas(kind, DISCOVER_DEFS[(stype, cid)], f"cid:{cid}", skip),
+                            head_only=head_only)
+                return self._send({"metas": []}, head_only=head_only)  # unknown catalog type/id
+            if not parts or parts == [""]:
+                return self._send({"ok": True, "service": "tmdb-search"}, head_only=head_only)
+            self._send({"err": "not found"}, code=404, head_only=head_only)
+        except Exception as e:
+            print(f"tmdb-search: handler error: {_redact(e)}", flush=True)
+            self._send({"err": "internal error"}, code=500, head_only=head_only)
 
     def do_GET(self):
-        u = urllib.parse.urlparse(self.path)
-        parts = [urllib.parse.unquote(p) for p in u.path.strip("/").split("/")]
-        if parts == ["manifest.json"]:
-            return self._send(MANIFEST)
-        if len(parts) >= 3 and parts[0] == "meta":
-            stype = parts[1]
-            mid = parts[2]
-            if mid.endswith(".json"):
-                mid = mid[:-5]
-            if stype in ("movie", "series") and mid.startswith("tmdb:"):
-                meta = _meta_for(stype, mid[5:])
-                if meta:
-                    return self._send({"meta": meta})
-            return self._send({"err": "not found"}, code=404)
-        if len(parts) >= 3 and parts[0] == "catalog":
-            stype = parts[1]
-            kind = {"movie": "movie", "series": "tv"}.get(stype)
-            if kind:
-                cid = parts[2]
-                if cid.endswith(".json"):  # Stremio single-segment form: /catalog/movie/<id>.json
-                    cid = cid[:-5]
-                if cid == "search":
-                    term = _search_term(parts[3:], u)
-                    if not term:
-                        return self._send({"metas": []})
-                    return self._metas_response(metas_for(kind, term, _parsed_skip(parts, u)))
-                skip = _parsed_skip(parts, u)
-                if (stype, cid) in CATALOG_DEFS:
-                    provider_id, region = CATALOG_DEFS[(stype, cid)]
-                    params = {"with_watch_providers": str(provider_id), "watch_region": region,
-                              "sort_by": "popularity.desc"}
-                    return self._metas_response(discover_metas(kind, params, f"svc:{provider_id}:{region}", skip))
-                if cid in DYNAMIC_DEFS:
-                    today = _today()
-                    return self._metas_response(discover_metas(kind, DYNAMIC_DEFS[cid](today),
-                                       f"dyn:{cid}:{today}", skip))
-                if (stype, cid) in DISCOVER_DEFS:
-                    return self._metas_response(discover_metas(kind, DISCOVER_DEFS[(stype, cid)], f"cid:{cid}", skip))
-            return self._send({"metas": []})  # unknown catalog type/id
-        if not parts or parts == [""]:
-            return self._send({"ok": True, "service": "tmdb-search"})
-        self._send({"err": "not found"}, code=404)
+        self._handle(head_only=False)
+
+    def do_HEAD(self):
+        self._handle(head_only=True)
 
     def log_message(self, fmt, *args):  # quiet default logging; we print our own
         pass
@@ -1248,8 +1431,27 @@ def _selftest():
     print("selftest ok: %d catalogs (%d discover) + meta" % (len(MANIFEST["catalogs"]), len(DISCOVER_CATALOGS)))
 
 
+class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    _sem = threading.BoundedSemaphore(64)
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._sem.release()
+
+    def process_request(self, request, client_address):
+        self._sem.acquire()
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._sem.release()
+            raise
+
+
 if __name__ == "__main__":
     if "--selftest" in sys.argv:
         _selftest()
         sys.exit(0)
-    ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
+    _BoundedThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
