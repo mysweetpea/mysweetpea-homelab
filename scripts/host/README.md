@@ -13,9 +13,9 @@ ArgoCD or Helm. `docs/disaster-recovery.md` wires them into the rebuild sequence
 | `netbird-forward-setup.sh` | k3s-master: `/usr/local/bin/`, run once after NetBird connects | iptables ACCEPT/MASQUERADE for wt0 |
 | `fix-netbird-metallb.sh` | k3s-master: `/usr/local/sbin/` | earlier variant of the same DNAT fix, kept for reference |
 | `guard-lb-ips.sh` | k3s-master: `/root/`, cron `*/10 * * * *` | flushes MetalLB /32s that appear on ens18; reads `/root/.gotify-backup-token` |
+| `k3s-audit-policy.yaml` | k3s-master: `/etc/rancher/k3s/audit-policy.yaml` | API-server audit policy — logs mutations, secret/RBAC reads, exec/attach bodies; logs to `/var/lib/rancher/k3s/audit.log` (50 MB x 3, 7 days) |
 
-Also on k3s-master (2 lines, easy to recreate — `disable: [servicelb]`):
-`/etc/rancher/k3s/config.yaml`. Workers join with `K3S_URL=https://192.168.20.40:6443` + the server token.
+Also on k3s-master: `/etc/rancher/k3s/config.yaml` — `disable: [servicelb]` plus the five audit `kube-apiserver-arg` entries (`audit-log-path`, `audit-log-maxage=7`, `audit-log-maxsize=50`, `audit-log-maxbackup=3`, `audit-policy-file=/etc/rancher/k3s/audit-policy.yaml`). Workers join with `K3S_URL=https://192.168.20.40:6443` + the server token.
 
 The AppArmor profile (`scripts/apparmor/`) and the Longhorn NFS shutdown guard
 (`scripts/longhorn/`) have their own install scripts and are required on every node too.

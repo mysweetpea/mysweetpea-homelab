@@ -1,0 +1,74 @@
+apiVersion: audit.k8s.io/v1
+kind: Policy
+
+# MySweetPea k3s API audit policy.
+# Keeps: every mutation (who changed what), reads of secrets and RBAC, and
+# full bodies for interactive access (exec/attach/portforward).
+# Drops the controller noise (longhorn CRD churn, kubelet secret watches,
+# lease heartbeats, internal apiserver RBAC lookups, events) — the master
+# runs on a slow HDD and the log rotates at 50 MB x 3.
+
+omitStages:
+  - RequestReceived
+
+rules:
+  # Health checks, discovery and metrics are noise.
+  - level: None
+    nonResourceURLs:
+      - /healthz*
+      - /livez*
+      - /readyz*
+      - /version
+      - /metrics
+      - /openapi*
+
+  # Events are generated in bulk by controllers.
+  - level: None
+    resources:
+      - group: ""
+        resources: ["events"]
+
+  # Lease heartbeats (longhorn, controllers, kubelet).
+  - level: None
+    resources:
+      - group: "coordination.k8s.io"
+        resources: ["leases"]
+
+  # Longhorn CRD status churn (volumes/engines/replicas updated every second).
+  - level: None
+    resources:
+      - group: "longhorn.io"
+
+  # Internal apiserver RBAC cache lookups.
+  - level: None
+    users: ["system:apiserver"]
+
+  # Streaming secret watches (kubelet, controllers) — list/get still logged.
+  - level: None
+    verbs: ["watch"]
+    resources:
+      - group: ""
+        resources: ["secrets"]
+
+  # Interactive access: keep the bodies.
+  - level: RequestResponse
+    verbs: ["create"]
+    resources:
+      - group: ""
+        resources: ["pods/exec", "pods/attach", "pods/portforward"]
+
+  # Every mutation, by anyone: who / what / when (no bodies).
+  - level: Metadata
+    verbs: ["create", "update", "patch", "delete", "deletecollection"]
+
+  # Reads of secrets and RBAC objects: who looked (no bodies — a
+  # RequestResponse policy would copy secret values into the log).
+  - level: Metadata
+    resources:
+      - group: ""
+        resources: ["secrets"]
+      - group: "rbac.authorization.k8s.io"
+        resources: ["roles", "rolebindings", "clusterroles", "clusterrolebindings"]
+
+  # Everything else: drop (controller get/list traffic).
+  - level: None
