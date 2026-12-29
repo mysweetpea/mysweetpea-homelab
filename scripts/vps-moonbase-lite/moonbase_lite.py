@@ -810,47 +810,87 @@ def tmdb_key():
     """Server-side TMDB v3 key: /opt/moonbase-lite/tmdb.key (read per request so
     it can be dropped in without a restart), else config.json tmdb_key."""
     try:
-        with open(os.path.join(BASE, "tmdb.key"), "r") as fh:
-            return fh.read().strip()
+        with open(os.path.join(BASE, "tmdb.key"), "r", encoding="utf-8") as fh:
+            val = fh.read().strip()
+            if val:
+                return val
     except OSError:
-        return CFG.get("tmdb_key") or ""
+        pass
+    return CFG.get("tmdb_key") or ""
 
 
-_TMDB_NEXT_CACHE = {}
+_ASCII_DIGITS_RE = re.compile(r"^[0-9]+$")
+_CACHE_LOCK = threading.Lock()
+_TMDB_ERR_TTL = 60.0
+_TMDB_LOGO_MAX_BYTES = 2 * 1024 * 1024
+
+
+def _ttl_get(cache: OrderedDict, key):
+    now = time.monotonic()
+    with _CACHE_LOCK:
+        hit = cache.get(key)
+        if hit is not None:
+            exp, val = hit
+            if now < exp:
+                cache.move_to_end(key)
+                return True, val
+            cache.pop(key, None)
+    return False, None
+
+
+def _ttl_put(cache: OrderedDict, key, val, ttl: float, maxsize: int):
+    exp = time.monotonic() + ttl
+    with _CACHE_LOCK:
+        cache[key] = (exp, val)
+        cache.move_to_end(key)
+        while len(cache) > maxsize:
+            cache.popitem(last=False)
+
+
+_TMDB_NEXT_CACHE = OrderedDict()
 _TMDB_NEXT_TTL = 6 * 3600  # matches the Moonbase plugin's NextEpisode cache
 
 
 # ---- tmdb: user reviews + person external links (Moonfin 3.0) -------------
-_REV_CACHE = {}
-_PERSON_CACHE = {}
+_REV_CACHE = OrderedDict()
+_PERSON_CACHE = OrderedDict()
 
 
 def tmdb_reviews(tmdb_id, mtype, language, key):
     """TMDB user reviews, shaped exactly like Moonfin 3.0 parseTmdbReviews."""
-    ck = (mtype, tmdb_id, language)
-    hit = _REV_CACHE.get(ck)
-    if hit and time.time() - hit[0] < 21600:
-        return hit[1]
     kind = "tv" if mtype == "tv" else "movie"
+    ck = (kind, tmdb_id, str(language or ""))
+    ok, cached = _ttl_get(_REV_CACHE, ck)
+    if ok:
+        return cached
     url = ("https://api.themoviedb.org/3/%s/%d/reviews?api_key=%s&page=1"
-           % (kind, tmdb_id, key))
+           % (kind, int(tmdb_id), urllib.parse.quote(str(key), safe="")))
     if language:
-        url += "&language=" + urllib.parse.quote(language)
+        url += "&language=" + urllib.parse.quote(str(language), safe="")
     try:
         data = _http_get_json(url, {}, timeout=10)
+        if not isinstance(data, dict):
+            raise ValueError("unexpected TMDB reviews shape")
     except Exception as exc:
         return {"reviews": [], "error": str(exc)}
     out = []
-    for r in (data.get("results") or [])[:10]:
+    results = data.get("results") if isinstance(data.get("results"), list) else []
+    for r in results[:10]:
+        if not isinstance(r, dict):
+            continue
         content = r.get("content") or ""
         if not content:
             continue
-        det = r.get("author_details") or {}
+        det = r.get("author_details") if isinstance(r.get("author_details"), dict) else {}
         avatar = det.get("avatar_path")
         avatar_url = None
-        if avatar:
-            avatar_url = (avatar[1:] if avatar.startswith("/http")
-                          else "https://image.tmdb.org/t/p/w45" + avatar)
+        if isinstance(avatar, str) and avatar:
+            if avatar.startswith("/http"):
+                cand = avatar[1:]
+                if cand.startswith(("https://", "http://")):
+                    avatar_url = cand
+            elif avatar.startswith("/") and not avatar.startswith("//"):
+                avatar_url = "https://image.tmdb.org/t/p/w45" + avatar
         out.append({
             "author": r.get("author") or "",
             "rating": det.get("rating"),
@@ -860,22 +900,24 @@ def tmdb_reviews(tmdb_id, mtype, language, key):
             "url": r.get("url"),
         })
     doc = {"reviews": out}
-    _REV_CACHE[ck] = (time.time(), doc)
+    _ttl_put(_REV_CACHE, ck, doc, 21600, 1000)
     return doc
 
 
 def tmdb_person_links(tmdb_id, key):
     """Person homepage + socials, Moonfin 3.0 TmdbPersonAccounts shape."""
-    hit = _PERSON_CACHE.get(tmdb_id)
-    if hit and time.time() - hit[0] < 21600:
-        return hit[1]
+    ok, cached = _ttl_get(_PERSON_CACHE, tmdb_id)
+    if ok:
+        return cached
     url = ("https://api.themoviedb.org/3/person/%d?api_key=%s&append_to_response=external_ids"
-           % (tmdb_id, key))
+           % (int(tmdb_id), urllib.parse.quote(str(key), safe="")))
     try:
         d = _http_get_json(url, {}, timeout=10)
+        if not isinstance(d, dict):
+            raise ValueError("unexpected TMDB person shape")
     except Exception as exc:
         return {"error": str(exc)}
-    ext = d.get("external_ids") or {}
+    ext = d.get("external_ids") if isinstance(d.get("external_ids"), dict) else {}
     doc = {
         "imdbId": ext.get("imdb_id"),
         "homepage": d.get("homepage"),
@@ -886,48 +928,56 @@ def tmdb_person_links(tmdb_id, key):
         "youtube": ext.get("youtube_id"),
     }
     doc = {k: v for k, v in doc.items() if v}
-    _PERSON_CACHE[tmdb_id] = (time.time(), doc)
+    _ttl_put(_PERSON_CACHE, tmdb_id, doc, 21600, 1000)
     return doc
 
 
 def tmdb_next_episode(tmdb_id: str, key: str) -> dict:
-    hit = _TMDB_NEXT_CACHE.get(tmdb_id)
-    now = time.time()
-    if hit and now - hit[0] < _TMDB_NEXT_TTL:
-        return hit[1]
+    ok, cached = _ttl_get(_TMDB_NEXT_CACHE, tmdb_id)
+    if ok:
+        return cached
     url = ("https://api.themoviedb.org/3/tv/%s?api_key=%s"
            % (urllib.parse.quote(tmdb_id, safe=""), urllib.parse.quote(key, safe="")))
+    ttl = _TMDB_NEXT_TTL
     try:
         data = _http_get_json(url, {"User-Agent": "Moonfin/1.0"}, timeout=8)
-        nxt = data.get("next_episode_to_air") or None
-        if nxt:
+        if not isinstance(data, dict):
+            raise ValueError("unexpected TMDB tv shape")
+        nxt = data.get("next_episode_to_air")
+        if isinstance(nxt, dict):
             result = {"success": True, "airDate": nxt.get("air_date"),
                       "seasonNumber": nxt.get("season_number"),
                       "episodeNumber": nxt.get("episode_number"),
                       "name": nxt.get("name")}
         else:
             result = {"success": False, "error": "No upcoming episode"}
+    except urllib.error.HTTPError as exc:
+        result = {"success": False, "error": f"TMDB fetch failed: {exc}"}
+        ttl = 3600 if exc.code == 404 else _TMDB_ERR_TTL
     except Exception as exc:
         result = {"success": False, "error": f"TMDB fetch failed: {exc}"}
-    _TMDB_NEXT_CACHE[tmdb_id] = (now, result)
+        ttl = _TMDB_ERR_TTL
+    _ttl_put(_TMDB_NEXT_CACHE, tmdb_id, result, ttl, 1000)
     return result
 
 
-_TMDB_EP_CACHE = {}
+_TMDB_EP_CACHE = OrderedDict()
 _TMDB_EP_TTL = 6 * 3600  # same freshness class as NextEpisode
 
 
 def tmdb_episode_rating(tmdb_id: str, season: int, episode: int, key: str) -> dict:
     ck = "%s:%d:%d" % (tmdb_id, season, episode)
-    hit = _TMDB_EP_CACHE.get(ck)
-    now = time.time()
-    if hit and now - hit[0] < _TMDB_EP_TTL:
-        return hit[1]
+    ok, cached = _ttl_get(_TMDB_EP_CACHE, ck)
+    if ok:
+        return cached
     url = ("https://api.themoviedb.org/3/tv/%s/season/%d/episode/%d?api_key=%s"
            % (urllib.parse.quote(tmdb_id, safe=""), season, episode,
               urllib.parse.quote(key, safe="")))
+    ttl = _TMDB_EP_TTL
     try:
         data = _http_get_json(url, {"User-Agent": "Moonfin/1.0"}, timeout=8)
+        if not isinstance(data, dict):
+            raise ValueError("unexpected TMDB episode shape")
         result = {"success": True,
                   "voteAverage": data.get("vote_average"),
                   "voteCount": data.get("vote_count"),
@@ -936,29 +986,36 @@ def tmdb_episode_rating(tmdb_id: str, season: int, episode: int, key: str) -> di
                   "seasonNumber": data.get("season_number"),
                   "episodeNumber": data.get("episode_number"),
                   "stillPath": data.get("still_path")}
+    except urllib.error.HTTPError as exc:
+        result = {"success": False, "error": f"TMDB fetch failed: {exc}"}
+        ttl = 3600 if exc.code == 404 else _TMDB_ERR_TTL
     except Exception as exc:
         result = {"success": False, "error": f"TMDB fetch failed: {exc}"}
-    _TMDB_EP_CACHE[ck] = (now, result)
+        ttl = _TMDB_ERR_TTL
+    _ttl_put(_TMDB_EP_CACHE, ck, result, ttl, 2000)
     return result
 
 
-_TMDB_SEASON_CACHE = {}
+_TMDB_SEASON_CACHE = OrderedDict()
 
 
 def tmdb_season_ratings(tmdb_id: str, season: int, key: str) -> dict:
     """All episode scores of one season in one TMDB call (TV season screen)."""
     ck = "%s:%d" % (tmdb_id, season)
-    hit = _TMDB_SEASON_CACHE.get(ck)
-    now = time.time()
-    if hit and now - hit[0] < _TMDB_EP_TTL:
-        return hit[1]
+    ok, cached = _ttl_get(_TMDB_SEASON_CACHE, ck)
+    if ok:
+        return cached
     url = ("https://api.themoviedb.org/3/tv/%s/season/%d?api_key=%s"
            % (urllib.parse.quote(tmdb_id, safe=""), season,
               urllib.parse.quote(key, safe="")))
+    ttl = _TMDB_EP_TTL
     try:
         data = _http_get_json(url, {"User-Agent": "Moonfin/1.0"}, timeout=8)
+        if not isinstance(data, dict):
+            raise ValueError("unexpected TMDB season shape")
         eps = []
-        for ep in (data.get("episodes") or []):
+        ep_rows = data.get("episodes") if isinstance(data.get("episodes"), list) else []
+        for ep in ep_rows:
             if not isinstance(ep, dict) or ep.get("episode_number") is None:
                 continue
             eps.append({"episodeNumber": ep.get("episode_number"),
@@ -969,100 +1026,156 @@ def tmdb_season_ratings(tmdb_id: str, season: int, key: str) -> dict:
                         "stillPath": ep.get("still_path")})
         result = {"success": True, "seasonNumber": data.get("season_number"),
                   "name": data.get("name"), "episodes": eps}
+    except urllib.error.HTTPError as exc:
+        result = {"success": False, "error": f"TMDB fetch failed: {exc}"}
+        ttl = 3600 if exc.code == 404 else _TMDB_ERR_TTL
     except Exception as exc:
         result = {"success": False, "error": f"TMDB fetch failed: {exc}"}
-    _TMDB_SEASON_CACHE[ck] = (now, result)
+        ttl = _TMDB_ERR_TTL
+    _ttl_put(_TMDB_SEASON_CACHE, ck, result, ttl, 1000)
     return result
 
 
-_TMDB_CO_CACHE = {}
+_TMDB_CO_CACHE = OrderedDict()
 _TMDB_CO_TTL = 6 * 3600
-_TMDB_LOGO_CACHE = {}  # companyId -> (ts, bytes|None); logos are tiny
+_TMDB_LOGO_CACHE = OrderedDict()  # companyId -> (exp, bytes|None); logos are tiny
 # ponytail: in-memory logo cache; a restart just re-fetches once per company.
 
 
 def tmdb_production_companies(tmdb_id: str, mtype: str, key: str) -> dict:
+    if mtype not in ("movie", "tv"):
+        return {"success": False, "error": "invalid media type"}
     ck = "%s:%s" % (mtype, tmdb_id)
-    hit = _TMDB_CO_CACHE.get(ck)
-    now = time.time()
-    if hit and now - hit[0] < _TMDB_CO_TTL:
-        return hit[1]
+    ok, cached = _ttl_get(_TMDB_CO_CACHE, ck)
+    if ok:
+        return cached
     url = ("https://api.themoviedb.org/3/%s/%s?api_key=%s"
            % (mtype, urllib.parse.quote(tmdb_id, safe=""),
               urllib.parse.quote(key, safe="")))
+    ttl = _TMDB_CO_TTL
     try:
         data = _http_get_json(url, {"User-Agent": "Moonfin/1.0"}, timeout=8)
+        if not isinstance(data, dict):
+            raise ValueError("unexpected TMDB companies shape")
         companies = []
-        for c in (data.get("production_companies") or []):
-            if c.get("id") and (c.get("name") or "").strip():
+        for c in (data.get("production_companies") or [] if isinstance(data.get("production_companies"), list) else []):
+            if isinstance(c, dict) and c.get("id") and str(c.get("name") or "").strip():
                 companies.append({"id": c["id"], "name": c["name"],
                                   "hasLogo": bool(c.get("logo_path"))})
-        for n in (data.get("networks") or []):  # networks ride along (C# uses -id)
-            if n.get("id") and (n.get("name") or "").strip():
+        for n in (data.get("networks") or [] if isinstance(data.get("networks"), list) else []):
+            if isinstance(n, dict) and n.get("id") and str(n.get("name") or "").strip():
                 companies.append({"id": -n["id"], "name": n["name"],
                                   "hasLogo": bool(n.get("logo_path"))})
         result = {"success": True, "companies": companies}
+    except urllib.error.HTTPError as exc:
+        result = {"success": False, "error": f"TMDB fetch failed: {exc}"}
+        ttl = 3600 if exc.code == 404 else _TMDB_ERR_TTL
     except Exception as exc:
         result = {"success": False, "error": f"TMDB fetch failed: {exc}"}
-    _TMDB_CO_CACHE[ck] = (now, result)
+        ttl = _TMDB_ERR_TTL
+    _ttl_put(_TMDB_CO_CACHE, ck, result, ttl, 1000)
     return result
 
 
 def tmdb_studio_image(company_id: int, key: str):
     """-> PNG bytes or None. Resolves the logo via TMDB /images (stateless; the
     C# plugin instead carries logo_path from the title's detail response)."""
-    now = time.time()
-    hit = _TMDB_LOGO_CACHE.get(company_id)
-    if hit and now - hit[0] < (12 * 3600 if hit[1] else 3600):
-        return hit[1]
+    ok, cached = _ttl_get(_TMDB_LOGO_CACHE, company_id)
+    if ok:
+        return cached
     real = -company_id if company_id < 0 else company_id
     kind = "network" if company_id < 0 else "company"
     payload = None
+    ttl = 3600
     try:
         data = _http_get_json(
             "https://api.themoviedb.org/3/%s/%d/images?api_key=%s"
             % (kind, real, urllib.parse.quote(key, safe="")),
             {"User-Agent": "Moonfin/1.0"}, timeout=8)
-        logos = [l for l in (data.get("logos") or [])
-                 if str(l.get("file_path") or "").lower().endswith(".png")]
+        raw_logos = data.get("logos") if isinstance(data, dict) and isinstance(data.get("logos"), list) else []
+        logos = [l for l in raw_logos
+                 if isinstance(l, dict)
+                 and isinstance(l.get("file_path"), str)
+                 and l["file_path"].startswith("/")
+                 and not l["file_path"].startswith("//")
+                 and l["file_path"].lower().endswith(".png")]
         logos.sort(key=lambda l: l.get("iso_639_1") is not None)  # neutral first
         if logos:
             req = urllib.request.Request(
                 "https://image.tmdb.org/t/p/w500" + logos[0]["file_path"],
                 headers={"User-Agent": "Moonfin/1.0"})
             with urllib.request.urlopen(req, timeout=10) as resp:
-                body = resp.read()
-            if body:
+                body = resp.read(_TMDB_LOGO_MAX_BYTES + 1)
+            if body and len(body) <= _TMDB_LOGO_MAX_BYTES:
                 payload = body
-    except Exception as exc:
+                ttl = 12 * 3600
+    except urllib.error.HTTPError as exc:
+        if exc.code != 404:
+            ttl = _TMDB_ERR_TTL
         print(f"studio image fetch failed for {company_id}: {exc}", flush=True)
-    _TMDB_LOGO_CACHE[company_id] = (now, payload)
+    except Exception as exc:
+        ttl = _TMDB_ERR_TTL
+        print(f"studio image fetch failed for {company_id}: {exc}", flush=True)
+    _ttl_put(_TMDB_LOGO_CACHE, company_id, payload, ttl, 500)
     return payload
 
 
+_mdblist_lock = threading.Lock()
+_MDBLIST_MAX = 2000
+
+
+def _prune_mdblist_cache(cache: dict, now: float):
+    for k in [k for k, v in cache.items()
+              if not isinstance(v, dict)
+              or now - float(v.get("ts") or 0) >= (21600 if v.get("ok") else 1800)]:
+        cache.pop(k, None)
+    if len(cache) > _MDBLIST_MAX:
+        ordered = sorted(cache.items(), key=lambda kv: float(kv[1].get("ts") or 0))
+        for k, _ in ordered[:len(cache) - _MDBLIST_MAX]:
+            cache.pop(k, None)
+
+
 def mdblist_ratings(mtype: str, tmdb_id: str, api_key: str):
+    if mtype not in ("movie", "show", "tv"):
+        return [], "invalid media type"
     cache_path = os.path.join(DATA_DIR, "mdblist-cache.json")
-    cache = _read_json(cache_path, {})
     ck = f"{mtype}:{tmdb_id}"
-    hit = cache.get(ck)
-    if hit and time.time() - hit.get("ts", 0) < (21600 if hit.get("ok") else 1800):
-        return hit.get("ratings", []), None
+    now = time.time()
+    with _mdblist_lock:
+        cache = _read_json(cache_path, {})
+        if not isinstance(cache, dict):
+            cache = {}
+        hit = cache.get(ck)
+        if isinstance(hit, dict) and now - float(hit.get("ts") or 0) < (21600 if hit.get("ok") else 1800):
+            ratings = hit.get("ratings")
+            return (ratings if isinstance(ratings, list) else []), None
     url = ("https://api.mdblist.com/tmdb/%s/%s/?apikey=%s"
-           % (urllib.parse.quote(mtype), urllib.parse.quote(tmdb_id),
-              urllib.parse.quote(api_key)))
+           % (urllib.parse.quote(mtype, safe=""), urllib.parse.quote(str(tmdb_id), safe=""),
+              urllib.parse.quote(str(api_key), safe="")))
     try:
         data = _http_get_json(url, {"User-Agent": "Moonfin/1.0"}, timeout=15)
-        ratings = data.get("ratings") or []
-        cache[ck] = {"ts": time.time(), "ok": True, "ratings": ratings}
-        _write_json(cache_path, cache)
-        return ratings, None
+        if not isinstance(data, dict):
+            raise ValueError("unexpected mdblist response shape")
+        ratings = data.get("ratings")
+        if not isinstance(ratings, list):
+            ratings = []
+        entry = {"ts": time.time(), "ok": True, "ratings": ratings}
+        err = None
     except Exception as exc:
-        cache[ck] = {"ts": time.time(), "ok": False, "ratings": []}
+        ratings = []
+        entry = {"ts": time.time(), "ok": False, "ratings": []}
+        err = f"mdblist fetch failed: {exc}"
+    with _mdblist_lock:
+        cache = _read_json(cache_path, {})
+        if not isinstance(cache, dict):
+            cache = {}
+        cache[ck] = entry
+        _prune_mdblist_cache(cache, time.time())
         try:
-            _write_json(cache_path, cache)
+            _write_json(cache_path, cache, check_existing=False)
         except Exception:
             pass
-        return [], f"mdblist fetch failed: {exc}"
+    return ratings, err
 
 
 # --------------------------------------------------------------------------
@@ -1101,12 +1214,22 @@ AVATAR_PALETTE = [
 # ONLY; a TMDB discover fill (popular ja animation, votes>=250) backfills the
 # volume the gate removes. ponytail: ja-only; extend the rule to other
 # languages only if a non-anime seed class gets reported.
-_SIM_CACHE = {}      # item_id -> (ts, payload)
+_SIM_CACHE = OrderedDict()  # item_id -> (exp, payload)
 _SIM_TTL = 86400
 _SIM_MAX = 150
 _SIM_POOL = 300      # candidates collected before scoring (recs + similar)
 _SIM_MIN_VOTES = 30  # similar-tail filler below this many TMDB votes = junk farm
 _SIM_TMDB = "https://api.themoviedb.org/3"
+_SIM_DETAIL_BUDGET = 12.0
+
+
+def _safe_int_id(val):
+    if isinstance(val, bool) or val is None:
+        return 0
+    if isinstance(val, int):
+        return val if val > 0 else 0
+    s = str(val).strip()
+    return int(s) if _ASCII_DIGITS_RE.match(s) else 0
 
 
 def _mint_item_id(tmdb_id: int, mtype: str):
@@ -1118,20 +1241,26 @@ def _mint_item_id(tmdb_id: int, mtype: str):
 
 _TAG_KEY_PATH = "/opt/moonbase-lite/tag.key"
 _TAG_KEY = None
+_TAG_KEY_LOCK = threading.Lock()
 
 
 def _tag_signing_key():
     """aios SECRET_KEY (copied to tag.key at deploy; see README) used to sign image tags."""
     global _TAG_KEY
-    if _TAG_KEY is None:
+    with _TAG_KEY_LOCK:
+        if _TAG_KEY:
+            return _TAG_KEY
         try:
             with open(_TAG_KEY_PATH, "r", encoding="utf-8") as fh:
-                _TAG_KEY = fh.read().strip()
+                val = fh.read().strip()
         except OSError:
             # Do NOT cache the miss: tag.key is deployed after the service in a
             # rebuild, and caching "" made every poster tag-less until a restart.
             return ""
-    return _TAG_KEY
+        if not val:
+            return ""
+        _TAG_KEY = val
+        return val
 
 
 def image_tag(poster_path, size="w500"):
@@ -1142,12 +1271,13 @@ def image_tag(poster_path, size="w500"):
     path. Mirrors core/src/jellyfin/images.ts: body = code ('2' = tmdb) +
     b64url(rest); tag = HMAC-SHA256(secret, 'jellyfin-image:'+body)[:11] + body.
     """
-    if not poster_path or not _tag_signing_key():
+    key = _tag_signing_key()
+    if not poster_path or not key:
         return None
     rest = "%s%s" % (size, poster_path)
     body = "2" + base64.urlsafe_b64encode(rest.encode()).rstrip(b"=").decode()
     sig = base64.urlsafe_b64encode(
-        hmac.new(_tag_signing_key().encode(), ("jellyfin-image:" + body).encode(),
+        hmac.new(key.encode(), ("jellyfin-image:" + body).encode(),
                  hashlib.sha256).digest()).rstrip(b"=").decode()[:11]
     return sig + body
 
@@ -1156,15 +1286,23 @@ def _tmdb_results(mtype: str, tmdb_id: int, kind: str, page: int, key: str):
     url = "%s/%s/%d/%s?%s" % (_SIM_TMDB, mtype, tmdb_id, kind,
                               urllib.parse.urlencode({"page": page, "api_key": key}))
     try:
-        return _http_get_json(url, {}, timeout=8).get("results") or []
+        d = _http_get_json(url, {}, timeout=8)
+        res = d.get("results") if isinstance(d, dict) else None
+        return res if isinstance(res, list) else []
     except Exception:
         return []
 
 
 def _kw_ids(d):
-    kw = d.get("keywords") or {}
+    if not isinstance(d, dict):
+        return set()
+    kw = d.get("keywords")
+    if not isinstance(kw, dict):
+        return set()
     items = kw.get("keywords") or kw.get("results") or []  # TV uses 'results'
-    return {k.get("id") for k in items if k.get("id")}
+    if not isinstance(items, list):
+        return set()
+    return {k.get("id") for k in items if isinstance(k, dict) and k.get("id")}
 
 
 def _tmdb_seed_signals(mtype: str, tmdb_id: int, key: str):
@@ -1175,22 +1313,29 @@ def _tmdb_seed_signals(mtype: str, tmdb_id: int, key: str):
                            urllib.parse.urlencode({"api_key": key,
                                                    "append_to_response": "keywords"})),
                            {}, timeout=8)
+        if not isinstance(d, dict):
+            return set(), set(), set(), None, None
+        kws = _kw_ids(d)
+        cos_raw = d.get("production_companies")
+        cos = {c.get("id") for c in cos_raw if isinstance(c, dict) and c.get("id")} if isinstance(cos_raw, list) else set()
+        coll_obj = d.get("belongs_to_collection")
+        coll = coll_obj.get("id") if isinstance(coll_obj, dict) else None
+        genres_raw = d.get("genres")
+        genres = ({g["id"] for g in genres_raw
+                   if isinstance(g, dict) and isinstance(g.get("id"), int) and not isinstance(g.get("id"), bool)}
+                  if isinstance(genres_raw, list) else set())
+        return genres, kws, cos, coll, d.get("original_language")
     except Exception:
         return set(), set(), set(), None, None
-    kws = _kw_ids(d)
-    cos = {c.get("id") for c in d.get("production_companies") or [] if c.get("id")}
-    coll = (d.get("belongs_to_collection") or {}).get("id")
-    return ({int(g["id"]) for g in d.get("genres") or []}, kws, cos, coll,
-            d.get("original_language"))
 
 
 def similar_plus(auth_header: str, caller: dict, item_id: str):
     """-> (payload | None, err | None). None payload = caller falls back to stock."""
-    hit = _SIM_CACHE.get(item_id)
-    if hit and time.time() - hit[0] < _SIM_TTL:
-        return hit[1], None
+    ok, cached = _ttl_get(_SIM_CACHE, item_id)
+    if ok:
+        return cached, None
     key = tmdb_key()
-    uid = caller.get("id") or ""
+    uid = (caller.get("id") or "") if isinstance(caller, dict) else ""
     if not key or not uid:
         return None, ("no tmdb key" if not key else "no uid")
     base = CFG["aios_url"].rstrip("/") + "/jellyfin"
@@ -1206,6 +1351,8 @@ def similar_plus(auth_header: str, caller: dict, item_id: str):
         item = _item(item_id, "ProviderIds,SeriesId,Type")
     except Exception as exc:
         return None, "item fetch failed: %s" % exc
+    if not isinstance(item, dict):
+        return None, "unexpected item shape"
     itype = item.get("Type")
     mtype = None
     tmdb_id = None
@@ -1219,7 +1366,7 @@ def similar_plus(auth_header: str, caller: dict, item_id: str):
     elif itype in ("Series", "Movie"):
         mtype = "tv" if itype == "Series" else "movie"
         tmdb_id = (item.get("ProviderIds") or {}).get("Tmdb")
-    if not mtype or not tmdb_id or not str(tmdb_id).isdigit():
+    if not mtype or not _ASCII_DIGITS_RE.match(str(tmdb_id or "")):
         return None, "no tmdb id (%s)" % itype
     seed = int(tmdb_id)
     seed_genres, seed_kws, seed_cos, seed_coll, seed_lang = _tmdb_seed_signals(mtype, seed, key)
@@ -1228,14 +1375,20 @@ def similar_plus(auth_header: str, caller: dict, item_id: str):
     rows = []
     for kind in ("recommendations", "similar"):
         for page in (1, 2, 3, 4, 5, 6):
-            for m in _tmdb_results(mtype, seed, kind, page, key):
-                mid = m.get("id")
+            batch = _tmdb_results(mtype, seed, kind, page, key)
+            if not batch:
+                break
+            for m in batch:
+                if not isinstance(m, dict):
+                    continue
+                mid = _safe_int_id(m.get("id"))
                 if not mid or mid in seen or m.get("adult"):
                     continue
                 if kind == "similar":
                     # hard gate (see header comment): similar is keyword noise;
                     # keep only genre-tight fillers with real audience votes
-                    if len(set(m.get("genre_ids") or []) & seed_genres) < sim_min_ov \
+                    gids = m.get("genre_ids") if isinstance(m.get("genre_ids"), list) else []
+                    if len({g for g in gids if isinstance(g, int)} & seed_genres) < sim_min_ov \
                             or (m.get("vote_count") or 0) < _SIM_MIN_VOTES:
                         continue
                 seen.add(mid)
@@ -1264,15 +1417,22 @@ def similar_plus(auth_header: str, caller: dict, item_id: str):
                              "with_genres": "16", "sort_by": "popularity.desc",
                              "vote_count.gte": 250, "page": dpage})),
                         {}, timeout=8)
-                    for m in disc.get("results") or []:
+                    batch = disc.get("results") if isinstance(disc, dict) and isinstance(disc.get("results"), list) else []
+                    if not batch:
+                        break
+                    for m in batch:
                         if len(rows) >= _SIM_MAX:
                             break
-                        mid = m.get("id")
+                        if not isinstance(m, dict):
+                            continue
+                        mid = _safe_int_id(m.get("id"))
                         if not mid or mid in seen or m.get("adult") \
                                 or (m.get("vote_count") or 0) < 250:
                             continue
                         seen.add(mid)
                         rows.append(m)
+                    if dpage >= int(disc.get("total_pages") or 0):
+                        break
             except Exception:
                 pass
 
@@ -1293,16 +1453,23 @@ def similar_plus(auth_header: str, caller: dict, item_id: str):
                          "sort_by": "popularity.desc",
                          "vote_count.gte": 250, "page": dpage})),
                     {}, timeout=8)
-                for m in disc.get("results") or []:
+                batch = disc.get("results") if isinstance(disc, dict) and isinstance(disc.get("results"), list) else []
+                if not batch:
+                    break
+                for m in batch:
                     if len(rows) >= _SIM_MAX:
                         break
-                    mid = m.get("id")
+                    if not isinstance(m, dict):
+                        continue
+                    mid = _safe_int_id(m.get("id"))
                     if not mid or mid in seen or m.get("adult") \
                             or (m.get("vote_count") or 0) < 250:
                         continue
                     seen.add(mid)
                     m["_fill"] = True
                     rows.append(m)
+                if dpage >= int(disc.get("total_pages") or 0):
+                    break
         except Exception:
             pass
 
@@ -1313,18 +1480,25 @@ def similar_plus(auth_header: str, caller: dict, item_id: str):
         # never cache an outage as an empty 24h result.
         return None, "no candidates"
     if rows and (seed_kws or seed_cos or seed_genres):
+        deadline = time.monotonic() + _SIM_DETAIL_BUDGET
         def _cand_signals(r):
+            if time.monotonic() >= deadline:
+                return (r.get("id"), set(), set(), None)
             try:
                 d = _http_get_json(
-                    "%s/%s/%d?%s" % (_SIM_TMDB, mtype, int(r.get("id") or 0),
+                    "%s/%s/%d?%s" % (_SIM_TMDB, mtype, _safe_int_id(r.get("id")),
                                      urllib.parse.urlencode(
                                          {"api_key": key,
                                           "append_to_response": "keywords"})),
                     {}, timeout=8)
+                if not isinstance(d, dict):
+                    return (r.get("id"), set(), set(), None)
+                cos_raw = d.get("production_companies")
+                coll_obj = d.get("belongs_to_collection")
                 return (r.get("id"),
                         _kw_ids(d),
-                        {c.get("id") for c in d.get("production_companies") or [] if c.get("id")},
-                        (d.get("belongs_to_collection") or {}).get("id"))
+                        {c.get("id") for c in cos_raw if isinstance(c, dict) and c.get("id")} if isinstance(cos_raw, list) else set(),
+                        coll_obj.get("id") if isinstance(coll_obj, dict) else None)
             except Exception:
                 return (r.get("id"), set(), set(), None)
 
@@ -1347,7 +1521,8 @@ def similar_plus(auth_header: str, caller: dict, item_id: str):
     items = []
     for m in rows:
         name = m.get("title") or m.get("name")
-        minted = _mint_item_id(int(m.get("id") or 0), mtype)
+        tid = _safe_int_id(m.get("id"))
+        minted = _mint_item_id(tid, mtype)
         if not name or not minted:
             continue
         rel = str(m.get("release_date") or m.get("first_air_date") or "")
@@ -1362,7 +1537,7 @@ def similar_plus(auth_header: str, caller: dict, item_id: str):
                  "ProviderIds": {"Tmdb": str(m.get("id"))},
                  "UserData": {"Played": False, "PlayCount": 0,
                               "PlaybackPositionTicks": 0, "IsFavorite": False}}
-        if rel[:4].isdigit():
+        if len(rel) >= 4 and _ASCII_DIGITS_RE.match(rel[:4]):
             entry["ProductionYear"] = int(rel[:4])
         if m.get("overview"):
             entry["Overview"] = m["overview"]
@@ -1373,7 +1548,7 @@ def similar_plus(auth_header: str, caller: dict, item_id: str):
             pass
         items.append(entry)
     payload = {"Items": items, "TotalRecordCount": len(items), "StartIndex": 0}
-    _SIM_CACHE[item_id] = (time.time(), payload)
+    _ttl_put(_SIM_CACHE, item_id, payload, _SIM_TTL, 200)
     return payload, None
 
 
@@ -1393,15 +1568,29 @@ def _png_rgba(w: int, h: int, px: bytearray) -> bytes:
             + chunk(b"IEND", b""))
 
 
+_SAFE_AVATAR_SLUG_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_pins_lock = threading.Lock()
+
+
+def _safe_avatar_path(slug: str):
+    d = str(CFG.get("avatar_dir") or "")
+    if not d or not isinstance(slug, str) or not _SAFE_AVATAR_SLUG_RE.match(slug):
+        return None, None
+    real_d = os.path.realpath(d)
+    path = os.path.realpath(os.path.join(real_d, slug + ".png"))
+    if not path.startswith(real_d + os.sep):
+        return None, None
+    return real_d, path
+
+
 def make_avatar_png(slug: str, display: str) -> str | None:
     """Deterministic 5x5 identicon per member -> public URL, or None. Never raises."""
     try:
-        d = str(CFG.get("avatar_dir") or "")
         base = str(CFG.get("avatar_base") or "").rstrip("/")
-        if not d or not base:
+        d, path = _safe_avatar_path(slug)
+        if not path or not base:
             return None
         os.makedirs(d, exist_ok=True)
-        path = os.path.join(d, slug + ".png")
         if not os.path.exists(path):
             h = hashlib.sha256(("msp:" + (slug or display or "x")).encode()).digest()
             color = bytes(AVATAR_PALETTE[h[0] % len(AVATAR_PALETTE)]) + b"\xff"
@@ -1423,10 +1612,17 @@ def make_avatar_png(slug: str, display: str) -> str | None:
                                 j = rowbase + xx * 4
                                 img[j:j + 4] = color
             data = _png_rgba(size, size, img)
-            tmp = path + ".tmp"
-            with open(tmp, "wb") as fh:
-                fh.write(data)
-            os.replace(tmp, path)
+            tmp = "%s.%d.%d.%s.tmp" % (path, os.getpid(), threading.get_ident(), secrets.token_hex(4))
+            try:
+                with open(tmp, "xb") as fh:
+                    fh.write(data)
+                os.replace(tmp, path)
+            except Exception:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
         return base + "/" + slug + ".png"
     except Exception as exc:  # cosmetic; provisioning must never break on it
         print(f"avatar generation failed for {slug}: {exc}", flush=True)
@@ -1435,9 +1631,9 @@ def make_avatar_png(slug: str, display: str) -> str | None:
 
 def remove_avatar(slug: str) -> None:
     try:
-        d = str(CFG.get("avatar_dir") or "")
-        if d:
-            os.remove(os.path.join(d, slug + ".png"))
+        _d, path = _safe_avatar_path(slug)
+        if path:
+            os.remove(path)
     except OSError:
         pass
 
@@ -1445,15 +1641,49 @@ def remove_avatar(slug: str) -> None:
 # --------------------------------------------------------------------------
 # AIOStreams config API: personas
 # --------------------------------------------------------------------------
+def _write_secret_json(path: str, data, indent=None):
+    tmp = "%s.%d.%d.%s.tmp" % (path, os.getpid(), threading.get_ident(), secrets.token_hex(4))
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(tmp, flags, 0o600)
+    try:
+        try:
+            fh = os.fdopen(fd, "w", encoding="utf-8")
+        except Exception:
+            os.close(fd)
+            raise
+        with fh:
+            json.dump(data, fh, indent=indent)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+        parent = os.path.dirname(path) or "."
+        try:
+            dfd = os.open(parent, os.O_RDONLY)
+            try:
+                os.fsync(dfd)
+            finally:
+                os.close(dfd)
+        except OSError:
+            pass
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def pins_record(pid):
     """The pins.json record for a persona: {name, pin} or None."""
+    if not isinstance(pid, str) or not pid.strip():
+        return None
     try:
         pins = _read_json(os.path.join(DATA_DIR, "pins.json"), {})
         rec = pins.get(pid) if isinstance(pins, dict) else None
         if rec is None and isinstance(pins, dict):
             # personas are addressed by display name on /Users; pins.json is
             # keyed by slug id, so fall back to a case-insensitive name match
-            k = str(pid or "").strip().lower()
+            k = pid.strip().lower()
             rec = next((v for v in pins.values() if isinstance(v, dict) and
                         str(v.get("name") or "").strip().lower() == k), None)
         return rec if isinstance(rec, dict) else None
@@ -1481,10 +1711,11 @@ def pins_file_ok():
     where rotating would destroy a PIN someone wrote down.
     """
     path = os.path.join(DATA_DIR, "pins.json")
-    if not os.path.exists(path):
-        return True
     try:
-        return isinstance(_read_json(path, None), dict)
+        with open(path, "r", encoding="utf-8") as fh:
+            return isinstance(json.load(fh), dict)
+    except FileNotFoundError:
+        return True
     except Exception:
         return False
 
@@ -1499,7 +1730,9 @@ def _app_pins_read():
         return {}
     with open(path, "r", encoding="utf-8") as fh:
         pins = json.load(fh)   # malformed -> raises; never silently erased
-    return pins if isinstance(pins, dict) else {}
+    if not isinstance(pins, dict):
+        raise ValueError("app_pins.json is not a JSON object")
+    return pins
 
 
 def _app_pin_get(uid):
@@ -1508,11 +1741,7 @@ def _app_pin_get(uid):
 
 
 def _app_pins_write(pins):
-    tmp = _app_pins_path() + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(pins, fh)
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, _app_pins_path())
+    _write_secret_json(_app_pins_path(), pins)
 
 
 def _app_pin_set(uid, pin):
@@ -1541,18 +1770,20 @@ def pins_update(pid, name, pin):
     """
     try:
         path = os.path.join(DATA_DIR, "pins.json")
-        pins = _read_json(path, {})
-        if not isinstance(pins, dict):
-            pins = {}
-        if pin:
-            pins[pid] = {"name": name or pid, "pin": str(pin)}
-        else:
-            pins.pop(pid, None)
-        tmp = path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(pins, fh, indent=1)
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, path)
+        with _pins_lock:
+            try:
+                with open(path, "r", encoding="utf-8") as fh:
+                    pins = json.load(fh)
+            except FileNotFoundError:
+                pins = {}
+            if not isinstance(pins, dict):
+                print("pins.json is not a JSON object; refusing overwrite", flush=True)
+                return
+            if pin:
+                pins[pid] = {"name": name or pid, "pin": str(pin)}
+            else:
+                pins.pop(pid, None)
+            _write_secret_json(path, pins, indent=1)
     except Exception as exc:
         print(f"pins persistence failed ({exc})", flush=True)
 
@@ -1600,7 +1831,9 @@ def _aios_config_request(method="GET", payload=None):
 
 def _aios_user_data(data):
     root = data.get("data") if isinstance(data, dict) else None
-    user_data = (root or {}).get("userData") or (root or {}).get("config")
+    if not isinstance(root, dict):
+        root = None
+    user_data = (root.get("userData") or root.get("config")) if root else None
     if user_data is None and isinstance(data, dict):
         user_data = data.get("userData") or data.get("config")
     if not isinstance(user_data, dict):
@@ -1624,7 +1857,11 @@ def _persona_list(user_data):
     """
     if isinstance(user_data.get("profiles"), list):
         return user_data["profiles"]
-    return user_data.setdefault("jellyfin", {}).setdefault("personas", [])
+    jf = user_data.get("jellyfin")
+    if not isinstance(jf, dict):
+        jf = {}
+        user_data["jellyfin"] = jf
+    return jf.setdefault("personas", [])
 
 
 def aios_persona_op(pid: str, name: str, remove: bool, _valid_pin: str = None, rename: bool = False):
@@ -1636,6 +1873,8 @@ def aios_persona_op(pid: str, name: str, remove: bool, _valid_pin: str = None, r
 
 def _aios_persona_op(pid: str, name: str, remove: bool, _valid_pin: str = None, rename: bool = False):
     """Add, rename or remove a persona in the AIOStreams user config. -> (ok, dict)"""
+    if not isinstance(pid, str) or not pid.strip():
+        return False, "invalid persona id"
     try:
         user_data = _aios_user_data(_aios_config_request("GET"))
         personas = _persona_list(user_data)
@@ -1647,7 +1886,6 @@ def _aios_persona_op(pid: str, name: str, remove: bool, _valid_pin: str = None, 
             if existing is None:
                 return False, "persona not found"
             personas.remove(existing)
-            remove_avatar(pid)
             pin = None
         else:
             if existing is not None:
@@ -1708,6 +1946,8 @@ def _aios_persona_op(pid: str, name: str, remove: bool, _valid_pin: str = None, 
                     entry["avatar"] = avatar_url
                 personas.append(entry)
         _aios_config_request("PUT", {"config": user_data})
+        if remove:
+            remove_avatar(pid)
         out = {"success": True, "persona": pid, "pin": pin,
                "name": (existing.get("name") if existing is not None else entry.get("name")) or pid}
         if renamed is not None:
