@@ -4,7 +4,7 @@
     {
       "parameters": {
         "httpMethod": "POST",
-        "path": "resend-events",
+        "path": "resend-events-cea832ef8584da95c6419ee1f2a95996",
         "responseMode": "onReceived",
         "options": {}
       },
@@ -215,5 +215,5 @@
     "instanceId": "homelab"
   },
   "active": true,
-  "versionId": "7385f928-31c3-4566-968f-169b9468d4b9"
+  "versionId": "65d7d843-1cd2-4cc4-97d1-5b18544c3289"
 }
