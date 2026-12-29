@@ -7,10 +7,10 @@
 [![installer CI](https://github.com/mysweetpea/mysweetpea-homelab/actions/workflows/installer-lint.yml/badge.svg)](https://github.com/mysweetpea/mysweetpea-homelab/actions/workflows/installer-lint.yml)
 ![Kubernetes](https://img.shields.io/badge/Kubernetes-v1.36-326CE5?logo=kubernetes&logoColor=white)
 ![GitOps](https://img.shields.io/badge/GitOps-ArgoCD-EF7B4D?logo=argo&logoColor=white)
-![Apps](https://img.shields.io/badge/apps-56-8FAFB5)
-![Tests](https://img.shields.io/badge/tests-126%20passing-3FB68B)
+![Apps](https://img.shields.io/badge/apps-51-8FAFB5)
+![Tests](https://img.shields.io/badge/tests-120%2B%20passing-3FB68B)
 
-**56 services · 2 install methods · 3 commands from bare metal to a working homelab**
+**51 ArgoCD apps · 2 install methods · 3 commands from bare metal to a working homelab**
 
 [Get Started](#-get-started) · [What's Inside](#-whats-inside) · [How It Works](#-how-it-works) · [For Employers](#-for-employers)
 
@@ -61,15 +61,15 @@ When it finishes you get a table of your services' URLs, and a permanent `homela
 
 ## 📦 What's inside
 
-56 ArgoCD-managed services across five zones. Highlights:
+51 ArgoCD-managed applications across five zones. Highlights:
 
 | Zone | Services |
 |---|---|
-| 🎬 **Media** | Jellyfin · Seerr (family requests) · Radarr/Sonarr/Prowlarr/Bazarr · Decypharr |
-| 🔐 **Private cloud** | Vaultwarden · Nextcloud · Immich · AFFiNE · n8n |
-| 💬 **Comms** | Matrix (Synapse + MAS + Element) · Element Call (voice/video) |
-| 🤖 **AI** | Ollama · Open WebUI · Hindsight · Docling · Firecrawl |
-| 🖥️ **Platform** | Authentik SSO · ArgoCD · Longhorn · MetalLB · Traefik · Grafana/Loki · Uptime Kuma |
+| 🎬 **Media** | Jellyfin · AceStream Live TV (18 English sports channels) · Prowlarr (manual search) · Moonfin + AIOStreams edge (VPS) |
+| 🔐 **Private cloud** | Vaultwarden · Nextcloud · Immich · AFFiNE · n8n · Syncthing · KoalaSync · Homepage · Gotify |
+| 💬 **Comms** | Matrix (Synapse + MAS + Element) · Element Call (matrix-rtc) |
+| 🤖 **AI** | Open WebUI (+ LiteLLM gateway on the VPS) · Open Terminal · Docling · Holmes (LLM remediation autopilot) · SearXNG · MCP server · Scrapling loader |
+| 🖥️ **Platform** | Authentik SSO (+ LDAP/forward-auth outposts) · ArgoCD · Longhorn · MetalLB · Traefik · Grafana/Loki/Promtail · Netdata · Uptime Kuma · Cloudflare Tunnel |
 
 <details>
 <summary><strong>Full service catalog (expand)</strong></summary>
@@ -77,11 +77,14 @@ When it finishes you get a table of your services' URLs, and a permanent `homela
 Use-case → what you get (the wizard's language):
 
 *Photos* → Immich · *Files & notes* → Nextcloud + AFFiNE · *Passwords* → Vaultwarden ·
-*Media server* → Jellyfin · *Automated downloads* → the *arr stack · *Watch together* → KoalaSync ·
-*Chat & calls* → Matrix + Element Call · *Local AI chat* → Ollama + Open WebUI · *AI tools* →
-Docling + Firecrawl · *Dashboard* → Homepage · *Monitoring* → Uptime Kuma + Grafana + Loki +
-Netdata · *Automation* → n8n · *Family requests* → Seerr · *Private search* → SearXNG ·
-*Notifications* → Gotify (+ iPhone relay)
+*Media server* → Jellyfin · *Live TV & sports* → AceStream · *Watch together* → KoalaSync ·
+*Chat & calls* → Matrix + Element Call · *AI chat* → Open WebUI · *AI tools* → Docling + MCP server ·
+*Search* → SearXNG · *Dashboard* → Homepage · *Monitoring* → Uptime Kuma + Grafana + Loki + Netdata ·
+*Automation* → n8n · *File sync* → Syncthing · *Notifications* → Gotify (+ iPhone relay) ·
+*Member onboarding* → Gardener Telegram bot + n8n invite workflow
+
+A few optional services remain in the repo behind `application.yaml.disabled` and are off on
+this deployment (the *arr stack, Ollama, Firecrawl, Hindsight, the old AIOStreams app).
 
 </details>
 
@@ -127,11 +130,11 @@ gives every service one login.
 
 This repository is a working demonstration of production platform engineering, not a tutorial:
 
-- **GitOps at scale** — 56 ArgoCD Applications with automated drift correction and image
+- **GitOps at scale** — 51 ArgoCD Applications with automated drift correction and image
   automation; the cluster is the source of truth and self-heals.
 - **Real installer engineering** — a 3,000-line bash product with a TUI wizard, dependency
-  resolution, two deployment engines, idempotent re-runs, and **126 passing tests** across
-  7 suites, guarded by CI (syntax + CRLF portability + full suite + ephemeral-cluster e2e).
+  resolution, two deployment engines, idempotent re-runs, and a 7-suite offline test harness
+  (120+ assertions), guarded by CI (syntax + CRLF portability + full suite + ephemeral-cluster e2e).
 - **Security by default** — SSO on every public service, sealed-secrets (no plaintext secrets
   anywhere), network policies between zones, automated encrypted offsite backups (3-2-1).
 - **Cross-platform discipline** — portability landmines (CRLF, Windows path handling) found,
