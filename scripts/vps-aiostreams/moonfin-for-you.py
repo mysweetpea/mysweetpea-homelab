@@ -22,19 +22,26 @@ usage: moonfin-for-you.py [--dry-run] [--selftest]
 """
 
 import argparse
+import fcntl
 import gzip
 import hashlib
 import json
+import math
 import os
 import pwd
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
+from datetime import datetime, timezone
 
 BASE = "https://aiostreams.mysweetpea.cc/jellyfin"
 CREDS = "/root/.aiostreams-warmer-creds.json"
 DATA = "/opt/moonbase-lite/data"
+_USERS_LOCK = "/tmp/moonfin-users.lock"
+_MAX_RESP_BYTES = 16 * 1024 * 1024
+_MAX_GUNZIP_BYTES = 32 * 1024 * 1024
 PINS = os.path.join(DATA, "pins.json")
 ROWS_JSON = os.path.join(DATA, "rows.json")
 LOG = "/var/log/moonfin-for-you.log"
@@ -44,8 +51,10 @@ def _mount_path():
     """PIN sign-in only works on the MOUNT path (config uuid + encpw); the bare
     lane answers 401 for every persona (2026-11-08: personas never got rows)."""
     try:
-        encpw = open("/opt/aiostreams/.warm-encpw").read().strip()
-        uuid = json.load(open(CREDS))["uuid"]
+        with open("/opt/aiostreams/.warm-encpw", "r", encoding="utf-8") as fh:
+            encpw = fh.read().strip()
+        with open(CREDS, "r", encoding="utf-8") as fh:
+            uuid = json.load(fh)["uuid"]
         return f"/{uuid}/{encpw}" if encpw else ""
     except Exception:
         return ""
@@ -84,9 +93,14 @@ def http(url, token=None, method="GET", body=None, timeout=90):
         hdr["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=data, headers=hdr, method=method)
     with urllib.request.urlopen(req, timeout=timeout) as resp:
-        raw = resp.read()
+        raw = resp.read(_MAX_RESP_BYTES + 1)
+    if len(raw) > _MAX_RESP_BYTES:
+        raise ValueError("response too large")
     if raw[:2] == b"\x1f\x8b":
-        raw = gzip.decompress(raw)
+        dobj = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        raw = dobj.decompress(raw, _MAX_GUNZIP_BYTES + 1)
+        if len(raw) > _MAX_GUNZIP_BYTES or dobj.unconsumed_tail:
+            raise ValueError("decompressed response too large")
     return json.loads(raw.decode("utf-8", "replace"))
 
 
@@ -101,19 +115,54 @@ def items_of(doc):
 
 
 def login(username, password):
-    d = http(BASE + MOUNT + "/Users/AuthenticateByName", method="POST",
-             body={"Username": username, "Pw": password})
-    return d["AccessToken"], d["User"]["Id"]
+    for attempt in range(3):
+        try:
+            d = http(BASE + MOUNT + "/Users/AuthenticateByName", method="POST",
+                     body={"Username": username, "Pw": password}, timeout=30)
+            return d["AccessToken"], d["User"]["Id"]
+        except urllib.error.HTTPError as exc:
+            if exc.code != 429 or attempt == 2:
+                raise
+            try:
+                wait = int(exc.headers.get("Retry-After") or (4 * (attempt + 1)))
+            except ValueError:
+                wait = 4 * (attempt + 1)
+            time.sleep(min(max(1, wait), 30))
 
 
 # --- taste -------------------------------------------------------------------
 
-def _decay(stamp, now):
-    """Played 6 months ago counts half as much as played today."""
+def _to_float(val, default=0.0):
     try:
-        t = time.mktime(time.strptime((stamp or "")[:19], "%Y-%m-%dT%H:%M:%S"))
+        f = float(val)
+        return f if math.isfinite(f) else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _to_year(val):
+    if isinstance(val, bool):
+        return 0
+    if isinstance(val, int):
+        return val
+    try:
+        s = str(val or "").strip()
+        return int(s) if s.isascii() and s.isdigit() else 0
     except Exception:
-        return 1.0
+        return 0
+
+
+def _decay(stamp, now, missing=1.0):
+    """Played 6 months ago counts half as much as played today."""
+    if not stamp:
+        return missing
+    try:
+        dt = datetime.fromisoformat(str(stamp).strip().replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        t = dt.timestamp()
+    except Exception:
+        return missing
     age_days = max(0.0, (now - t) / 86400.0)
     return 0.5 ** (age_days / 180.0)
 
@@ -122,22 +171,28 @@ def taste_profile(played, resume, favorites, now=None):
     """-> {'genres': {g: w}, 'decades': {d: w}} with weights normalised 0..1."""
     now = now or time.time()
     g, dec = {}, {}
+    seen_played_series = set()
 
-    def add(item, weight):
-        d = _decay(((item.get("UserData") or {}).get("LastPlayedDate")), now)
+    def add(item, weight, missing_decay=1.0):
+        d = _decay(((item.get("UserData") or {}).get("LastPlayedDate")), now, missing=missing_decay)
         for name in item.get("Genres") or []:
             g[name] = g.get(name, 0.0) + weight * d
-        yr = item.get("ProductionYear")
-        if isinstance(yr, int) and 1900 < yr < 2100:
+        yr = _to_year(item.get("ProductionYear"))
+        if 1900 < yr < 2100:
             k = (yr // 10) * 10
             dec[k] = dec.get(k, 0.0) + weight * d
 
     for it in played:
-        add(it, 1.0)
+        if it.get("Type") == "Episode" and it.get("SeriesId"):
+            sid = it["SeriesId"]
+            if sid in seen_played_series:
+                continue
+            seen_played_series.add(sid)
+        add(it, 1.0, missing_decay=0.5)
     for it in resume:
-        add(it, 0.7)
+        add(it, 0.7, missing_decay=0.7)
     for it in favorites:
-        add(it, 1.2)
+        add(it, 1.2, missing_decay=1.0)
 
     def norm(d):
         if not d:
@@ -160,14 +215,11 @@ def score_item(item, taste, global_ids, played_ids):
     fit = sum(gw.get(x, 0.0) for x in genres) / float(len(genres))
     if fit <= 0.0:
         return 0.0
-    yr = item.get("ProductionYear")
+    yr = _to_year(item.get("ProductionYear"))
     dmatch = 0.0
-    if isinstance(yr, int):
+    if yr:
         dmatch = taste["decades"].get((yr // 10) * 10, 0.0)
-    try:
-        rating = float(item.get("CommunityRating") or 0.0)
-    except (TypeError, ValueError):
-        rating = 0.0
+    rating = _to_float(item.get("CommunityRating"), 0.0)
     rfac = max(0.0, min(1.0, (rating - 6.5) / 3.5)) if rating else 0.0
     return fit + 0.15 * dmatch + 0.15 * rfac
 
@@ -184,17 +236,19 @@ def build_rows(taste, pool, played_ids, seed_item, global_ids, new_ids, limit_ma
     rows = []
 
     scored = []
+    score_map = {}
     for it in pool:
         s = score_item(it, taste, global_ids, played_ids)
         if s is not None and s > 0.0:
             scored.append((s, it))
+            score_map[it["Id"]] = s
     scored.sort(key=lambda p: p[0], reverse=True)
 
     def take(cands, rid, name, cap):
         out = []
         for _, it in cands:
             iid = it.get("Id")
-            if iid in used or iid in played_ids:
+            if not iid or iid in used or iid in played_ids:
                 continue
             used.add(iid)
             out.append(iid)
@@ -220,14 +274,15 @@ def build_rows(taste, pool, played_ids, seed_item, global_ids, new_ids, limit_ma
         sg = seed_item.get("Genres") or []
         near = [p for p in sorted(
             ((jaccard(sg, it.get("Genres")), it) for it in pool),
-            key=lambda p: p[0], reverse=True) if p[0] > 0 and p[1].get("Id") not in new_ids]
+            key=lambda p: (p[0], score_map.get(p[1].get("Id"), 0.0), _to_float(p[1].get("CommunityRating"))),
+            reverse=True) if p[0] > 0 and p[1].get("Id") not in new_ids]
         name = "Because You Watched %s" % (seed_item.get("SeriesName") or seed_item.get("Name") or "It")
         take(near, "msp-because", name, sizes["msp-because"])
 
     # 3. Deep Cuts - good taste fit that the rotation rows never surface
     deep = [(s, i) for s, i in scored
             if i.get("Id") not in global_ids
-            and (i.get("CommunityRating") or 0) >= 7.0]
+            and _to_float(i.get("CommunityRating")) >= 7.0]
     take(deep, "msp-deepcuts", "Deep Cuts for You", sizes["msp-deepcuts"])
 
     # 4. New in Your Genres - recent releases that match taste
@@ -237,7 +292,7 @@ def build_rows(taste, pool, played_ids, seed_item, global_ids, new_ids, limit_ma
             s = score_item(it, taste, global_ids, played_ids) or 0.0
             if s > 0.0:
                 fresh.append((s, it))
-    fresh.sort(key=lambda p: ((p[1].get("ProductionYear") or 0), p[0]), reverse=True)
+    fresh.sort(key=lambda p: (_to_year(p[1].get("ProductionYear")), p[0]), reverse=True)
     take(fresh, "msp-newforme", "New in Your Genres", sizes["msp-newforme"])
 
     return rows
@@ -314,13 +369,14 @@ def build_pool(token, uid, taste, extra_ids=()):
 
 def global_row_ids():
     try:
-        doc = json.load(open(ROWS_JSON))
+        with open(ROWS_JSON, "r", encoding="utf-8") as fh:
+            doc = json.load(fh)
     except Exception:
         return set(), set()
-    rows = doc.get("rows") or []
-    all_ids = {i for r in rows for i in (r.get("items") or [])}
-    new_ids = {i for r in rows if r.get("id") == "msp-newreleases"
-               for i in (r.get("items") or [])}
+    rows = doc.get("rows") if isinstance(doc, dict) and isinstance(doc.get("rows"), list) else []
+    all_ids = {i for r in rows if isinstance(r, dict) for i in (r.get("items") or []) if isinstance(i, str)}
+    new_ids = {i for r in rows if isinstance(r, dict) and r.get("id") == "msp-newreleases"
+               for i in (r.get("items") or []) if isinstance(i, str)}
     return all_ids, new_ids
 
 
@@ -368,11 +424,38 @@ def _chown(path):
 
 
 def _atomic(path, doc):
-    tmp = path + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump(doc, f, indent=1)
-    os.replace(tmp, path)
-    _chown(path)
+    tmp = "%s.%d.%s.tmp" % (path, os.getpid(), os.urandom(4).hex())
+    try:
+        with open(tmp, "x", encoding="utf-8") as f:
+            json.dump(doc, f, indent=1)
+            f.flush()
+            os.fsync(f.fileno())
+        _chown(tmp)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _purge_playlist_cache(cache_dir="/var/cache/nginx/aios_api"):
+    removed = 0
+    if not os.path.isdir(cache_dir):
+        return 0
+    for root, _, files in os.walk(cache_dir):
+        for fn in files:
+            fp = os.path.join(root, fn)
+            try:
+                with open(fp, "rb") as fh:
+                    head = fh.read(8192)
+                if b"Playlists/" in head:
+                    os.remove(fp)
+                    removed += 1
+            except OSError:
+                pass
+    return removed
 
 
 def write_rows(uid, rows):
@@ -381,42 +464,55 @@ def write_rows(uid, rows):
 
 def write_layout(uid, rows):
     path = settings_path(uid)
-    doc = {}
-    if os.path.exists(path):
+    with open(_USERS_LOCK, "w") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
         try:
-            doc = json.load(open(path))
-        except Exception:
+            with open(path, "r", encoding="utf-8") as fh:
+                doc = json.load(fh)
+            if not isinstance(doc, dict):
+                raise ValueError("user settings JSON is not an object")
+        except FileNotFoundError:
             doc = {}
-    # The fleet layout (moonfin-rotate.py -> defaults.json) is authoritative:
-    # it carries the current rotating row ids, which change shape between
-    # releases. Fall back to the user's own copy only if defaults is missing.
-    fleet = []
-    try:
-        fleet = json.load(open(os.path.join(DATA, "defaults.json"))).get("homeSections") or []
-    except Exception:
+        # The fleet layout (moonfin-rotate.py -> defaults.json) is authoritative:
+        # it carries the current rotating row ids, which change shape between
+        # releases. Fall back to the user's own copy only if defaults is missing.
         fleet = []
-    base = fleet or ((doc.get("global") or {}).get("homeSections") or [])
-    for scope in ("global", "desktop", "mobile", "tv"):
-        if not isinstance(doc.get(scope), dict):
-            doc[scope] = {}
-    for scope in ("desktop", "mobile", "tv"):
-        doc[scope].pop("homeSections", None)
-    doc["global"]["homeSections"] = splice_home(base, rows)
-    doc["schemaVersion"] = 1
-    doc["lastUpdated"] = int(time.time() * 1000)
-    _atomic(path, doc)
+        try:
+            with open(os.path.join(DATA, "defaults.json"), "r", encoding="utf-8") as fh:
+                d_doc = json.load(fh)
+            fleet = d_doc.get("homeSections") if isinstance(d_doc, dict) and isinstance(d_doc.get("homeSections"), list) else []
+        except Exception:
+            fleet = []
+        base = fleet or ((doc.get("global") or {}).get("homeSections") or [])
+        for scope in ("global", "desktop", "mobile", "tv"):
+            if not isinstance(doc.get(scope), dict):
+                doc[scope] = {}
+        for scope in ("desktop", "mobile", "tv"):
+            doc[scope].pop("homeSections", None)
+        doc["global"]["homeSections"] = splice_home(base, rows)
+        doc["schemaVersion"] = 1
+        doc["lastUpdated"] = int(time.time() * 1000)
+        _atomic(path, doc)
 
 
 # --- main --------------------------------------------------------------------
 
 def run(dry_run=False):
-    creds = json.load(open(CREDS))
+    global MOUNT
+    MOUNT = _mount_path()
+    if not MOUNT:
+        log("WARN: mount path unavailable - persona logins will likely 401")
+    with open(CREDS, "r", encoding="utf-8") as fh:
+        creds = json.load(fh)
     owner_user = creds.get("uuid") or creds.get("config_uuid")
     owner_pw = creds.get("password")
     owntok, owner_uid = login(owner_user, owner_pw)
     pins = {}
     try:
-        pins = json.load(open(PINS)) or {}
+        with open(PINS, "r", encoding="utf-8") as fh:
+            pins = json.load(fh)
+        if not isinstance(pins, dict):
+            pins = {}
     except Exception:
         pass
     users = items_of(http(BASE + "/Users", owntok))
@@ -432,6 +528,9 @@ def run(dry_run=False):
             if uid == owner_uid:
                 token = owntok
             else:
+                if not name:
+                    log("  %-18s skip: empty name" % uid[:8])
+                    continue
                 entry = next((v for k, v in pins.items()
                               if isinstance(v, dict) and (
                                   (v.get("name") or "").lower() == name.lower() or
@@ -440,6 +539,7 @@ def run(dry_run=False):
                 if not pin:
                     log("  %-18s skip: no pin on file" % name)
                     continue
+                time.sleep(0.3)
                 token, _ = login(name, pin)
             played, resume, favs = fetch_user_state(token, uid)
             if not (played or resume or favs):
@@ -452,7 +552,14 @@ def run(dry_run=False):
                 continue
             taste = taste_profile(played, resume, favs)
             pool = build_pool(token, uid, taste, gids)
-            played_ids = {i.get("Id") for i in played if i.get("Id")}
+            played_ids = set()
+            for src in (played, resume):
+                for i in src:
+                    if isinstance(i, dict):
+                        if i.get("Id"):
+                            played_ids.add(i["Id"])
+                        if i.get("SeriesId"):
+                            played_ids.add(i["SeriesId"])
             seed = next((i for i in played if i.get("Genres")), None) or \
                 next((i for i in resume if i.get("Genres")), None)
             limits = {rid: cap for rid, _, cap in ROW_SPEC}
@@ -469,18 +576,11 @@ def run(dry_run=False):
             log("  %-18s FAILED: %s: %s" % (name, type(exc).__name__, exc))
     # Drop the nginx row micro-cache (aios_api, 3600s per device) so members see
     # today's rows on their next launch instead of yesterday's cached bodies.
-    try:
-        import subprocess
-        out = subprocess.run(["grep", "-rl", "Playlists/", "/var/cache/nginx/aios_api"],
-                             capture_output=True, text=True).stdout.split()
-        for f in out:
-            try:
-                os.remove(f)
-            except OSError:
-                pass
-        log("row cache purge: %d playlist entries" % len(out))
-    except Exception as exc:
-        log("row cache purge skipped: %s" % exc)
+    if not dry_run:
+        try:
+            log("row cache purge: %d playlist entries" % _purge_playlist_cache())
+        except Exception as exc:
+            log("row cache purge skipped: %s" % exc)
     log("run done")
 
 

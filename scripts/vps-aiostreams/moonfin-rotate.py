@@ -25,14 +25,20 @@ contents drift day to day.
 ponytail: full regeneration in one pass, ~20 upstream fetches; incremental
 diffing only if row churn ever matters.
 """
+import fcntl
+import hashlib
 import json
 import os
+import pwd
 import random
+import signal
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.parse
 import urllib.request
-from datetime import date
+from datetime import date, datetime, timezone
 
 DATA = "/opt/moonbase-lite/data"
 ROWS = os.path.join(DATA, "rows.json")
@@ -42,7 +48,9 @@ BACKUP = "/root/aiostreams-config-excludes.snippet.conf.bak-rotate"
 CREDS = "/root/.aiostreams-warmer-creds.json"
 PINS = os.path.join(DATA, "pins.json")
 STATE = "/root/.moonfin-rotate-state.json"
+WARMER_STATE = "/root/.aiostreams-warmer-state.json"
 LOG = "/var/log/moonfin-rotate.log"
+_MAX_RESP_BYTES = 16 * 1024 * 1024
 
 # PIN sign-in only works on the mount path; the bare lane 401s every persona
 # (2026-11-08: household Most Played silently counted the owner only).
@@ -146,9 +154,40 @@ def log(msg):
     line = time.strftime("%Y-%m-%d %H:%M:%S ") + msg
     print(line, flush=True)
     try:
-        open(LOG, "a").write(line + "\n")
+        with open(LOG, "a", encoding="utf-8") as fh:
+            fh.write(line + "\n")
     except OSError:
         pass
+
+
+def _pin_hash(pin):
+    return hashlib.sha256(str(pin or "").encode("utf-8")).hexdigest()[:16]
+
+
+def _read_json(path, default=None):
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            return json.load(fh)
+    except Exception:
+        return default
+
+
+def _purge_playlist_cache(cache_dir="/var/cache/nginx/aios_api"):
+    removed = 0
+    if not os.path.isdir(cache_dir):
+        return 0
+    for root, _, files in os.walk(cache_dir):
+        for fn in files:
+            fp = os.path.join(root, fn)
+            try:
+                with open(fp, "rb") as fh:
+                    head = fh.read(8192)
+                if b"Playlists/" in head:
+                    os.remove(fp)
+                    removed += 1
+            except OSError:
+                pass
+    return removed
 
 
 def fetch(path, token=None, data=None):
@@ -159,7 +198,25 @@ def fetch(path, token=None, data=None):
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(CREDS_BASE + path, data=data, headers=headers)
     with urllib.request.urlopen(req, timeout=25) as r:
-        return json.loads(r.read().decode())
+        raw = r.read(_MAX_RESP_BYTES + 1)
+    if len(raw) > _MAX_RESP_BYTES:
+        raise ValueError("response too large")
+    return json.loads(raw.decode("utf-8", "replace"))
+
+
+def _login_retry(path, body):
+    data = json.dumps(body).encode("utf-8")
+    for attempt in range(3):
+        try:
+            return fetch(path, data=data)
+        except urllib.error.HTTPError as exc:
+            if exc.code != 429 or attempt == 2:
+                raise
+            try:
+                wait = int(exc.headers.get("Retry-After") or (4 * (attempt + 1)))
+            except ValueError:
+                wait = 4 * (attempt + 1)
+            time.sleep(min(max(1, wait), 30))
 
 
 def pick(pool, k, seed):
@@ -218,35 +275,42 @@ def view_ids(name2id, vname, token, limit=FETCH_N):
         log("WARN: view %r missing" % vname)
         return []
     try:
-        d = fetch("/Items?ParentId=%s&Limit=%d" % (vid, limit), token=token)
+        d = fetch("/Items?ParentId=%s&Limit=%d" % (urllib.parse.quote(str(vid), safe=""), limit), token=token)
         return [i.get("Id") for i in (d.get("Items") or []) if i.get("Id")]
     except Exception as exc:
         log("WARN: view fetch %r failed: %s" % (vname, exc))
         return []
 
 
-def most_played(token):
+def most_played(token, wstate=None):
     """Household top titles by summed PlayCount across users (owner + personas)."""
     counts = {}
     tokens = [token]
-    try:
-        pins = json.load(open(PINS))
-        if isinstance(pins, dict):
-            for slug, e in pins.items():
-                if isinstance(e, dict) and e.get("pin"):
+    ptoks = wstate.get("persona_tokens") if isinstance(wstate, dict) and isinstance(wstate.get("persona_tokens"), dict) else {}
+    pins = _read_json(PINS, {})
+    if isinstance(pins, dict):
+        for slug, e in pins.items():
+            if isinstance(e, dict) and e.get("pin"):
+                ph = _pin_hash(e["pin"])
+                cached = ptoks.get(slug)
+                ptok = cached.get("token") if isinstance(cached, dict) and cached.get("pin_hash") == ph else None
+                if not ptok:
                     try:
-                        body = json.dumps({"Username": e.get("name") or slug,
-                                           "Pw": e["pin"]}).encode()
-                        tokens.append(fetch(MOUNT + "/Users/AuthenticateByName", data=body)["AccessToken"])
+                        time.sleep(0.3)
+                        ptok = _login_retry(MOUNT + "/Users/AuthenticateByName",
+                                            {"Username": e.get("name") or slug, "Pw": e["pin"]})["AccessToken"]
                     except Exception as exc:
                         log("mostplayed: persona login failed (%s): %s" % (slug, type(exc).__name__))
-    except (OSError, ValueError):
-        pass
+                        continue
+                tokens.append(ptok)
     for tok in tokens:
         try:
             d = fetch("/Items?Filters=IsPlayed&Recursive=true"
-                      "&IncludeItemTypes=Movie,Series&Limit=200", token=tok)
+                      "&IncludeItemTypes=Movie,Series&SortBy=DatePlayed"
+                      "&SortOrder=Descending&Limit=500", token=tok)
             for it in d.get("Items") or []:
+                if not isinstance(it, dict):
+                    continue
                 pc = (it.get("UserData") or {}).get("PlayCount") or 0
                 iid = it.get("Id")
                 if pc and iid:
@@ -303,36 +367,83 @@ def snippet_text():
             "# server-level include in the aios vhost expects it to exist.\n")
 
 
-def write_atomic(path, text):
-    tmp = path + ".tmp"
-    with open(tmp, "w") as f:
-        f.write(text)
-    os.replace(tmp, path)
+def write_atomic(path, text, owner_ubuntu=False, mode=0o644):
+    tmp = "%s.%d.%s.tmp" % (path, os.getpid(), os.urandom(4).hex())
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        if owner_ubuntu:
+            try:
+                ub = pwd.getpwnam("ubuntu")
+                os.chown(tmp, ub.pw_uid, ub.pw_gid)
+            except Exception:
+                pass
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def main():
     global CREDS_BASE, MOUNT
     dry = "--dry-run" in sys.argv
+    lock_fh = open("/tmp/moonfin-rotate.lock", "w")
+    try:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        log("another moonfin-rotate instance holds the lock; exiting")
+        return 75
     # 14-day buckets (owner 2026-10-18): the feature rows should drift every
     # ~2 weeks, not daily. The job still runs daily so new releases keep flowing
     # into the fixed rows; only the rotating selection is pinned to the bucket.
     _epoch = date(2026, 1, 5)
-    seed = int(os.environ.get("ROTATE_SEED") or
-               ((date.today() - _epoch).days // 14 + 1))
-    creds = json.load(open(CREDS))
+    env_seed = os.environ.get("ROTATE_SEED")
+    if env_seed is not None and env_seed.strip():
+        try:
+            seed = int(env_seed.strip())
+        except ValueError:
+            log("ABORT: invalid ROTATE_SEED %r" % env_seed)
+            return 1
+    else:
+        seed = (datetime.now(timezone.utc).date() - _epoch).days // 14 + 1
+    creds = _read_json(CREDS)
+    if not isinstance(creds, dict):
+        log("ABORT: unreadable credentials file")
+        return 1
     CREDS_BASE = creds["base"].rstrip("/")
     try:
-        _encpw = open("/opt/aiostreams/.warm-encpw").read().strip()
+        with open("/opt/aiostreams/.warm-encpw", "r", encoding="utf-8") as fh:
+            _encpw = fh.read().strip()
         MOUNT = f"/{creds['uuid']}/{_encpw}" if _encpw else ""
     except OSError:
         MOUNT = ""
-    body = json.dumps({"Username": creds["uuid"], "Pw": creds["password"]}).encode()
-    tok = fetch(MOUNT + "/Users/AuthenticateByName", data=body)["AccessToken"]
+    if not MOUNT:
+        log("WARN: mount path unavailable - persona logins will likely 401")
+    wstate = _read_json(WARMER_STATE, {})
+    tok = wstate.get("token") if isinstance(wstate, dict) else None
+    if tok:
+        try:
+            fetch("/Users/Me", token=tok)
+        except urllib.error.HTTPError as exc:
+            if exc.code in (401, 403):
+                tok = None
+        except Exception:
+            pass
+    if not tok:
+        tok = _login_retry(MOUNT + "/Users/AuthenticateByName",
+                           {"Username": creds["uuid"], "Pw": creds["password"]})["AccessToken"]
     name2id = {v.get("Name"): v.get("Id")
-               for v in fetch("/UserViews", token=tok).get("Items", []) if v.get("Name")}
+               for v in fetch("/UserViews", token=tok).get("Items", [])
+               if isinstance(v, dict) and v.get("Name")}
 
     slots = build_slots(seed)
-    mp = most_played(tok)
+    mp = most_played(tok, wstate)
     mp_slot = {"id": "msp-mostplayed", "name": "Most Played in Our Garden",
                "views": None, "prio": 60, "kind": "core"}
 
@@ -350,8 +461,9 @@ def main():
         else:
             mv, tv = s["views"]
             ids = interleave(view_ids(name2id, mv, tok), view_ids(name2id, tv, tok))
-        off = (seed * 31 + s["prio"]) % 17
-        ids = ids[off:] + ids[:off] if ids else ids
+        if s["kind"] == "feature" and ids:
+            off = (seed * 31 + s["prio"]) % min(17, len(ids))
+            ids = ids[off:] + ids[:off]
         built[s["id"]] = build_row(ids, seen)
 
     # display order: Trending, New Releases, [Most Played], then the features
@@ -389,59 +501,81 @@ def main():
         log("ABORT: core rows empty/missing %r (upstream failure?) - keeping last good home" % missing)
         return 1
 
-    write_atomic(ROWS, json.dumps({"generated": time.time(), "seed": seed,
-                                   "rows": rows}, indent=1))
-
-    doc = json.load(open(DEFAULTS))
+    doc = _read_json(DEFAULTS)
+    if not isinstance(doc, dict):
+        log("ABORT: defaults.json missing or not an object")
+        return 1
     doc["homeSections"] = layout
-    write_atomic(DEFAULTS, json.dumps(doc, indent=1))
 
+    had_snippet = False
+    prev_snippet = None
     try:
-        open(BACKUP, "w").write(open(SNIPPET).read())
+        with open(SNIPPET, "r", encoding="utf-8") as fh:
+            prev_snippet = fh.read()
+        had_snippet = True
+        write_atomic(BACKUP, prev_snippet)
     except OSError:
         pass
     write_atomic(SNIPPET, snippet_text())
-    t = subprocess.run(["nginx", "-t"], capture_output=True, text=True)
+    t = subprocess.run(["nginx", "-t"], capture_output=True, text=True, timeout=30)
     if t.returncode != 0:
         log("nginx -t FAILED, restoring previous snippet: %s" % t.stderr.strip()[-300:])
         try:
-            open(SNIPPET, "w").write(open(BACKUP).read())
+            if had_snippet and prev_snippet is not None:
+                write_atomic(SNIPPET, prev_snippet)
+            elif not had_snippet and os.path.exists(SNIPPET):
+                os.remove(SNIPPET)
         except OSError:
             pass
-        subprocess.run(["systemctl", "reload", "nginx"])
         return 1
-    subprocess.run(["systemctl", "reload", "nginx"], check=True)
+    write_atomic(ROWS, json.dumps({"generated": time.time(), "seed": seed,
+                                   "rows": rows}, indent=1), owner_ubuntu=True)
+    write_atomic(DEFAULTS, json.dumps(doc, indent=1), owner_ubuntu=True)
+    subprocess.run(["systemctl", "reload", "nginx"], check=True, timeout=30)
 
     # New rows must reach devices on their next launch: the nginx row micro-cache
     # (aios_api, 3600s per device) would otherwise keep serving yesterday's row
     # bodies until the TTL runs out.
     try:
-        out = subprocess.run(["grep", "-rl", "Playlists/", "/var/cache/nginx/aios_api"],
-                             capture_output=True, text=True).stdout.split()
-        for f in out:
-            try:
-                os.remove(f)
-            except OSError:
-                pass
-        log("row cache purge: %d playlist entries" % len(out))
+        purged = _purge_playlist_cache()
+        log("row cache purge: %d playlist entries" % purged)
     except Exception as exc:
         log("row cache purge skipped: %s" % exc)
 
-    json.dump({"seed": seed,
-               "slots": [{k: v for k, v in r.items() if k != "items"} for r in rows],
-               "counts": {r["id"]: len(r["items"]) for r in rows}, "ts": time.time()},
-              open(STATE, "w"), indent=1)
+    write_atomic(STATE, json.dumps({
+        "seed": seed,
+        "slots": [{k: v for k, v in r.items() if k != "items"} for r in rows],
+        "counts": {r["id"]: len(r["items"]) for r in rows}, "ts": time.time(),
+    }, indent=1))
 
-    rt = json.load(open(ROWS))
-    got = {r["id"]: len(r["items"]) for r in rt.get("rows") or []}
+    rt = _read_json(ROWS, {})
+    got = {r["id"]: len(r["items"]) for r in (rt.get("rows") or [])}
     ok = all(got.get(r["id"]) == len(r["items"]) for r in rows)
     log("verify: rows.json %d rows %s" % (len(got), "OK" if ok else "MISMATCH"))
 
+    proc = None
     try:
-        wr = subprocess.run(["flock", "-n", "/tmp/aiostreams-warmer.lock", "/usr/bin/python3",
-                             "/root/aiostreams-warmer.py"], timeout=660, capture_output=True)
-        if wr.returncode != 0:
-            log("warmer exited rc=%s (lock held or error; next hourly run recovers)" % wr.returncode)
+        proc = subprocess.Popen(
+            ["flock", "-n", "-E", "75", "/tmp/aiostreams-warmer.lock",
+             "/usr/bin/python3", "/root/aiostreams-warmer.py"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
+        _, err = proc.communicate(timeout=660)
+        if proc.returncode == 75:
+            log("warmer lock already held; skipped")
+        elif proc.returncode != 0:
+            log("warmer exited rc=%s: %s" % (
+                proc.returncode, (err or b"").decode("utf-8", "replace").strip()[-300:]))
+    except subprocess.TimeoutExpired:
+        if proc is not None:
+            os.killpg(proc.pid, signal.SIGTERM)
+            try:
+                proc.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.communicate()
+        log("warmer timed out after 660s; process group terminated")
     except Exception as exc:
         log("warmer trigger skipped: %s" % exc)
     return 0

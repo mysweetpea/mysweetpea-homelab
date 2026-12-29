@@ -20,12 +20,14 @@ usage: moonfin-taste.py [--dry-run] [--selftest]
 cron:  root 10 7 * * *   (after moonfin-rotate.py)
 """
 import argparse
+import fcntl
 import hashlib
 import json
 import os
 import pwd
 import sys
 import time
+import urllib.error
 import urllib.request
 from collections import Counter
 
@@ -33,6 +35,9 @@ BASE = "https://aiostreams.mysweetpea.cc/jellyfin"
 SERVER_ID = "https://aiostreams.mysweetpea.cc/jellyfin"
 DATA = "/opt/moonbase-lite/data"
 CREDS = "/root/.aiostreams-warmer-creds.json"
+_USERS_LOCK = "/tmp/moonfin-users.lock"
+_FOR_YOU_IDS = {"msp-foryou", "msp-because", "msp-deepcuts", "msp-newforme"}
+_MAX_RESP_BYTES = 16 * 1024 * 1024
 UA = "Moonfin-Taste/1.0"
 MIN_SIGNALS = 3
 TOP_N = 2
@@ -52,32 +57,56 @@ def call(path, token=None, method="GET", body=None, timeout=25):
         data = json.dumps(body).encode("utf-8")
         req.add_header("Content-Type", "application/json")
     with urllib.request.urlopen(req, data=data, timeout=timeout) as r:
-        raw = r.read().decode("utf-8")
+        raw_b = r.read(_MAX_RESP_BYTES + 1)
+    if len(raw_b) > _MAX_RESP_BYTES:
+        raise ValueError("response too large")
+    raw = raw_b.decode("utf-8", "replace")
     return json.loads(raw) if raw else {}
 
 
 def login(name, pw):
-    d = call("/Users/AuthenticateByName", method="POST",
-             body={"Username": name, "Pw": pw})
-    return d.get("AccessToken") or d.get("accessToken") or ""
+    for attempt in range(3):
+        try:
+            d = call("/Users/AuthenticateByName", method="POST",
+                     body={"Username": name, "Pw": pw})
+            return d.get("AccessToken") or d.get("accessToken") or ""
+        except urllib.error.HTTPError as exc:
+            if exc.code != 429 or attempt == 2:
+                raise
+            try:
+                wait = int(exc.headers.get("Retry-After") or (4 * (attempt + 1)))
+            except ValueError:
+                wait = 4 * (attempt + 1)
+            time.sleep(min(max(1, wait), 30))
 
 
 # --- signals ---------------------------------------------------------------
 
 def genre_counts(token, uid):
     counts = Counter()
+    seen = set()
+    ok = 0
     for path in (f"/Users/{uid}/Items/Resume?Limit=50&Fields=Genres",
                  f"/Items?UserId={uid}&Filters=IsPlayed&Recursive=true"
-                 "&IncludeItemTypes=Movie,Series&Fields=Genres&Limit=200"):
+                 "&IncludeItemTypes=Movie,Series&SortBy=DatePlayed"
+                 "&SortOrder=Descending&Fields=Genres&Limit=200"):
         try:
             items = call(path, token).get("Items") or []
+            ok += 1
         except Exception as exc:
             log("signal fetch failed %s: %s" % (path.split("?")[0], exc))
             continue
         for it in items:
+            if not isinstance(it, dict):
+                continue
+            key = it.get("SeriesId") or it.get("Id")
+            if key and key in seen:
+                continue
+            if key:
+                seen.add(key)
             for g in it.get("Genres") or []:
                 counts[g] += 1
-    return counts
+    return counts, ok
 
 
 # --- layout ----------------------------------------------------------------
@@ -135,31 +164,50 @@ def pick_uid(me, cfg_uuid):
 
 def write_user(uid, hs):
     path = user_path(uid)
-    doc = {}
-    if os.path.exists(path):
+    with open(_USERS_LOCK, "w") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
         try:
-            doc = json.load(open(path))
-        except Exception:
+            with open(path, "r", encoding="utf-8") as fh:
+                doc = json.load(fh)
+            if not isinstance(doc, dict):
+                raise ValueError("user settings JSON is not an object")
+        except FileNotFoundError:
             doc = {}
-    for scope in ("global", "desktop", "mobile", "tv"):
-        if not isinstance(doc.get(scope), dict):
-            doc[scope] = {}
-    for scope in ("desktop", "mobile", "tv"):
-        # push-era leftovers must not override global at resolve time
-        doc[scope].pop("homeSections", None)
-    doc["global"]["homeSections"] = hs
-    doc["schemaVersion"] = 1
-    doc["lastUpdated"] = int(time.time() * 1000)
-    tmp = path + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump(doc, f, indent=1)
-    os.replace(tmp, path)
-    try:
-        ub = pwd.getpwnam("ubuntu")
-        os.chown(path, ub.pw_uid, ub.pw_gid)  # shim runs as ubuntu
-    except Exception:
-        pass
-
+        existing = ((doc.get("global") or {}).get("homeSections") or [])
+        keep_fy = [h for h in existing if isinstance(h, dict)
+                   and str(h.get("pluginAdditionalData") or "") in _FOR_YOU_IDS]
+        merged = list(hs)
+        if keep_fy and not any(str(h.get("pluginAdditionalData") or "") in _FOR_YOU_IDS for h in merged):
+            pos = next((i + 1 for i, h in enumerate(merged) if h.get("type") == "favoriteepisodes"), len(merged))
+            merged = merged[:pos] + keep_fy + merged[pos:]
+            for i, h in enumerate(merged):
+                h["order"] = i + 1
+        for scope in ("global", "desktop", "mobile", "tv"):
+            if not isinstance(doc.get(scope), dict):
+                doc[scope] = {}
+        for scope in ("desktop", "mobile", "tv"):
+            doc[scope].pop("homeSections", None)
+        doc["global"]["homeSections"] = merged
+        doc["schemaVersion"] = 1
+        doc["lastUpdated"] = int(time.time() * 1000)
+        tmp = "%s.%d.%s.tmp" % (path, os.getpid(), os.urandom(4).hex())
+        try:
+            with open(tmp, "x", encoding="utf-8") as f:
+                json.dump(doc, f, indent=1)
+                f.flush()
+                os.fsync(f.fileno())
+            try:
+                ub = pwd.getpwnam("ubuntu")
+                os.chown(tmp, ub.pw_uid, ub.pw_gid)
+            except Exception:
+                pass
+            os.replace(tmp, path)
+        except Exception:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
 
 # ---------------------------------------------------------------------------
 
@@ -188,7 +236,8 @@ def main():
         print("selftest ok")
         return
 
-    cf = json.load(open(CREDS))
+    with open(CREDS, "r", encoding="utf-8") as fh:
+        cf = json.load(fh)
     token = login(cf["uuid"], cf["password"])
     if not token:
         log("login failed")
@@ -196,11 +245,15 @@ def main():
     me = call("/Users/Me", token)
     uid = pick_uid(me, cf.get("uuid"))
     gmap = {g["Name"]: g["Id"]
-            for g in call("/Genres?Limit=400", token).get("Items") or []}
-    counts = genre_counts(token, uid)
+            for g in call("/Genres?Limit=400", token).get("Items") or []
+            if isinstance(g, dict) and g.get("Name") and g.get("Id")}
+    counts, ok_fetches = genre_counts(token, uid)
+    if ok_fetches == 0:
+        log("all signal fetches failed; keeping existing user layout")
+        sys.exit(1)
     log("user %r signals: %s" % (me.get("Name"), counts.most_common(8)))
-    base = (json.load(open(os.path.join(DATA, "defaults.json"))) or {}).get(
-        "homeSections") or []
+    with open(os.path.join(DATA, "defaults.json"), "r", encoding="utf-8") as fh:
+        base = (json.load(fh) or {}).get("homeSections") or []
     rows = taste_rows(counts, gmap) if sum(counts.values()) >= MIN_SIGNALS else []
     hs = splice(base, rows)
     log("taste rows: %s" % [r["pluginDisplayText"] for r in rows])

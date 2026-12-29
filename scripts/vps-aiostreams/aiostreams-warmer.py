@@ -24,10 +24,12 @@ one warm pass covers every device/platform of a user.
 
 Root cron: 13 * * * * flock -n /tmp/aiostreams-warmer.lock python3 /root/aiostreams-warmer.py >> /var/log/aiostreams-warmer.log 2>&1
 """
+import hashlib
 import json
 import os
 import sys
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
@@ -43,6 +45,7 @@ PINS = '/opt/moonbase-lite/data/pins.json'  # {slug: {name, pin}} written at pro
 
 BUDGET_S = 600          # hard cap for the whole run
 _DEADLINE = [None]      # t_start + BUDGET_S, set in main(); caps every call
+_MAX_RESP_BYTES = 16 * 1024 * 1024
 VIEW_LIMIT = 120         # never more than this many views
 GENRE_PREWARM = 30        # genre grid page-1 prewarm: full clean-list coverage
 META_BATCH = 40         # ids per /Items?Ids= call
@@ -90,20 +93,78 @@ def log(msg):
         pass
 
 
+def _budget_left():
+    return None if _DEADLINE[0] is None else _DEADLINE[0] - time.monotonic()
+
+
+def _pin_hash(pin):
+    return hashlib.sha256(str(pin or '').encode('utf-8')).hexdigest()[:16]
+
+
+def _is_auth_error(exc):
+    return isinstance(exc, urllib.error.HTTPError) and exc.code in (401, 403)
+
+
+def _read_json(path, default=None):
+    try:
+        with open(path, 'r', encoding='utf-8') as fh:
+            return json.load(fh)
+    except Exception:
+        return default
+
+
+def _write_secret_json(path, doc):
+    tmp = '%s.%d.%s.tmp' % (path, os.getpid(), os.urandom(4).hex())
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as fh:
+            json.dump(doc, fh)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def call(path, token=None, timeout=90, method='GET', body=None, base=None):
-    if _DEADLINE[0] is not None:
-        # Enforce the run budget per-call: a slow upstream near the deadline
-        # gets a short timeout instead of overrunning the whole run.
-        timeout = max(5, min(timeout, _DEADLINE[0] - time.time()))
+    rem = _budget_left()
+    if rem is not None:
+        if rem < 1.0:
+            raise TimeoutError('run budget exhausted')
+        timeout = min(timeout, rem)
     hdr = {'X-Aios-Warm': '1', 'Authorization': 'MediaBrowser Token="%s"' % token} if token else {'X-Aios-Warm': '1', 'Authorization': 'MediaBrowser'}
     data = json.dumps(body).encode() if body is not None else None
     if data:
         hdr['Content-Type'] = 'application/json'
     req = urllib.request.Request((base or (BASE + MOUNT)) + path, data=data, headers=hdr, method=method)
-    t0 = time.time()
+    t0 = time.monotonic()
     with urllib.request.urlopen(req, timeout=timeout) as resp:
-        raw = resp.read().decode('utf-8', 'replace')
-    return (json.loads(raw) if raw.strip() else {}), time.time() - t0
+        raw_b = resp.read(_MAX_RESP_BYTES + 1)
+    if len(raw_b) > _MAX_RESP_BYTES:
+        raise ValueError('response too large')
+    raw = raw_b.decode('utf-8', 'replace')
+    return (json.loads(raw) if raw.strip() else {}), time.monotonic() - t0
+
+
+def _login_call(body):
+    for attempt in range(3):
+        try:
+            return call('/Users/AuthenticateByName', method='POST', body=body, timeout=30)
+        except urllib.error.HTTPError as exc:
+            if exc.code != 429 or attempt == 2:
+                raise
+            try:
+                wait = int(exc.headers.get('Retry-After') or (4 * (attempt + 1)))
+            except ValueError:
+                wait = 4 * (attempt + 1)
+            rem = _budget_left()
+            if rem is not None and rem < 2.0:
+                raise
+            time.sleep(min(max(1, wait), 30, (rem - 1.0) if rem is not None else 30))
 
 
 def items_of(d):
@@ -113,15 +174,14 @@ def items_of(d):
 
 
 def auth():
-    creds = json.load(open(CREDS))
-    d, _ = call('/Users/AuthenticateByName', method='POST',
-                body={'Username': creds['uuid'], 'Pw': creds['password']})
+    creds = _read_json(CREDS) or {}
+    d, _ = _login_call({'Username': creds['uuid'], 'Pw': creds['password']})
     return d['AccessToken'], d['User']['Id']
 
 
 def _get_uid(token):
     d, _ = call('/Users/Me', token)
-    return d.get('Id')
+    return d.get('Id') if isinstance(d, dict) else None
 
 
 def discover_users(token, owner_uid):
@@ -131,7 +191,7 @@ def discover_users(token, owner_uid):
     try:
         d, _ = call('/Users', token, timeout=30)
         for u in items_of(d):
-            u2 = u.get('Id')
+            u2 = u.get('Id') if isinstance(u, dict) else None
             if u2 and u2 != owner_uid and not any(x['id'] == u2 for x in users):
                 users.append({'id': u2, 'name': u.get('Name') or u2})
     except Exception as exc:
@@ -140,70 +200,98 @@ def discover_users(token, owner_uid):
 
 
 def login_persona(slug, pin):
-    d, _ = call('/Users/AuthenticateByName', method='POST',
-                body={'Username': slug, 'Pw': pin})
+    d, _ = _login_call({'Username': slug, 'Pw': pin})
     return d['AccessToken']
 
 
 def main():
-    t_start = time.time()
+    t_start = time.monotonic()
     _DEADLINE[0] = t_start + BUDGET_S
     ok = bad = meta_ok = meta_bad = 0
     global MOUNT
     try:
-        creds = json.load(open(CREDS))
+        creds = _read_json(CREDS) or {}
         cuuid = creds.get('uuid') or creds.get('config_uuid') or \
-                json.load(open('/opt/moonbase-lite/config.json')).get('config_uuid')
-        encpw = open('/opt/aiostreams/.warm-encpw').read().strip()
+                (_read_json('/opt/moonbase-lite/config.json') or {}).get('config_uuid')
+        with open('/opt/aiostreams/.warm-encpw', 'r', encoding='utf-8') as fh:
+            encpw = fh.read().strip()
         if cuuid and encpw:
             MOUNT = '/%s/%s' % (cuuid, encpw)
     except Exception as exc:
         log('  WARN: mount path unavailable (%s) - warming bare paths' % type(exc).__name__)
-    log('  mount: %s' % (MOUNT[:40] + '...' if MOUNT else '(bare)'))
+    log('  mount: %s' % ('(mount)' if MOUNT else '(bare)'))
 
-    token = None
-    if os.path.exists(STATE):
-        try:
-            token = json.load(open(STATE)).get('token')
-        except (ValueError, OSError):
-            token = None
+    state = _read_json(STATE, {})
+    if not isinstance(state, dict):
+        state = {}
+    token = state.get('token')
+    ptoks = state.get('persona_tokens') if isinstance(state.get('persona_tokens'), dict) else {}
     if not token:
         token, _ = auth()
     try:
         views, _ = call('/UserViews', token)
-    except Exception:
-        token, _ = auth()  # token likely stale
-        views, _ = call('/UserViews', token)
+    except Exception as exc:
+        if _is_auth_error(exc):
+            token, _ = auth()  # token rejected
+            views, _ = call('/UserViews', token)
+        else:
+            raise
 
-    # content rows 2026-10-16: home rows are synthetic playlists served by the
-    # moonbase-lite shim (playlist engine); warm each slot per user below.
-    try:
-        slots = json.load(open('/opt/moonbase-lite/data/rows.json')).get('rows') or []
-    except Exception:
-        slots = []
+    rows_doc = _read_json('/opt/moonbase-lite/data/rows.json', {})
+    slots = (rows_doc.get('rows') if isinstance(rows_doc, dict) else None) or []
     uid = _get_uid(token)
+    if not uid:
+        log('ERROR: /Users/Me returned no owner id')
+        sys.exit(1)
     users = discover_users(token, uid)
-    try:
-        pins = json.load(open(PINS))
-        if not isinstance(pins, dict):
-            pins = {}
-    except Exception:
+    pins = _read_json(PINS, {})
+    if not isinstance(pins, dict):
         pins = {}
 
-    # owner first, then each persona logged in with the PIN stored at
-    # provisioning (UserData is token-scoped; never warm a persona with
-    # someone else's token).
     targets = [(uid, token, 'owner')]
+    new_ptoks = {}
     for u in users[1:]:
+        if (_budget_left() or 0) < 2.0:
+            break
+        uname_low = str(u.get('name') or '').strip().lower()
         slug = next((s for s, e in pins.items()
-                     if isinstance(e, dict) and e.get('name') == u.get('name')), None)
+                     if isinstance(e, dict) and str(e.get('name') or '').strip().lower() == uname_low), None)
         if not slug or not pins[slug].get('pin'):
             log('  skip %s (%s): no stored pin' % ((u.get('id') or '?')[:8], u.get('name')))
             continue
+        ph = _pin_hash(pins[slug]['pin'])
+        cached = ptoks.get(slug)
+        ptok = cached.get('token') if isinstance(cached, dict) and cached.get('pin_hash') == ph else None
+        if ptok:
+            try:
+                call('/Users/Me', ptok, timeout=15)
+            except Exception as exc:
+                if _is_auth_error(exc):
+                    ptok = None
         try:
-            targets.append((u['id'], login_persona(slug, pins[slug]['pin']), u.get('name')))
+            if not ptok:
+                time.sleep(0.3)
+                ptok = login_persona(slug, pins[slug]['pin'])
+            new_ptoks[slug] = {'token': ptok, 'pin_hash': ph}
+            targets.append((u['id'], ptok, u.get('name')))
         except Exception as exc:
             log('  skip %s (%s): login failed (%s)' % ((u.get('id') or '?')[:8], u.get('name'), type(exc).__name__))
+    if len(targets) > 2:
+        # Keep owner first; rotate personas hourly so constrained budgets stay fair
+        rot = datetime.now(timezone.utc).hour % (len(targets) - 1)
+        targets = [targets[0]] + targets[1 + rot:] + targets[1:1 + rot]
+
+    # Snapshot active sessions once with owner token so any household member's
+    # active playback protects that item from detail re-resolution.
+    playing = set()
+    try:
+        sd, _ = call('/Sessions?ActiveWithinSeconds=1800', token, timeout=20)
+        for _s in (sd if isinstance(sd, list) else items_of(sd)):
+            _np = (_s or {}).get('NowPlayingItem') or {}
+            if isinstance(_np, dict) and _np.get('Id'):
+                playing.add(_np['Id'])
+    except Exception as exc:
+        log('  FAIL sessions: %s' % type(exc).__name__)
     log('warm start: %d slots, %d user(s) to warm of %d found, budget %ds'
         % (len(slots), len(targets), len(users), BUDGET_S))
 
@@ -222,19 +310,24 @@ def main():
             log('  FAIL %s: %s (%s)' % (label, path.split('?')[0], type(exc).__name__))
 
     for uix, (uid, utok, uname) in enumerate(targets):
-        if time.time() - t_start > BUDGET_S:
+        rem_total = _budget_left()
+        if rem_total is None or rem_total < 2.0:
             log('budget hit before user %s' % uid[:8])
             break
+        u_deadline = time.monotonic() + (rem_total / (len(targets) - uix))
+        def _u_over():
+            return time.monotonic() >= u_deadline or (_budget_left() or 0) < 1.5
         owner = (uix == 0)
         log('  user %s%s' % (uid[:8], ' (owner)' if owner else ' (%s)' % uname))
-        t_user = time.time()
+        t_user = time.monotonic()
 
         # content rows: read the LIVE resolved layout (playlist engine + genre rows)
         # so the warmer follows exactly what clients render, per user.
         layout = []
         try:
             prof, _ = call('/Moonfin/Settings/Resolved/desktop', utok, timeout=60)
-            layout = [h for h in (prof.get('homeSections') or [])
+            hs = prof.get('homeSections') if isinstance(prof, dict) else None
+            layout = [h for h in (hs if isinstance(hs, list) else [])
                       if isinstance(h, dict) and h.get('enabled')]
         except Exception as exc:
             log('  FAIL resolved layout: %s' % type(exc).__name__)
@@ -242,18 +335,18 @@ def main():
             layout = [{'pluginSource': 'playlists', 'pluginAdditionalData': r.get('id'),
                        'pluginDisplayText': r.get('name')} for r in slots]
         for h in layout:
-            if time.time() - t_start > BUDGET_S:
+            if _u_over():
                 break
             src = h.get('pluginSource')
             data = (h.get('pluginAdditionalData') or '').strip()
             if src == 'playlists' and data:
-                warm(utok, '/Playlists/%s/Items?Limit=500' % data,
+                warm(utok, '/Playlists/%s/Items?Limit=500' % q(data),
                      'row %s' % (h.get('pluginDisplayText') or data))
             elif src == 'genres' and data:
                 warm(utok, '/Users/%s/Items?IncludeItemTypes=%s&ExcludeItemTypes=Episode'
                      '&SortBy=CommunityRating%%2CSortName&SortOrder=Descending&StartIndex=0&Limit=15'
                      '&Recursive=true&Fields=%s&GenreIds=%s&EnableImageTypes=%s&ImageTypeLimit=1'
-                     % (uid, q('Movie,Series'), q(F_LONG), data, q('Primary,Backdrop,Thumb,Banner')),
+                     % (q(uid), q('Movie,Series'), q(F_LONG), q(data), q('Primary,Backdrop,Thumb,Banner')),
                      'genre row %s' % (h.get('pluginDisplayText') or data))
 
         # genre-grid prewarm: page 1 of the top genres from the client's Genres row
@@ -261,41 +354,47 @@ def main():
         try:
             gr, _ = call('/Genres?UserId=%s&SortBy=CommunityRating%%2CSortName&SortOrder=Descending'
                          '&Limit=40&Recursive=true&Fields=ItemCounts%%2CPrimaryImageAspectRatio'
-                         '&IncludeItemTypes=%s' % (uid, q('Movie,Series')), utok, timeout=60)
+                         '&IncludeItemTypes=%s' % (q(uid), q('Movie,Series')), utok, timeout=60)
             gids = [i.get('Id') for i in items_of(gr) if i.get('Id')][:GENRE_PREWARM]
         except Exception as exc:
             gids = []
             log('  FAIL genre list: %s' % type(exc).__name__)
         for gid in gids:
-            if time.time() - t_start > BUDGET_S:
+            if _u_over():
                 break
             warm(utok, '/Users/%s/Items?IncludeItemTypes=%s&ExcludeItemTypes=%s'
                  '&SortBy=SortName&SortOrder=Ascending&StartIndex=0&Limit=75&Recursive=true'
                  '&Fields=%s&GenreIds=%s&CollapseBoxSetItems=true&EnableImageTypes=%s&ImageTypeLimit=1'
-                 % (uid, q('Movie,Series,BoxSet'), q('Playlist,Episode,Season,Folder'),
-                    q(F_GRID), gid, q('Primary,Backdrop,Thumb,Banner')),
+                 % (q(uid), q('Movie,Series,BoxSet'), q('Playlist,Episode,Season,Folder'),
+                    q(F_GRID), q(gid), q('Primary,Backdrop,Thumb,Banner')),
                  'genre grid %s' % gid[:8])
         # genre-chip thumbnails: the Genres row renders one SortBy=Random preview
         # per genre tile (exact client args; previously only warmed on visit)
         for gid in gids:
-            if time.time() - t_start > BUDGET_S:
+            if _u_over():
                 break
             warm(utok, '/Users/%s/Items?IncludeItemTypes=%s&ExcludeItemTypes=Episode'
                  '&SortBy=Random&SortOrder=Ascending&Limit=10&Recursive=true'
                  '&Fields=%s&GenreIds=%s&EnableImageTypes=%s&ImageTypeLimit=1'
-                 % (uid, q('Movie,Series'), q(F_LONG), gid, q('Primary,Backdrop,Thumb,Banner')),
+                 % (q(uid), q('Movie,Series'), q(F_LONG), q(gid), q('Primary,Backdrop,Thumb,Banner')),
                  'genre chip %s' % gid[:8])
 
         # media-bar pool: recentlyReleased windows + SortName count probes
         maxpremiere = q(datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z'))
         for vid in BAR_CATALOGS:
+            if _u_over():
+                break
             for itypes in ('Movie', 'Series'):
+                if _u_over():
+                    break
                 warm(utok, '/Users/%s/Items?ParentId=%s&Recursive=true&IncludeItemTypes=%s&Limit=40&Fields=%s'
                      '&EnableImageTypes=%s&SortBy=PremiereDate&SortOrder=Descending&MaxPremiereDate=%s'
-                     % (uid, vid, q(itypes), q(F_BAR), q(IMG_BAR), maxpremiere), 'bar %s %s' % (vid[:12], itypes))
+                     % (q(uid), q(vid), q(itypes), q(F_BAR), q(IMG_BAR), maxpremiere), 'bar %s %s' % (vid[:12], itypes))
+            if _u_over():
+                break
             warm(utok, '/Users/%s/Items?ParentId=%s&Recursive=true&IncludeItemTypes=%s&SortBy=SortName'
                  '&SortOrder=Ascending&Limit=1&EnableTotalRecordCount=true'
-                 % (uid, vid, q('Movie,Series')), 'bar-count %s' % vid[:12])
+                 % (q(uid), q(vid), q('Movie,Series')), 'bar-count %s' % vid[:12])
 
         # Roku media-bar "recently released" pool: the Roku app queries /Items/
         # with the uid in the query, lowercase arg names and today's date window,
@@ -305,28 +404,32 @@ def main():
         roku_fields = q('Overview,People,Genres,CommunityRating,CriticRating,OfficialRating,'
                         'ProductionYear,RunTimeTicks,ChildCount,ProviderIds,RemoteTrailers')
         for vid in BAR_CATALOGS:
+            if _u_over():
+                break
             warm(utok,
                  '/Items/?excludeitemtypes=BoxSet%%2CCollectionFolder&fields=%s&filters=IsUnplayed'
                  '&hasbackdrop=true&includeitemtypes=Movie%%2CSeries&limit=40&maxpremieredate=%s'
                  '&parentid=%s&persontypes=Actor%%2CGuestStar&recursive=true&sortby=PremiereDate'
                  '&sortorder=Descending&userid=%s'
-                 % (roku_fields, maxpremiere, vid, uid),
+                 % (roku_fields, maxpremiere, q(vid), q(uid)),
                  'roku-bar %s' % vid[:12], base=MOONFIN_BASE)
 
         # Resume / NextUp / Upcoming + common home rows (exact client shapes)
         cutoff = q((datetime.now(timezone.utc) - timedelta(days=90)).isoformat().replace('+00:00', 'Z'))
         extras = (
             '/UserItems/Resume?MediaTypes=Video&Limit=15&Fields=%s&EnableImageTypes=%s&ImageTypeLimit=1' % (q(F_LONG), q(IMG_LONG)),
-            '/Shows/NextUp?UserId=%s&Limit=15&Fields=%s&EnableResumable=false&NextUpDateCutoff=%s&EnableImageTypes=%s&ImageTypeLimit=1' % (uid, q(F_LONG), cutoff, q(IMG_LONG)),
-            '/Shows/Upcoming?userId=%s&Limit=24' % uid,
-            '/Users/%s/Items?IncludeItemTypes=BoxSet&Limit=50&Recursive=true&Fields=%s' % (uid, q(F_LONG)),
-            '/Users/%s/Items?IncludeItemTypes=%s&SortBy=DatePlayed&SortOrder=Descending&Limit=30&Recursive=true&Fields=%s' % (uid, q('Movie,Episode'), q(F_LONG)),
-            '/Users/%s/Items?IncludeItemTypes=Episode&SortBy=DatePlayed&SortOrder=Descending&Limit=100&Recursive=true&Fields=%s&Filters=IsPlayed' % (uid, q('SeriesId,UserData')),
+            '/Shows/NextUp?UserId=%s&Limit=15&Fields=%s&EnableResumable=false&NextUpDateCutoff=%s&EnableImageTypes=%s&ImageTypeLimit=1' % (q(uid), q(F_LONG), cutoff, q(IMG_LONG)),
+            '/Shows/Upcoming?userId=%s&Limit=24' % q(uid),
+            '/Users/%s/Items?IncludeItemTypes=BoxSet&Limit=50&Recursive=true&Fields=%s' % (q(uid), q(F_LONG)),
+            '/Users/%s/Items?IncludeItemTypes=%s&SortBy=DatePlayed&SortOrder=Descending&Limit=30&Recursive=true&Fields=%s' % (q(uid), q('Movie,Episode'), q(F_LONG)),
+            '/Users/%s/Items?IncludeItemTypes=Episode&SortBy=DatePlayed&SortOrder=Descending&Limit=100&Recursive=true&Fields=%s&Filters=IsPlayed' % (q(uid), q('SeriesId,UserData')),
             '/Items/Latest?Limit=40',
-            '/Users/%s/Items?IncludeItemTypes=Movie&SortBy=ProductionYear%%2CSortName&SortOrder=Descending&Limit=30&Recursive=true' % uid,
-            '/Users/%s/Items?IncludeItemTypes=Series&SortBy=ProductionYear%%2CSortName&SortOrder=Descending&Limit=30&Recursive=true' % uid,
+            '/Users/%s/Items?IncludeItemTypes=Movie&SortBy=ProductionYear%%2CSortName&SortOrder=Descending&Limit=30&Recursive=true' % q(uid),
+            '/Users/%s/Items?IncludeItemTypes=Series&SortBy=ProductionYear%%2CSortName&SortOrder=Descending&Limit=30&Recursive=true' % q(uid),
         )
         for path in extras:
+            if _u_over():
+                break
             warm(utok, path, 'extra')
 
         # detail-page prewarm: the items the user most likely opens next
@@ -334,8 +437,10 @@ def main():
         detail_fields = ('Chapters,MediaSources,MediaStreams,People,Overview,Genres,UserData,'
                          'RecursiveItemCount,ChildCount,ParentLogoItemId,ParentLogoImageTag,DateCreated')
         detail_ids = []
-        for dp in ('/Shows/NextUp?UserId=%s&Limit=10&Fields=UserData' % uid,
+        for dp in ('/Shows/NextUp?UserId=%s&Limit=10&Fields=UserData' % q(uid),
                    '/UserItems/Resume?MediaTypes=Video&Limit=10'):
+            if _u_over():
+                break
             try:
                 dd, _ = call(dp, utok, timeout=60)
                 detail_ids += [i.get('Id') for i in items_of(dd) if i.get('Id')]
@@ -346,23 +451,14 @@ def main():
         # Never re-resolve an item someone is playing right now: a detail GET
         # past the memo TTL replaces the memo and its mediaSourceIds, and the
         # player re-opens its stream URL on every seek -> 404 mid-playback.
-        playing = set()
-        try:
-            sd, _ = call('/Sessions?ActiveWithinSeconds=1800', utok, timeout=30)
-            for _s in (sd if isinstance(sd, list) else items_of(sd)):
-                _np = (_s or {}).get('NowPlayingItem') or {}
-                if _np.get('Id'):
-                    playing.add(_np['Id'])
-        except Exception as exc:
-            log('  FAIL sessions: %s' % type(exc).__name__)
         if playing:
             detail_ids = [i for i in detail_ids if i not in playing]
         det_ok = det_bad = 0
         for iid in detail_ids:
-            if time.time() - t_start > BUDGET_S:
+            if _u_over():
                 break
             try:
-                call('/Users/%s/Items/%s?Fields=%s' % (uid, iid, q(detail_fields)), utok, timeout=60)
+                call('/Users/%s/Items/%s?Fields=%s' % (q(uid), q(iid), q(detail_fields)), utok, timeout=60)
                 det_ok += 1
             except Exception:
                 det_bad += 1
@@ -372,10 +468,10 @@ def main():
         # shim caches per item for 24h. Prime the titles this user opens next.
         sim_ok = sim_bad = 0
         for iid in detail_ids[:10]:
-            if time.time() - t_start > BUDGET_S:
+            if _u_over():
                 break
             try:
-                call('/Items/%s/Similar?Limit=20&bypass=moonfin' % iid, utok, timeout=90)
+                call('/Items/%s/Similar?Limit=20&bypass=moonfin' % q(iid), utok, timeout=90)
                 sim_ok += 1
             except Exception:
                 sim_bad += 1
@@ -384,23 +480,27 @@ def main():
         # collections-row children: EVERY BoxSet in BOTH client shapes
         # (collections row hydration + the light BasicSyncInfo re-sync pass)
         try:
+            if _u_over():
+                raise TimeoutError('user slice exhausted')
             bx, _ = call('/Users/%s/Items?IncludeItemTypes=BoxSet&Limit=500&Recursive=true&Fields=%s'
-                         % (uid, q(F_LONG)), utok, timeout=120)
+                         % (q(uid), q(F_LONG)), utok, timeout=120)
             box_ids = [i.get('Id') for i in items_of(bx) if i.get('Id')][:CHILD_CAP]
         except Exception:
             box_ids = []
         ch_ok = ch_bad = 0
         for bid in box_ids:
-            if time.time() - t_start > BUDGET_S:
+            if _u_over():
                 break
             for cargs in ('Recursive=true&Fields=UserData', 'Fields=BasicSyncInfo'):
+                if _u_over():
+                    break
                 try:
-                    call('/Users/%s/Items?ParentId=%s&%s' % (uid, bid, cargs), utok, timeout=60)
+                    call('/Users/%s/Items?ParentId=%s&%s' % (q(uid), q(bid), cargs), utok, timeout=60)
                     ch_ok += 1
                 except Exception:
                     ch_bad += 1
         log('  children prewarm: ok=%d fail=%d (%d BoxSets x2 shapes)' % (ch_ok, ch_bad, len(box_ids)))
-        log('  user %s done in %ds' % (uid[:8], time.time() - t_user))
+        log('  user %s done in %ds' % (uid[:8], time.monotonic() - t_user))
 
     # dedupe, then warm item metadata in batches (owner token; /Items?Ids= is
     # uncached - this only primes the app's internal meta cache for the owner)
@@ -408,23 +508,25 @@ def main():
     uniq = [i for i in meta_ids if not (i in seen or seen.add(i))]
     batches = 0
     for x in range(0, len(uniq), META_BATCH):
-        if batches >= MAX_META_BATCHES or time.time() - t_start > BUDGET_S:
+        if batches >= MAX_META_BATCHES or (_budget_left() or 0) < 1.5:
             break
         batch = uniq[x:x + META_BATCH]
         try:
-            call('/Items?Ids=' + ','.join(batch), token, timeout=120)
+            call('/Items?Ids=' + ','.join(q(b) for b in batch), token, timeout=120)
             meta_ok += 1
         except Exception:
             meta_bad += 1
         batches += 1
 
-    dur = time.time() - t_start
+    dur = time.monotonic() - t_start
     log('warm done in %.0fs: users=%d rows ok=%d fail=%d | meta batches ok=%d fail=%d | unique ids=%d'
         % (dur, len(targets), ok, bad, meta_ok, meta_bad, len(uniq)))
-    json.dump({'token': token,
-               'last': time.strftime('%Y-%m-%dT%H:%M:%S'),
-               'slots': len(slots), 'users': len(targets), 'ids': len(uniq), 'dur': round(dur, 1)},
-              open(STATE, 'w'))
+    _write_secret_json(STATE, {
+        'token': token,
+        'persona_tokens': new_ptoks,
+        'last': datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z'),
+        'slots': len(slots), 'users': len(targets), 'ids': len(uniq), 'dur': round(dur, 1),
+    })
 
     if ok == 0:
         log('WARN: zero rows warmed this run')
