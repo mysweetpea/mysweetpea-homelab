@@ -12,7 +12,7 @@ password manager, everything.
 
 ## The solution
 
-62 NetworkPolicies (27 in `dmz`, 28 in `private`, 8 in `monitoring`, 8 in `holmes`) implement a zero-trust model:
+62 NetworkPolicies (23 in `dmz`, 23 in `private`, 8 in `monitoring`, 8 in `holmes`) implement a zero-trust model:
 
 - **Default-deny** — every namespace starts with a policy that blocks all
   ingress (and egress where it matters). Nothing is reachable unless a policy
