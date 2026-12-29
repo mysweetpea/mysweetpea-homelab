@@ -33,7 +33,7 @@ grep -q 'ref: values' "$TMP/rendered.yaml"
 check "t2 ref: values kept" "$?" "0"
 
 # t3: write-back flipped
-# vaultwarden has no updater annotations; flip is verified on jellyfin (t6).
+# vaultwarden has no updater annotations; flip is verified on homepage (t6).
 # Here: no git write-back remnants may survive either way.
 grep -q 'write-back-method: git' "$TMP/rendered.yaml"
 check "t3 no git writeback left" "$?" "1"
@@ -49,18 +49,19 @@ contains "t5 valuesObject injected" "$(cat "$TMP/rendered2.yaml")" "valuesObject
 contains "t5 domain in override" "$(cat "$TMP/rendered2.yaml")" "example.com"
 
 # ------------------------------------------------------------- t6 render other app with updater annotations
-cp "$REPO_ROOT/apps/private/jellyfin/application.yaml" "$TMP/jf.yaml" 2>/dev/null
-if [ -f "$TMP/jf.yaml" ]; then
-  appliance_render "$REPO_ROOT/apps/private/jellyfin" "$TMP/rendered3.yaml"
-  check "t6 render jellyfin rc" "$?" "0"
+# (homepage still carries git write-back; jellyfin is pinned none and does not flip)
+cp "$REPO_ROOT/apps/monitoring/homepage/application.yaml" "$TMP/hp.yaml" 2>/dev/null
+if [ -f "$TMP/hp.yaml" ]; then
+  appliance_render "$REPO_ROOT/apps/monitoring/homepage" "$TMP/rendered3.yaml"
+  check "t6 render homepage rc" "$?" "0"
   grep -q 'write-back-method: argocd' "$TMP/rendered3.yaml"
-  check "t6 jellyfin writeback flipped" "$?" "0"
+  check "t6 homepage writeback flipped" "$?" "0"
   grep -q 'write-back-target' "$TMP/rendered3.yaml"
   check "t6 write-back-target kept" "$?" "0"
   grep -q 'git.repository' "$TMP/rendered3.yaml"
   check "t6 git.repository dropped" "$?" "1"
 else
-  printf 'SKIP: jellyfin app dir not found\n'
+  printf 'SKIP: homepage app dir not found\n'
 fi
 
 # ------------------------------------------------------------- t7 idempotent
