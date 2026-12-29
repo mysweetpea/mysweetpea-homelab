@@ -102,12 +102,18 @@ _config_lock = threading.Lock()     # aios config GET->modify->PUT transactions
 _app_pin_lock = threading.Lock()    # app-pin read-modify-write
 _pin_fails_lock = threading.Lock()  # lockout counters
 _subscribers: "list[queue.Queue]" = []
+_subs_lock = threading.Lock()
+_MAX_SSE = 200
 _auth_cache: "OrderedDict[str, tuple[float, dict | None]]" = OrderedDict()
 _auth_cache_lock = threading.Lock()
 _AUTH_CACHE_MAX = 2000
 _PLAYLIST_ITEMS_RE = re.compile(r"(?:^|/)Playlists/([^/]+)/Items$")
-_rows_cache: dict = {"mtime": 0.0, "doc": None}
-_user_rows_cache = {}   # path -> (mtime, doc) for per-member rows
+_rows_lock = threading.Lock()
+_USER_ROWS_MAX = 256
+_rows_cache: dict = {"mtime": None, "doc": None}
+_user_rows_cache: "OrderedDict[str, tuple]" = OrderedDict()
+_MAX_UPSTREAM_AVATAR = 5 * 1024 * 1024
+_LANG_TAG_RE = re.compile(r"^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8}){0,2}$")
 
 
 # --------------------------------------------------------------------------
@@ -543,6 +549,30 @@ _QC_MAX = 200
 # itself) all end up there.
 QC_APPROVE_URL = "https://dashboard.mysweetpea.cc/quickconnect"
 
+def _qc_find_secret(secret):
+    """Look up a pending Quick Connect request by its secret ONLY (never code)."""
+    if not isinstance(secret, str) or not secret:
+        return None, None
+    with _QC_LOCK:
+        _qc_purge()
+        for s, v in _QC.items():
+            if hmac.compare_digest(s, secret):
+                return s, v
+    return None, None
+
+
+def _qc_find_code(code):
+    """Look up a pending Quick Connect request by its 6-digit code ONLY."""
+    if not isinstance(code, str) or not code:
+        return None, None
+    with _QC_LOCK:
+        _qc_purge()
+        for s, v in _QC.items():
+            if hmac.compare_digest(v["code"], code):
+                return s, v
+    return None, None
+
+
 
 def _qc_purge():
     now = time.time()
@@ -696,6 +726,11 @@ def _persona_snapshot():
         }
 
 
+def _persona_invalidate():
+    with _persona_dir_lock:
+        _persona_dir["ts"] = 0.0
+
+
 def persona_directory(force=False):
     """uid -> persona name, plus the primary account's uid, cached 5 min.
 
@@ -794,7 +829,7 @@ def _pin_clear_fails(pid):
 # --------------------------------------------------------------------------
 def broadcast(event: dict):
     payload = "data: " + json.dumps(event) + "\n\n"
-    with _io_lock:
+    with _subs_lock:
         subs = list(_subscribers)
     for q in subs:
         try:
@@ -1976,19 +2011,51 @@ class _CIQuery(dict):
         return self._ci.get(str(key).lower(), default)
 
 
+def _read_chunked_body(rfile, limit: int) -> bytes:
+    out = bytearray()
+    while True:
+        line = rfile.readline(4096)
+        if not line or (len(line) == 4096 and not line.endswith(b"\n")):
+            raise ValueError("malformed chunk header")
+        chunk_len = int(line.split(b";", 1)[0].strip(), 16)
+        if chunk_len < 0:
+            raise ValueError("negative chunk length")
+        if chunk_len == 0:
+            for _ in range(64):
+                tr = rfile.readline(4096)
+                if not tr or tr in (b"\r\n", b"\n"):
+                    return bytes(out)
+            raise ValueError("too many trailers")
+        if len(out) + chunk_len > limit:
+            raise OverflowError("body too large")
+        rem = chunk_len
+        while rem > 0:
+            part = rfile.read(rem)
+            if not part:
+                raise ValueError("truncated chunk")
+            out.extend(part)
+            rem -= len(part)
+        if rfile.readline(4) not in (b"\r\n", b"\n"):
+            raise ValueError("missing chunk CRLF")
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "moonbase-lite"
+    timeout = 30
 
     def log_message(self, fmt, *args):  # quieter logs, still useful
         msg = fmt % args
         # never write credential query values into the request log
-        msg = re.sub(r"([?&](?:ApiKey|api_key)=)[^&\s]+", r"\1<redacted>", msg)
+        msg = re.sub(r"(?i)([?&](?:apikey|api_key|secret)=)[^&\s]+", r"\1<redacted>", msg)
         sys.stderr.write("%s %s\n" % (self.address_string(), msg))
 
     # -- plumbing ----------------------------------------------------------
     def _send(self, code: int, obj, ctype="application/json", cache="no-store"):
         body = obj if isinstance(obj, bytes) else json.dumps(
             obj, ensure_ascii=False).encode("utf-8")
+        ctype = re.sub(r"[\r\n]+", " ", str(ctype or "application/octet-stream")).strip()
+        cache = re.sub(r"[\r\n]+", " ", str(cache or "no-store")).strip()
+        self._sent = True
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
@@ -1996,32 +2063,65 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         try:
             self.wfile.write(body)
-        except BrokenPipeError:
+        except (BrokenPipeError, ConnectionResetError, OSError):
             pass
 
-    def _read_body(self):
+    def _read_raw_body(self, limit: int = 2_000_000):
+        """-> (bytes, status_err_code_or_None, err_msg_or_None)."""
+        te = (self.headers.get("Transfer-Encoding") or "").lower()
+        cl_hdr = self.headers.get("Content-Length")
+        if te:
+            if cl_hdr is not None or "chunked" not in te:
+                self.close_connection = True
+                return b"", 400, "invalid transfer framing"
+            try:
+                return _read_chunked_body(self.rfile, limit), None, None
+            except OverflowError:
+                self.close_connection = True
+                return b"", 413, "body too large"
+            except ValueError as exc:
+                self.close_connection = True
+                return b"", 400, str(exc)
+        if cl_hdr is None:
+            return b"", None, None
         try:
-            n = int(self.headers.get("Content-Length") or 0)
+            n = int(cl_hdr)
         except ValueError:
-            n = 0
-        if n <= 0 or n > 2_000_000:
-            return {}
+            self.close_connection = True
+            return b"", 400, "invalid Content-Length"
+        if n < 0:
+            self.close_connection = True
+            return b"", 400, "invalid Content-Length"
+        if n > limit:
+            self.close_connection = True
+            return b"", 413, "body too large"
+        if n == 0:
+            return b"", None, None
         raw = self.rfile.read(n)
+        if len(raw) < n:
+            self.close_connection = True
+            return b"", 400, "truncated body"
+        return raw, None, None
+
+    def _read_body(self, limit: int = 2_000_000):
+        raw, err_code, _ = self._read_raw_body(limit)
+        if err_code or not raw:
+            return {}
         try:
-            return json.loads(raw.decode("utf-8"))
+            data = json.loads(raw.decode("utf-8"))
+            return data if isinstance(data, dict) else {}
         except Exception:
             return {}
 
-    def _read_body_strict(self):
+    def _read_body_strict(self, limit: int = 2_000_000):
         """(dict, None) on success; (None, error) on malformed/non-object JSON."""
+        raw, err_code, err_msg = self._read_raw_body(limit)
+        if err_code:
+            return None, err_msg
+        if not raw:
+            return None, "empty body"
         try:
-            n = int(self.headers.get("Content-Length") or 0)
-        except ValueError:
-            n = 0
-        if n <= 0 or n > 2_000_000:
-            return None, "empty or oversized body"
-        try:
-            data = json.loads(self.rfile.read(n).decode("utf-8"))
+            data = json.loads(raw.decode("utf-8"))
         except Exception:
             return None, "invalid JSON"
         if not isinstance(data, dict):
@@ -2036,25 +2136,30 @@ class Handler(BaseHTTPRequestHandler):
         auth = self.headers.get("Authorization", "")
         if not auth:
             # image widgets cannot set headers; clients append the token in the query
-            q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            q = _CIQuery(urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query))
             tok = (q.get("ApiKey") or q.get("api_key") or [""])[0].strip()
+            if tok and any(c in tok for c in ('"', "\r", "\n")):
+                self._send(401, {"error": "A valid user token is required"})
+                return None, False
             if tok:
                 auth = 'MediaBrowser Token="%s"' % tok
         user, ok = whoami(auth)
-        if not ok:
+        uid = (user or {}).get("id") or ""
+        if not ok or not uid:
             self._send(401, {"error": "A valid user token is required"})
             return None, False
-        uid = (user or {}).get("id") or "anonymous"
         d = persona_directory()
         is_admin = bool(d["primary"]) and uid == d["primary"]
         persona = None if is_admin else d["map"].get(uid)
-        if not is_admin and persona is None and time.monotonic() - d["ts"] > 15:
+        now_m = time.monotonic()
+        can_retry = not d.get("fail_ts") or now_m - d["fail_ts"] >= 30.0
+        if not is_admin and persona is None and can_retry and now_m - d["ts"] > 15.0:
             # uid missing from the snapshot: a persona provisioned since the
             # last refresh (new members' PINs must work immediately, not in 5 min)
             d = persona_directory(force=True)
             is_admin = bool(d["primary"]) and uid == d["primary"]
             persona = None if is_admin else d["map"].get(uid)
-        return {"id": uid, "admin": is_admin, "persona": persona, "user": user}, True
+        return {"id": uid, "admin": is_admin, "persona": persona, "user": user, "auth": auth}, True
 
     # -- Similar+ (2026-10-15) ---------------------------------------------
     def _similar_plus_route(self, path, query):
@@ -2065,7 +2170,7 @@ class Handler(BaseHTTPRequestHandler):
         if len(item_id) != 32 or any(c not in "0123456789abcdefABCDEF" for c in item_id):
             self._send(404, {"error": "not found"})
             return
-        auth = self.headers.get("Authorization", "")
+        auth = caller["auth"]
         payload, err = similar_plus(auth, caller, item_id)
         if payload is not None:
             self._send(200, payload)
@@ -2097,62 +2202,86 @@ class Handler(BaseHTTPRequestHandler):
             st = os.stat(path)
         except OSError:
             return {"rows": []}
-        if _rows_cache["mtime"] != st.st_mtime:
-            try:
-                with open(path) as f:
-                    _rows_cache["doc"] = json.load(f)
-                _rows_cache["mtime"] = st.st_mtime
-            except Exception as exc:
-                print("rows.json read failed: %s" % exc, flush=True)
-        return _rows_cache["doc"] or {"rows": []}
+        sig = (st.st_mtime_ns, st.st_size)
+        with _rows_lock:
+            if _rows_cache["mtime"] == sig and isinstance(_rows_cache["doc"], dict):
+                return _rows_cache["doc"]
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                doc = json.load(f)
+            if not isinstance(doc, dict):
+                raise ValueError("rows.json is not an object")
+            with _rows_lock:
+                _rows_cache["doc"] = doc
+                _rows_cache["mtime"] = sig
+            return doc
+        except Exception as exc:
+            print("rows.json read failed: %s" % exc, flush=True)
+        with _rows_lock:
+            return _rows_cache["doc"] if isinstance(_rows_cache["doc"], dict) else {"rows": []}
 
     def _user_rows_doc(self, uid: str) -> dict:
         """Per-member rows (moonfin-for-you.py). No file -> {} -> shared rows."""
         if not uid:
             return {}
-        key = hashlib.sha1(uid.encode("utf-8")).hexdigest()[:16]
+        key = _user_key(uid)
         path = os.path.join(DATA_DIR, "users", "rows-" + key + ".json")
         try:
             st = os.stat(path)
         except OSError:
             return {}
-        hit = _user_rows_cache.get(path)
-        if not hit or hit[0] != st.st_mtime:
-            try:
-                with open(path) as f:
-                    hit = (st.st_mtime, json.load(f))
-                _user_rows_cache[path] = hit
-            except Exception as exc:
-                print("user rows read failed (%s): %s" % (path, exc), flush=True)
+        sig = (st.st_mtime_ns, st.st_size)
+        with _rows_lock:
+            hit = _user_rows_cache.get(path)
+            if hit and hit[0] == sig and isinstance(hit[1], dict):
+                _user_rows_cache.move_to_end(path)
+                return hit[1]
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                doc = json.load(f)
+            if not isinstance(doc, dict):
                 return {}
-        return hit[1] or {}
+            with _rows_lock:
+                _user_rows_cache[path] = (sig, doc)
+                _user_rows_cache.move_to_end(path)
+                while len(_user_rows_cache) > _USER_ROWS_MAX:
+                    _user_rows_cache.popitem(last=False)
+            return doc
+        except Exception as exc:
+            print("user rows read failed (%s): %s" % (path, exc), flush=True)
+            return {}
 
     def _playlist_items(self, pid: str, query: dict):
         caller, ok = self._caller()
         if not ok:
             return
-        # per-member rows first (moonfin-for-you.py), then the shared rotation
-        row = next((r for r in (self._user_rows_doc(caller.get("id") or "").get("rows") or [])
-                    if r.get("id") == pid), None)
+        pid = urllib.parse.unquote(pid)
+        u_rows = self._user_rows_doc(caller.get("id") or "").get("rows")
+        row = next((r for r in (u_rows if isinstance(u_rows, list) else [])
+                    if isinstance(r, dict) and r.get("id") == pid), None)
         if row is None:
-            row = next((r for r in (self._rows_doc().get("rows") or [])
-                        if r.get("id") == pid), None)
+            s_rows = self._rows_doc().get("rows")
+            row = next((r for r in (s_rows if isinstance(s_rows, list) else [])
+                        if isinstance(r, dict) and r.get("id") == pid), None)
         if row is None:
             self._send(404, {"error": "unknown playlist"})
             return
-        ids = [i for i in (row.get("items") or []) if isinstance(i, str)][:100]
+        ids = [i for i in (row.get("items") or []) if isinstance(i, str) and i][:100]
         items = []
         if ids:
             qs = [(k, v) for k, vs in query.items() if k.lower() != "ids" for v in vs]
             url = (CFG["aios_url"].rstrip("/") + "/jellyfin/Items?Ids=" +
-                   ",".join(ids))
+                   ",".join(urllib.parse.quote(i, safe="") for i in ids))
             if qs:
                 url += "&" + urllib.parse.urlencode(qs)
-            auth = self.headers.get("Authorization") or ""
+            auth = caller["auth"]
             try:
                 data = _http_get_json(url, {"Authorization": auth}, timeout=20)
+                raw_items = data.get("Items") if isinstance(data, dict) and isinstance(data.get("Items"), list) else []
                 by_id = {}
-                for it in data.get("Items") or []:
+                for it in raw_items:
+                    if not isinstance(it, dict):
+                        continue
                     iid = str(it.get("Id") or it.get("id") or "")
                     if iid:
                         by_id[iid] = it
@@ -2180,31 +2309,45 @@ class Handler(BaseHTTPRequestHandler):
             pass
 
     def _avatar_route(self, uid):
+        uid = urllib.parse.unquote(uid or "")
         name = _avatar_name_for_uid(uid)
-        slug = _avatar_slug(name)
-        for ext, ctype in (("png", "image/png"), ("jpg", "image/jpeg"),
-                           ("webp", "image/webp")):
-            if slug:
-                path = os.path.join(BASE, "data", "avatars", slug + "." + ext)
-                if os.path.isfile(path):
-                    with open(path, "rb") as fh:
-                        data = fh.read()
-                    self._send(200, data, ctype=ctype,
-                               cache="private, max-age=300")
-                    return
+        slug = _avatar_slug(name)[:64]
+        if slug and _SAFE_AVATAR_SLUG_RE.match(slug):
+            adir = os.path.join(DATA_DIR, "avatars")
+            for ext, ctype in (("png", "image/png"), ("jpg", "image/jpeg"),
+                               ("webp", "image/webp")):
+                path = os.path.join(adir, slug + "." + ext)
+                try:
+                    if os.path.isfile(path):
+                        with open(path, "rb") as fh:
+                            data = fh.read()
+                        self._send(200, data, ctype=ctype,
+                                   cache="private, max-age=300")
+                        return
+                except OSError:
+                    continue
         # No dashboard picture yet: hand the request to AIOStreams, which
         # serves its own generated avatar (initials on a gradient). Falling back
         # to a generic logo here would *replace* a working picture with the same
         # one for everyone - that regression is why this passthrough exists.
+        p0 = urllib.parse.urlparse(self.path).path
+        if (not self.path.startswith("/") or self.path.startswith("//")
+                or "\r" in self.path or "\n" in self.path
+                or ".." in p0.split("/")):
+            self._send(400, {"error": "invalid path"})
+            return
         try:
             req = urllib.request.Request(CFG["aios_url"].rstrip("/") + self.path)
             for h in ("Authorization", "Accept"):
                 v = self.headers.get(h)
-                if v:
+                if v and "\r" not in v and "\n" not in v:
                     req.add_header(h, v)
             with urllib.request.urlopen(req, timeout=15) as r:
-                body = r.read()
+                body = r.read(_MAX_UPSTREAM_AVATAR + 1)
                 ctype = r.headers.get("content-type") or "application/octet-stream"
+            if len(body) > _MAX_UPSTREAM_AVATAR:
+                self._send(502, {"error": "image too large"})
+                return
             self._send(200, body, ctype=ctype, cache="private, max-age=300")
         except urllib.error.HTTPError as exc:
             self._send(exc.code, {"error": "no image"})
@@ -2216,8 +2359,10 @@ class Handler(BaseHTTPRequestHandler):
         if not ok:
             return
         # Per-user rows first, then shared-only rows (same resolution as items).
-        user_rows = self._user_rows_doc(caller.get("id") or "").get("rows") or []
-        shared = self._rows_doc().get("rows") or []
+        u_raw = self._user_rows_doc(caller.get("id") or "").get("rows")
+        s_raw = self._rows_doc().get("rows")
+        user_rows = [r for r in (u_raw if isinstance(u_raw, list) else []) if isinstance(r, dict)]
+        shared = [r for r in (s_raw if isinstance(s_raw, list) else []) if isinstance(r, dict)]
         seen = {r.get("id") for r in user_rows}
         rows = list(user_rows) + [r for r in shared if r.get("id") not in seen]
         items = [{"Id": r.get("id"), "Name": r.get("name"), "Type": "Playlist",
@@ -2240,26 +2385,44 @@ class Handler(BaseHTTPRequestHandler):
         self._route("DELETE")
 
     def _route(self, method: str):
+        self._sent = False
+        try:
+            self._route_inner(method)
+        except Exception as exc:
+            import traceback
+            traceback.print_exc()
+            if not self._sent:
+                self._send(500, {"error": f"shim error: {exc}"})
+
+    def _route_inner(self, method: str):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path.rstrip("/") or "/"
         query = _CIQuery(urllib.parse.parse_qs(parsed.query))
         if path.startswith("/SimilarPlus/"):
+            if method != "GET":
+                return self._send(405, {"error": "GET only"})
             self._similar_plus_route(path, query)
             return
         # Profile pictures. AIOStreams 404s for every persona (it only has an
         # image for the config account), which is why TV avatars came out blank.
         m = re.search(r"/Users/([^/]+)/Images/Primary$", path)
         if m:
+            if method != "GET":
+                return self._send(405, {"error": "GET only"})
             self._avatar_route(m.group(1))
             return
         m = _PLAYLIST_ITEMS_RE.search(path)
         if m:
+            if method != "GET":
+                return self._send(405, {"error": "GET only"})
             self._playlist_items(m.group(1), query)
             return
         if path.endswith("/Playlists"):
+            if method != "GET":
+                return self._send(405, {"error": "GET only"})
             self._playlist_list()
             return
-        if not path.startswith("/Moonfin"):
+        if path != "/Moonfin" and not path.startswith("/Moonfin/"):
             self._send(404, {"error": "not found"})
             return
         rel = path[len("/Moonfin"):] or "/"
@@ -2273,37 +2436,40 @@ class Handler(BaseHTTPRequestHandler):
         # paint these as <img>, which sends no Authorization header — that is why
         # they used to 401 and the badges came out blank.
         if rel.startswith("/Assets/") and method == "GET":
-            name = os.path.basename(rel[len("/Assets/"):])
-            path = os.path.join(BASE, "assets", name)
-            if re.fullmatch(r"[A-Za-z0-9_-]+\.svg", name) and os.path.isfile(path):
-                with open(path, "rb") as fh:
-                    data = fh.read()
-                self._send(200, data, ctype="image/svg+xml",
-                           cache="public, max-age=604800, immutable")
-            else:
-                self._send(404, {"error": "no such asset"})
+            name = rel[len("/Assets/"):]
+            apath = os.path.join(BASE, "assets", name)
+            if re.fullmatch(r"[A-Za-z0-9_-]{1,64}\.svg", name):
+                try:
+                    if os.path.isfile(apath):
+                        with open(apath, "rb") as fh:
+                            data = fh.read()
+                        self._send(200, data, ctype="image/svg+xml",
+                                   cache="public, max-age=604800, immutable")
+                        return
+                except OSError:
+                    pass
+            self._send(404, {"error": "no such asset"})
             return
 
         # Dashboard pushes a member's picture here; keyed by display name so
         # neither side needs a persona-id map.
         if rel == "/Admin/Avatar" and method == "POST":
-            if (self.headers.get("X-Admin-Token") or "") != str(CFG.get("admin_token") or ""):
-                self._send(401, {"error": "admin token required"})
+            want = str(CFG.get("admin_token") or "")
+            got = self.headers.get("X-Admin-Token") or ""
+            if not want or not secrets.compare_digest(got, want):
+                self._send(403, {"error": "admin token required"})
                 return
-            try:
-                ln = int(self.headers.get("Content-Length") or 0)
-                body = json.loads(self.rfile.read(ln) or b"{}") if ln else {}
-            except Exception:
-                self._send(400, {"error": "invalid JSON"})
+            body, err = self._read_body_strict(limit=750_000)
+            if body is None:
+                self._send(413 if err == "body too large" else 400, {"error": err})
                 return
-            name = str((body or {}).get("username") or "").strip()
-            b64 = str((body or {}).get("data") or "")
+            name = str(body.get("username") or "").strip()
+            b64 = re.sub(r"\s+", "", str(body.get("data") or ""))
             ext = {"image/png": "png", "image/jpeg": "jpg", "image/jpg": "jpg",
-                   "image/webp": "webp"}.get(str((body or {}).get("mime") or "image/png"))
+                   "image/webp": "webp"}.get(str(body.get("mime") or "image/png").lower())
             # Land the file on the right persona even when the dashboard's
             # display name is a variant: "Faraz Khan" vs persona "Faraz".
-            names = {}
-            names.update(persona_directory().get("map") or {})
+            names = persona_directory().get("map") or {}
             low = name.lower()
             resolved = ""
             for pname in names.values():
@@ -2316,27 +2482,41 @@ class Handler(BaseHTTPRequestHandler):
                     if str(pname).lower().split(" ")[0] == head:
                         resolved = str(pname)
                         break
-            slug = _avatar_slug(resolved or name)
-            if not slug or not b64 or not ext:
+            slug = _avatar_slug(resolved or name)[:64]
+            if not slug or not _SAFE_AVATAR_SLUG_RE.match(slug) or not b64 or not ext:
                 self._send(400, {"error": "username, data and mime are required"})
                 return
+            if len(b64) > 700_000:
+                self._send(413, {"error": "image too large (max 512KB)"})
+                return
             try:
-                raw = base64.b64decode(b64, validate=False)
+                raw = base64.b64decode(b64, validate=True)
             except Exception:
                 self._send(400, {"error": "invalid image data"})
                 return
             if not raw or len(raw) > 512 * 1024:
                 self._send(413, {"error": "image too large (max 512KB)"})
                 return
-            adir = os.path.join(BASE, "data", "avatars")
+            adir = os.path.join(DATA_DIR, "avatars")
             os.makedirs(adir, exist_ok=True)
-            for old in ("png", "jpg", "webp"):
+            target = os.path.join(adir, slug + "." + ext)
+            tmp = "%s.%d.%d.%s.tmp" % (target, os.getpid(), threading.get_ident(), secrets.token_hex(4))
+            try:
+                with open(tmp, "xb") as fh:
+                    fh.write(raw)
+                os.replace(tmp, target)
+            except Exception:
                 try:
-                    os.remove(os.path.join(adir, slug + "." + old))
+                    os.unlink(tmp)
                 except OSError:
                     pass
-            with open(os.path.join(adir, slug + "." + ext), "wb") as fh:
-                fh.write(raw)
+                raise
+            for old in ("png", "jpg", "webp"):
+                if old != ext:
+                    try:
+                        os.remove(os.path.join(adir, slug + "." + old))
+                    except OSError:
+                        pass
             self._send(200, {"ok": True, "name": resolved or name,
                              "bytes": len(raw)})
             return
@@ -2359,8 +2539,8 @@ class Handler(BaseHTTPRequestHandler):
                              "VerificationUriComplete": QC_APPROVE_URL + "?code=" + code})
             return
         if rel == "/QuickConnect/Connect" and method == "GET":
-            key = (query.get("Secret") or query.get("secret") or [""])[0]
-            found, rec = _qc_find(key)
+            key = (query.get("Secret") or [""])[0]
+            found, rec = _qc_find_secret(key)
             if rec is None:
                 # Unknown/expired (shim restarted, window passed): telling the
                 # client Expired makes it mint a fresh code by itself instead of
@@ -2368,45 +2548,76 @@ class Handler(BaseHTTPRequestHandler):
                 print("qc poll %s unknown -> expired" % (key or "?")[:8], flush=True)
                 self._send(200, {"Authenticated": False, "Expired": True})
                 return
-            rec["exp"] = min(rec.get("born", time.time()) + 3600,
-                             time.time() + _QC_TTL)
-            rec["polls"] = rec.get("polls", 0) + 1
-            if rec["polls"] % 6 == 1:
+            with _QC_LOCK:
+                rec["exp"] = min(rec.get("born", time.time()) + 3600,
+                                 time.time() + _QC_TTL)
+                rec["polls"] = rec.get("polls", 0) + 1
+                polls = rec["polls"]
+                approved = bool(rec.get("uid") and rec.get("name"))
+                code = rec["code"]
+            if polls % 6 == 1:
                 print("qc poll %s approved=%s code=%s"
-                      % (key[:8], bool(rec.get("uid")), rec["code"]), flush=True)
-            self._send(200, {"Authenticated": bool(rec.get("uid"))})
+                      % (key[:8], approved, code), flush=True)
+            self._send(200, {"Authenticated": approved})
             return
 
         if rel == "/QuickConnect/AuthenticateWithSecret" and method == "POST":
             # POST /Users/AuthenticateWithQuickConnect {Secret} — Jellyfin's
             # hand-off. Mints the session once, then the record is gone.
-            body = self._read_body() or {}
+            body, err = self._read_body_strict()
+            if body is None:
+                self._send(400, {"error": err})
+                return
             key = str(body.get("Secret") or body.get("secret") or "")
-            found, rec = _qc_find(key, allow_code=False)
-            if not rec or not rec.get("uid"):
+            found, rec = _qc_find_secret(key)
+            if rec is None:
                 print("qc authenticate %s REFUSED (approved=%s)"
                       % (key[:8], bool(rec and rec.get("uid"))), flush=True)
                 self._send(401, {"error": "not approved"})
                 return
-            sess = _qc_session(rec.get("name") or "")
+            with _QC_LOCK:
+                rec = _QC.get(found)
+                name = rec.get("name") if (rec and rec.get("uid") and not rec.get("claiming")) else ""
+                if name:
+                    rec["claiming"] = True
+            if not name:
+                print("qc authenticate %s REFUSED (approved=%s)"
+                      % (key[:8], bool(rec and rec.get("uid") and rec.get("name"))), flush=True)
+                self._send(401, {"error": "not approved"})
+                return
+            sess = _qc_session(name)
             if not sess:
+                with _QC_LOCK:
+                    if found in _QC:
+                        _QC[found]["claiming"] = False
                 print("qc authenticate %s mint failed" % key[:8], flush=True)
                 self._send(401, {"error": "sign-in failed"})
                 return
             with _QC_LOCK:
                 _QC.pop(found, None)
-            print("qc authenticate %s OK name=%s" % (key[:8], rec.get("name")), flush=True)
+            print("qc authenticate %s OK name=%s" % (key[:8], name), flush=True)
             self._send(200, sess)
             return
 
         if rel == "/QuickConnect/Authenticate" and method == "GET":
-            key = (query.get("secret") or query.get("Secret") or [""])[0]
-            found, rec = _qc_find(key, allow_code=False)
-            if not rec or not rec.get("uid"):
+            key = (query.get("secret") or [""])[0]
+            found, rec = _qc_find_secret(key)
+            if rec is None:
                 self._send(404, {})
                 return
-            sess = _qc_session(rec.get("name") or "")
+            with _QC_LOCK:
+                rec = _QC.get(found)
+                name = rec.get("name") if (rec and rec.get("uid") and not rec.get("claiming")) else ""
+                if name:
+                    rec["claiming"] = True
+            if not name:
+                self._send(404, {})
+                return
+            sess = _qc_session(name)
             if not sess:
+                with _QC_LOCK:
+                    if found in _QC:
+                        _QC[found]["claiming"] = False
                 self._send(404, {})
                 return
             with _QC_LOCK:
@@ -2431,7 +2642,7 @@ class Handler(BaseHTTPRequestHandler):
             if not want or not secrets.compare_digest(got, want):
                 self._send(403, {"error": "admin token required"})
                 return
-            with _io_lock:
+            with _subs_lock:
                 n = len(_subscribers)
             broadcast({"type": "settingsUpdated", "scopes": list(SCOPES)})
             self._send(200, {"success": True, "subscribers": n})
@@ -2440,13 +2651,7 @@ class Handler(BaseHTTPRequestHandler):
         caller, ok = self._caller()
         if not ok:
             return
-
-        try:
-            self._dispatch(method, rel, query, caller)
-        except Exception as exc:  # never 500-with-nothing; clients degrade anyway
-            import traceback
-            traceback.print_exc()
-            self._send(500, {"error": f"shim error: {exc}"})
+        self._dispatch(method, rel, query, caller)
 
     def _dispatch(self, method, rel, query, caller):
         uid = caller["id"]
@@ -2457,16 +2662,21 @@ class Handler(BaseHTTPRequestHandler):
             found, rec = _qc_find(key)
             if not rec:
                 return self._send(404, {"error": "unknown or expired code"})
-            if rec.get("uid"):
-                return self._send(200, {"Authenticated": True})
             name = _qc_approver_name(caller, uid)
             if not name:
-                print("qc approve %s REFUSED: approver has no persona" % key, flush=True)
+                print("qc approve %s REFUSED: approver has no persona" % key[:6], flush=True)
                 return self._send(403, {"error": "no media profile for this account"})
-            rec["uid"] = uid
-            rec["name"] = name
-            print("qc approve in=%s matched_secret=%s matched_code=%s name=%s"
-                  % (key, (found or "")[:8], rec["code"], rec["name"]), flush=True)
+            with _QC_LOCK:
+                rec = _QC.get(found)
+                if not rec or rec["exp"] < time.time():
+                    return self._send(404, {"error": "unknown or expired code"})
+                if rec.get("uid"):
+                    return self._send(200, {"Authenticated": True})
+                rec["name"] = name
+                rec["uid"] = uid
+                code = rec["code"]
+            print("qc approve matched_secret=%s matched_code=%s name=%s"
+                  % ((found or "")[:8], code, name), flush=True)
             return self._send(200, {"Authenticated": True})
 
         # Moonfin apps (Core desktop/mobile) approve with
@@ -2475,17 +2685,21 @@ class Handler(BaseHTTPRequestHandler):
         # userId parameter is ignored.
         if rel == "/QuickConnect/Authorize" and method == "POST":
             code = str((query.get("code") or query.get("Code") or [""])[0]).strip()
-            found, rec = _qc_find(code)
-            if not rec or str(rec.get("code")) != code:
+            found, rec = _qc_find_code(code)
+            if not rec:
                 return self._send(404, {"error": "unknown or expired code"})
-            if rec.get("uid"):
-                return self._send(200, True)
             name = _qc_approver_name(caller, uid)
             if not name:
                 print("qc authorize %s REFUSED: approver has no persona" % code, flush=True)
                 return self._send(403, {"message": "This account cannot authorize Quick Connect"})
-            rec["uid"] = uid
-            rec["name"] = name
+            with _QC_LOCK:
+                rec = _QC.get(found)
+                if not rec or rec["exp"] < time.time():
+                    return self._send(404, {"error": "unknown or expired code"})
+                if rec.get("uid"):
+                    return self._send(200, True)
+                rec["name"] = name
+                rec["uid"] = uid
             print("qc authorize code=%s name=%s caller=%s"
                   % (code, name, uid[:8]), flush=True)
             return self._send(200, True)
@@ -2584,11 +2798,11 @@ class Handler(BaseHTTPRequestHandler):
         # ---- tmdb: next episode to air (needs tmdb.key or config tmdb_key) ---
         if method == "GET" and rel == "/Tmdb/NextEpisode":
             tmdb_id = (query.get("tmdbId") or [""])[0].strip()
-            if not tmdb_id:
+            if not _ASCII_DIGITS_RE.match(tmdb_id):
                 self._send(400, {"error": "tmdbId required"})
                 return
             resolved = resolve_profile(uid, "mobile")
-            key = (resolved.get("tmdbApiKey") or tmdb_key() or "").strip()
+            key = str(resolved.get("tmdbApiKey") or "").strip() or tmdb_key()
             if not key:
                 self._send(200, {"success": False,
                                  "error": "No TMDB API key configured on the server."})
@@ -2601,11 +2815,12 @@ class Handler(BaseHTTPRequestHandler):
             tmdb_id = (query.get("tmdbId") or [""])[0].strip()
             season = (query.get("season") or [""])[0].strip()
             episode = (query.get("episode") or [""])[0].strip()
-            if not (tmdb_id and season.isdigit() and episode.isdigit()):
+            if not (_ASCII_DIGITS_RE.match(tmdb_id) and _ASCII_DIGITS_RE.match(season)
+                    and _ASCII_DIGITS_RE.match(episode)):
                 self._send(400, {"error": "tmdbId, season and episode required"})
                 return
             resolved = resolve_profile(uid, "mobile")
-            key = (resolved.get("tmdbApiKey") or tmdb_key() or "").strip()
+            key = str(resolved.get("tmdbApiKey") or "").strip() or tmdb_key()
             if not key:
                 self._send(200, {"success": False,
                                  "error": "No TMDB API key configured on the server."})
@@ -2617,11 +2832,11 @@ class Handler(BaseHTTPRequestHandler):
         if method == "GET" and rel == "/Tmdb/SeasonRatings":
             tmdb_id = (query.get("tmdbId") or [""])[0].strip()
             season = (query.get("season") or [""])[0].strip()
-            if not (tmdb_id and season.isdigit()):
+            if not (_ASCII_DIGITS_RE.match(tmdb_id) and _ASCII_DIGITS_RE.match(season)):
                 self._send(400, {"error": "tmdbId and season required"})
                 return
             resolved = resolve_profile(uid, "mobile")
-            key = (resolved.get("tmdbApiKey") or tmdb_key() or "").strip()
+            key = str(resolved.get("tmdbApiKey") or "").strip() or tmdb_key()
             if not key:
                 self._send(200, {"success": False,
                                  "error": "No TMDB API key configured on the server."})
@@ -2634,11 +2849,11 @@ class Handler(BaseHTTPRequestHandler):
             tmdb_id = (query.get("tmdbId") or [""])[0].strip()
             mtype = ("tv" if (query.get("type") or [""])[0].strip().lower() == "tv"
                      else "movie")
-            if not tmdb_id:
+            if not _ASCII_DIGITS_RE.match(tmdb_id):
                 self._send(400, {"error": "tmdbId required"})
                 return
             resolved = resolve_profile(uid, "mobile")
-            key = (resolved.get("tmdbApiKey") or tmdb_key() or "").strip()
+            key = str(resolved.get("tmdbApiKey") or "").strip() or tmdb_key()
             if not key:
                 self._send(200, {"success": False,
                                  "error": "No TMDB API key configured on the server."})
@@ -2653,7 +2868,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(400, {"error": "companyId required"})
                 return
             resolved = resolve_profile(uid, "mobile")
-            key = (resolved.get("tmdbApiKey") or tmdb_key() or "").strip()
+            key = str(resolved.get("tmdbApiKey") or "").strip() or tmdb_key()
             logo = tmdb_studio_image(company_id, key) if key else None
             if logo:
                 self._send(200, logo, ctype="image/png",
@@ -2667,11 +2882,13 @@ class Handler(BaseHTTPRequestHandler):
             tmdb_id = (query.get("tmdbId") or [""])[0].strip()
             mtype = (query.get("type") or ["movie"])[0].strip().lower()
             language = (query.get("language") or [""])[0].strip()
-            if not tmdb_id.isdigit():
+            if not _ASCII_DIGITS_RE.match(tmdb_id):
                 self._send(400, {"error": "tmdbId required"})
                 return
+            if language and not _LANG_TAG_RE.match(language):
+                language = ""
             resolved = resolve_profile(uid, "mobile")
-            key = (resolved.get("tmdbApiKey") or tmdb_key() or "").strip()
+            key = str(resolved.get("tmdbApiKey") or "").strip() or tmdb_key()
             if not key:
                 self._send(200, {"reviews": []})
                 return
@@ -2681,11 +2898,11 @@ class Handler(BaseHTTPRequestHandler):
         # ---- tmdb: person external links (person detail pages) -------------
         if method == "GET" and rel == "/Tmdb/PersonLinks":
             tmdb_id = (query.get("tmdbId") or [""])[0].strip()
-            if not tmdb_id.isdigit():
+            if not _ASCII_DIGITS_RE.match(tmdb_id):
                 self._send(400, {"error": "tmdbId required"})
                 return
             resolved = resolve_profile(uid, "mobile")
-            key = (resolved.get("tmdbApiKey") or tmdb_key() or "").strip()
+            key = str(resolved.get("tmdbApiKey") or "").strip() or tmdb_key()
             if not key:
                 self._send(200, {})
                 return
@@ -2732,17 +2949,20 @@ class Handler(BaseHTTPRequestHandler):
             body, err = self._read_body_strict()
             if body is None:
                 return self._send(400, {"error": err})
-            payload = body.get("settings") or body.get("Settings") or body
+            payload = body.get("settings") if "settings" in body else (
+                body.get("Settings") if "Settings" in body else body)
+            if not isinstance(payload, dict):
+                return self._send(400, {"error": "settings must be an object"})
             with _settings_lock:
                 doc = load_user(uid)
                 touched = []
                 for key in list(payload.keys()):
                     low = key.lower()
                     if low in SCOPES and isinstance(payload[key], dict):
-                        merge_flat(doc[low], {k: v for k, v in payload[key].items() if k != "homeSections"})
+                        merge_flat(doc[low], {k: v for k, v in payload[key].items() if k.lower() != "homesections"})
                         touched.append(low)
                     elif low in ("hiddencontentbaselines", "syncenabled"):
-                        doc[key if low in SCOPES else low] = payload[key]
+                        doc[low] = payload[key]
                 save_user(uid, doc)
             broadcast({"type": "settingsUpdated", "userId": uid,
                        "scopes": touched or ["global"]})
@@ -2762,8 +2982,9 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if rel.startswith("/Settings/Resolved/") and method == "GET":
-            scope = rel.rsplit("/", 1)[-1].lower()
-            if scope not in ("global", "desktop", "mobile", "tv"):
+            parts = rel.split("/")
+            scope = parts[3].lower() if len(parts) == 4 else ""
+            if scope not in SCOPES:
                 self._send(404, {"error": "unknown scope"})
                 return
             resolved = resolve_profile(uid, scope, self._row_server())
@@ -2774,14 +2995,15 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if rel.startswith("/Settings/Profile/") and method == "POST":
-            scope = rel.rsplit("/", 1)[-1].lower()
-            if scope not in ("global", "desktop", "mobile", "tv"):
+            parts = rel.split("/")
+            scope = parts[3].lower() if len(parts) == 4 else ""
+            if scope not in SCOPES:
                 self._send(404, {"error": "unknown scope"})
                 return
             body, err = self._read_body_strict()
             if body is None:
                 return self._send(400, {"error": err})
-            flat = body.get("profile") or body.get("Profile") or {}
+            flat = body["profile"] if "profile" in body else body.get("Profile", {})
             if not isinstance(flat, dict):
                 self._send(400, {"error": "profile must be an object"})
                 return
@@ -2794,15 +3016,16 @@ class Handler(BaseHTTPRequestHandler):
                 pass
             with _settings_lock:
                 doc = load_user(uid)
-                merge_flat(doc[scope], {k: v for k, v in flat.items() if k != "homeSections"})
+                merge_flat(doc[scope], {k: v for k, v in flat.items() if k.lower() != "homesections"})
                 save_user(uid, doc)
             broadcast({"type": "settingsUpdated", "userId": uid, "scopes": [scope]})
             self._send(200, {"success": True, "profile": scope})
             return
 
         if rel.startswith("/Settings/Profile/") and method == "DELETE":
-            scope = rel.rsplit("/", 1)[-1].lower()
-            if scope not in ("global", "desktop", "mobile", "tv"):
+            parts = rel.split("/")
+            scope = parts[3].lower() if len(parts) == 4 else ""
+            if scope not in SCOPES:
                 self._send(404, {"error": "unknown scope"})
                 return
             with _settings_lock:
@@ -2858,7 +3081,7 @@ class Handler(BaseHTTPRequestHandler):
 
         if rel.startswith("/Themes/") and method == "GET":
             tid = rel.split("/", 2)[-1]
-            if not re.fullmatch(r"[A-Za-z0-9_-]+", tid):
+            if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", tid):
                 return self._send(400, {"error": "invalid theme id"})
             t = _read_json(os.path.join(DATA_DIR, "themes", tid + ".json"), None)
             if t is None:
@@ -2871,9 +3094,11 @@ class Handler(BaseHTTPRequestHandler):
             if not caller["admin"]:
                 self._send(403, {"error": "admin required"})
                 return
-            theme = self._read_body()
+            theme, err = self._read_body_strict()
+            if theme is None:
+                return self._send(400, {"error": err})
             tid = str(theme.get("id") or "").strip()
-            if not re.fullmatch(r"[A-Za-z0-9_-]+", tid):
+            if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", tid):
                 return self._send(400, {"error": "invalid theme id"})
             _write_json(os.path.join(DATA_DIR, "themes", tid + ".json"), theme)
             broadcast({"type": "themesChanged"})
@@ -2886,18 +3111,20 @@ class Handler(BaseHTTPRequestHandler):
             is_admin = caller["admin"]
             items = []
             for m in load_messages():
+                if not isinstance(m, dict):
+                    continue
                 start = m.get("startUtc")
                 end = m.get("endUtc")
-                if start and _parse_ms(start) > now_ms:
+                if start and _parse_ms(start, default=float("inf")) > now_ms:
                     continue
-                if end and _parse_ms(end) < now_ms:
+                if end and _parse_ms(end, default=0.0) < now_ms:
                     continue
-                aud = (m.get("audience") or "all").lower()
+                aud = str(m.get("audience") or "all").lower()
                 if aud == "admins" and not is_admin:
                     continue
                 if aud == "users":
                     targets = m.get("targetUserIds") or []
-                    if uid not in targets and not is_admin:
+                    if (not isinstance(targets, list) or uid not in targets) and not is_admin:
                         continue
                 items.append({k: v for k, v in m.items() if k != "targetUserIds"})
             self._send(200, {"items": items})
@@ -2907,9 +3134,10 @@ class Handler(BaseHTTPRequestHandler):
         if rel == "/Notifications/Prefs":
             prefs_path = os.path.join(DATA_DIR, "notifications", _user_key(uid) + ".json")
             if method == "POST":
-                prefs = self._read_body()
-                with _io_lock:
-                    _write_json(prefs_path, prefs)
+                prefs, err = self._read_body_strict()
+                if prefs is None:
+                    return self._send(400, {"error": err})
+                _write_json(prefs_path, prefs)
                 self._send(200, {"success": True})
                 return
             if method == "GET":
@@ -2924,14 +3152,14 @@ class Handler(BaseHTTPRequestHandler):
 
         # ---- mdblist -----------------------------------------------------------
         if rel == "/MdbList/Ratings" and method == "GET":
-            mtype = (query.get("type") or ["movie"])[0]
-            tmdb_id = (query.get("tmdbId") or [""])[0]
+            mtype = (query.get("type") or ["movie"])[0].strip().lower()
+            tmdb_id = (query.get("tmdbId") or [""])[0].strip()
             profile = (query.get("profile") or ["mobile"])[0].lower()
-            if not tmdb_id:
+            if not _ASCII_DIGITS_RE.match(tmdb_id):
                 self._send(400, {"error": "tmdbId required"})
                 return
             resolved = resolve_profile(uid, profile if profile in SCOPES else "mobile")
-            key = resolved.get("mdblistApiKey") or CFG.get("mdblist_key") or ""
+            key = str(resolved.get("mdblistApiKey") or "").strip() or str(CFG.get("mdblist_key") or "")
             if not key:
                 self._send(200, {"success": False, "error": "MDBList not configured"})
                 return
@@ -2940,7 +3168,7 @@ class Handler(BaseHTTPRequestHandler):
             if isinstance(want, list) and want:
                 wanted = {str(s).lower() for s in want}
                 ratings = [r for r in ratings
-                           if str(r.get("source", "")).lower() in wanted]
+                           if isinstance(r, dict) and str(r.get("source", "")).lower() in wanted]
             if err:
                 self._send(200, {"success": False, "error": err})
                 return
@@ -2956,12 +3184,13 @@ class Handler(BaseHTTPRequestHandler):
         if other:
             if method != "DELETE":
                 return self._send(405, {"error": "DELETE only"})
-            target_uid = other.group(1)
+            target_uid = urllib.parse.unquote(other.group(1))
             # Self-service: a member who just signed in may clear their own
             # forgotten app PIN; admins may clear anyone's.
             if not caller["admin"] and uid != target_uid:
                 return self._send(403, {"error": "admin required"})
             _app_pin_delete(target_uid)
+            _pin_clear_fails(target_uid)
             return self._send(200, {"success": True})
 
         if rel == "/Pin" and method == "GET":
@@ -2974,8 +3203,11 @@ class Handler(BaseHTTPRequestHandler):
             remaining = _pin_lock_remaining(uid)
             if remaining:
                 return self._send(429, {"retryAfterSeconds": remaining})
-            entered = str(self._read_body().get("pin") or "")
-            if entered == current:
+            body, err = self._read_body_strict()
+            if body is None:
+                return self._send(400, {"error": err})
+            entered = str(body.get("pin") or "")
+            if hmac.compare_digest(entered, current):
                 _pin_clear_fails(uid)
                 return self._send(200, {"valid": True})
             _pin_fail(uid)
@@ -2991,7 +3223,7 @@ class Handler(BaseHTTPRequestHandler):
             remaining = _pin_lock_remaining(uid)
             if remaining:
                 return self._send(429, {"retryAfterSeconds": remaining})
-            if current is not None and supplied != current:
+            if current is not None and not hmac.compare_digest(supplied, current):
                 _pin_fail(uid)
                 remaining = _pin_lock_remaining(uid)
                 if remaining:
@@ -3019,12 +3251,9 @@ class Handler(BaseHTTPRequestHandler):
         if not want or not secrets.compare_digest(got, want):
             self._send(403, {"error": "admin token required"})
             return
-        body = self._read_body()
-        # _provision runs OUTSIDE the _dispatch try/except, so a non-object JSON
-        # body raised AttributeError here and dropped the connection instead of
-        # answering.
-        if not isinstance(body, dict):
-            self._send(400, {"error": "body must be a JSON object"})
+        body, err = self._read_body_strict()
+        if body is None:
+            self._send(413 if err == "body too large" else 400, {"error": err})
             return
         username = str(body.get("username") or "").strip().lower()
         name = str(body.get("name") or username).strip()
@@ -3056,6 +3285,7 @@ class Handler(BaseHTTPRequestHandler):
                                  "name": rec.get("name") or name, "stale": True})
                 return
         if ok and isinstance(result, dict):
+            _persona_invalidate()
             if remove:
                 pins_update(pid, None, None)
             elif result.get("pin"):
@@ -3067,13 +3297,19 @@ class Handler(BaseHTTPRequestHandler):
 
     # -- SSE -----------------------------------------------------------------
     def _sse(self):
-        q: queue.Queue = queue.Queue()
-        with _io_lock:
+        q: queue.Queue = queue.Queue(maxsize=64)
+        with _subs_lock:
+            if len(_subscribers) >= _MAX_SSE:
+                return self._send(503, {"error": "too many stream subscribers"})
             _subscribers.append(q)
         try:
+            self._sent = True
+            self.close_connection = True
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Cache-Control", "no-cache")
+            self.send_header("X-Accel-Buffering", "no")
+            self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(b'data: {"type":"connected"}\n\n')
             self.wfile.flush()
@@ -3082,10 +3318,13 @@ class Handler(BaseHTTPRequestHandler):
             # Client stream transports that cap a connection below their 30s
             # receive timeout get a clean end-of-stream instead of timeout
             # errors when the server closes first.
-            deadline = time.time() + 22
-            while time.time() < deadline:
+            deadline = time.monotonic() + 22.0
+            while True:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    break
                 try:
-                    frame = q.get(timeout=max(0.1, min(5.0, deadline - time.time())))
+                    frame = q.get(timeout=max(0.1, min(5.0, rem)))
                     self.wfile.write(frame.encode("utf-8"))
                     self.wfile.flush()
                 except queue.Empty:
@@ -3093,12 +3332,12 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, OSError):
             pass
         finally:
-            with _io_lock:
+            with _subs_lock:
                 if q in _subscribers:
                     _subscribers.remove(q)
 
 
-def _parse_ms(value) -> float:
+def _parse_ms(value, default: float = 0.0) -> float:
     """Accept epoch-ms numbers or ISO-8601 strings."""
     if isinstance(value, (int, float)):
         return float(value)
@@ -3107,12 +3346,31 @@ def _parse_ms(value) -> float:
         import datetime
         return datetime.datetime.fromisoformat(s).timestamp() * 1000
     except Exception:
-        return 0.0
+        return default
+
+
+class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    _sem = threading.BoundedSemaphore(256)
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._sem.release()
+
+    def process_request(self, request, client_address):
+        self._sem.acquire()
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._sem.release()
+            raise
 
 
 def main():
     addr = ("127.0.0.1", int(CFG["port"]))
-    srv = ThreadingHTTPServer(addr, Handler)
+    srv = _BoundedThreadingHTTPServer(addr, Handler)
     print(f"moonbase-lite listening on {addr[0]}:{addr[1]} (data={DATA_DIR})", flush=True)
     srv.serve_forever()
 
