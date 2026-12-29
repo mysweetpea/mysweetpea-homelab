@@ -15,12 +15,16 @@ Jellyfin clients see:
 Any parse problem, crash, or unusual response passes through untouched, and
 nginx falls back to the app on :3000 if this process is down (fail-open).
 """
+from collections import OrderedDict
+import hashlib
 import http.client
 import json
 import os
+import re
 import sys
 import threading
 import time
+import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -37,123 +41,264 @@ def _drop(nm):
     return nm in DROP or "↑" in nm or "↓" in nm
 EXCLUDE_VIEWS = {"Movies by Year", "Shows by Year", "Movies by Language", "Shows by Language"}
 CACHE_TTL = 21600.0
+PARTIAL_TTL = 60.0
+CACHE_MAX = 256
+_MAX_REQ_BYTES = 2 * 1024 * 1024
+_MAX_RESP_BYTES = 10 * 1024 * 1024
+_COUNTS_BUDGET = 25.0
+MOUNT_RE = re.compile(r"^/jellyfin/[0-9a-fA-F-]{20,}/[^/]+/")
 
-_cache = {}   # auth -> {"t": float, "names": frozenset}  (per-user)
+_cache = OrderedDict()   # key -> {"t": float, "names": frozenset}
+_counts = OrderedDict()  # key -> {"t": float, "ttl": float, "map": dict}
+_me = OrderedDict()      # key -> {"t": float, "uid": str}
+_inflight = {}           # key -> threading.Event
 _lock = threading.Lock()
 HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
        "te", "trailers", "transfer-encoding", "upgrade", "accept-encoding",
        "content-length"}
 
 
-def _upstream(path, hdrs):
-    conn = http.client.HTTPConnection(*UPSTREAM, timeout=60)
-    conn.request("GET", path, headers=hdrs)
-    resp = conn.getresponse()
-    data = resp.read()
-    conn.close()
-    return resp.status, data
+def _mount_prefix(path):
+    m = MOUNT_RE.match(path or "")
+    return m.group(0) if m else "/jellyfin/"
 
 
-def _excluded_names(hdrs):
-    """Entry names owned by the year/language libraries. Per-user, cached 6h."""
-    key = _akey(hdrs)
-    now = time.time()
-    with _lock:
-        hit = _cache.get(key)
-        if hit and now - hit["t"] < CACHE_TTL:
-            return hit["names"]
-    names = set()
+def _hop_set(headers):
+    hop = set(HOP)
+    for k, v in headers:
+        if k.lower() == "connection":
+            for tok in v.split(","):
+                t = tok.strip().lower()
+                if t:
+                    hop.add(t)
+    return hop
+
+
+def _auth_headers(hdrs, path=""):
+    """Only auth + Accept headers for internal sub-requests (never If-None-Match etc.)."""
+    out = {"Accept": "application/json"}
+    for k, v in (hdrs.items() if isinstance(hdrs, dict) else hdrs):
+        low = k.lower()
+        if low in ("authorization", "x-emby-token", "x-mediabrowser-token"):
+            if "\r" not in v and "\n" not in v:
+                out[k] = v
+    if len(out) == 1 and path:
+        q = urllib.parse.parse_qs(urllib.parse.urlparse(path).query)
+        for k, vs in q.items():
+            if k.lower() in ("apikey", "api_key") and vs and vs[0].strip():
+                tok = vs[0].strip()
+                if not any(c in tok for c in ('"', "\r", "\n")):
+                    out["Authorization"] = 'MediaBrowser Token="%s"' % tok
+                break
+    return out
+
+
+def _auth_hash(auth_hdrs, prefix):
+    parts = sorted((k.lower(), v) for k, v in auth_hdrs.items() if k.lower() != "accept")
+    if not parts:
+        return ""
+    raw = prefix + "\0" + "\0".join("%s=%s" % kv for kv in parts)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _lru_put(cache, key, val):
+    cache[key] = val
+    cache.move_to_end(key)
+    while len(cache) > CACHE_MAX:
+        cache.popitem(last=False)
+
+
+def _upstream(path, hdrs, timeout=20):
+    conn = http.client.HTTPConnection(*UPSTREAM, timeout=timeout)
     try:
-        auth = {k: v for k, v in hdrs.items() if k.lower() == "authorization"}
-        st, data = _upstream("/jellyfin/UserViews", auth)
-        views = json.loads(data).get("Items", []) if st == 200 else []
-        for v in views:
-            if v.get("Name") in EXCLUDE_VIEWS and v.get("Id"):
-                st, data = _upstream("/jellyfin/Genres?ParentId=" + v["Id"], auth)
-                if st == 200:
-                    names.update(
-                        i.get("Name")
-                        for i in json.loads(data).get("Items", [])
-                        if i.get("Name")
-                    )
-    except Exception:
-        hit = _cache.get(key)
-        return hit["names"] if hit else frozenset()  # keep the last good set
-    with _lock:
-        _cache[key] = {"t": now, "names": frozenset(names)}
-    return _cache[key]["names"]
+        conn.request("GET", path, headers=hdrs)
+        resp = conn.getresponse()
+        data = resp.read(_MAX_RESP_BYTES + 1)
+        if len(data) > _MAX_RESP_BYTES:
+            return 502, b""
+        return resp.status, data
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
 
 
-_counts = {}   # auth -> {"t": float, "map": dict}   (per-user; UserData differs)
-_me = {}       # auth -> {"t": float, "uid": str}
-
-
-def _akey(hdrs):
-    for k, v in hdrs.items():
-        if k.lower() == "authorization":
-            return v
-    return ""
-
-
-def _uid(hdrs):
+def _uid(auth_hdrs, prefix="/jellyfin/"):
     """Caller's Jellyfin id (counts need a user context). Per-user, cached 6h."""
-    key = _akey(hdrs)
-    now = time.time()
-    hit = _me.get(key)
-    if hit and hit["uid"] and now - hit["t"] < CACHE_TTL:
-        return hit["uid"]
+    ah = _auth_hash(auth_hdrs, prefix)
+    if not ah:
+        return ""
+    now = time.monotonic()
+    with _lock:
+        hit = _me.get(ah)
+        if hit and hit["uid"] and now - hit["t"] < CACHE_TTL:
+            _me.move_to_end(ah)
+            return hit["uid"]
     uid = ""
     try:
-        _st, data = _upstream("/jellyfin/Users/Me", hdrs)
-        uid = str(json.loads(data).get("Id") or "").replace("-", "")
+        st, data = _upstream(prefix + "Users/Me", auth_hdrs, timeout=15)
+        if st == 200:
+            doc = json.loads(data)
+            if isinstance(doc, dict):
+                uid = str(doc.get("Id") or "").replace("-", "").strip()
     except Exception:
         pass
     if uid:
-        _me[key] = {"t": now, "uid": uid}
+        with _lock:
+            _lru_put(_me, ah, {"t": time.monotonic(), "uid": uid})
     return uid
 
 
-def _genre_counts(items, hdrs):
+def _excluded_names(hdrs, path=""):
+    """Entry names owned by the year/language libraries. Per-user, cached 6h."""
+    prefix = _mount_prefix(path)
+    auth = _auth_headers(hdrs, path)
+    uid = _uid(auth, prefix)
+    key = (prefix, uid) if uid else (prefix, _auth_hash(auth, prefix))
+    if not key[1]:
+        return frozenset()
+    now = time.monotonic()
+    with _lock:
+        hit = _cache.get(key)
+        if hit and now - hit["t"] < CACHE_TTL:
+            _cache.move_to_end(key)
+            return hit["names"]
+        stale = hit["names"] if hit else frozenset()
+    names = set()
+    complete = True
+    try:
+        st, data = _upstream(prefix + "UserViews", auth, timeout=15)
+        if st != 200:
+            return stale
+        doc = json.loads(data)
+        views = doc.get("Items") if isinstance(doc, dict) and isinstance(doc.get("Items"), list) else None
+        if views is None:
+            return stale
+        for v in views:
+            if isinstance(v, dict) and v.get("Name") in EXCLUDE_VIEWS and v.get("Id"):
+                pid = urllib.parse.quote(str(v["Id"]), safe="")
+                st2, data2 = _upstream(prefix + "Genres?ParentId=" + pid, auth, timeout=15)
+                if st2 != 200:
+                    complete = False
+                    continue
+                doc2 = json.loads(data2)
+                sub = doc2.get("Items") if isinstance(doc2, dict) and isinstance(doc2.get("Items"), list) else None
+                if sub is None:
+                    complete = False
+                    continue
+                names.update(
+                    i.get("Name") for i in sub
+                    if isinstance(i, dict) and isinstance(i.get("Name"), str) and i.get("Name")
+                )
+    except Exception:
+        return stale  # keep the last good set
+    result = frozenset(names | set(stale)) if not complete else frozenset(names)
+    if complete:
+        with _lock:
+            _lru_put(_cache, key, {"t": time.monotonic(), "names": result})
+    return result
+
+
+def _genre_counts(items, hdrs, path=""):
     """ItemCounts per genre: Moonfin drops every genre whose count is 0
     (all_genres_screen -> .where(itemCount > 0)), and AIOStreams sends none,
     which is what made the Genres tab say 'No Genre Found'.
     Keyed by the user id (stable across token rotation) not the auth token: a
     fresh sign-in used to re-run all the count queries (measured 26-28 s cold),
     and the queries now run in parallel instead of serially."""
-    uid = _uid(hdrs)
-    now = time.time()
+    prefix = _mount_prefix(path)
+    auth = _auth_headers(hdrs, path)
+    uid = _uid(auth, prefix)
     if not uid:
-        return (_counts.get(_akey(hdrs)) or {}).get("map", {})
-    hit = _counts.get(uid)
-    if hit and hit["map"] and now - hit["t"] < CACHE_TTL:
-        return hit["map"]
-    gids = [it.get("Id") for it in items if it.get("Id")]
+        return {}
+    ckey = (prefix, uid)
+    gids = list(dict.fromkeys(
+        it["Id"] for it in items
+        if isinstance(it, dict) and isinstance(it.get("Id"), str) and it["Id"]
+    ))
+    if not gids:
+        return {}
+    ev = None
+    while True:
+        now = time.monotonic()
+        with _lock:
+            hit = _counts.get(ckey)
+            fresh = bool(hit and hit["map"] and now - hit["t"] < hit.get("ttl", CACHE_TTL))
+            cached_map = dict(hit["map"]) if fresh else {}
+            stale_map = dict(hit["map"]) if (hit and hit["map"]) else {}
+            missing = [g for g in gids if g not in cached_map]
+            if fresh and not missing:
+                _counts.move_to_end(ckey)
+                return cached_map
+            waiter = _inflight.get(ckey)
+            if waiter is None:
+                ev = threading.Event()
+                _inflight[ckey] = ev
+                break
+        waiter.wait(timeout=_COUNTS_BUDGET)
 
-    def _one(gid):
-        try:
-            _st, data = _upstream(
-                "/jellyfin/Users/%s/Items?GenreIds=%s&Limit=1&Recursive=true"
-                "&EnableTotalRecordCount=true&IncludeItemTypes=Movie,Series" % (uid, gid), hdrs)
-            return gid, max(int(json.loads(data).get("TotalRecordCount") or 0), 1)
-        except Exception:
-            return gid, 1     # transient failure: keep the genre visible (count floor)
+    try:
+        uid_q = urllib.parse.quote(uid, safe="")
+        deadline = time.monotonic() + _COUNTS_BUDGET
 
-    out = {}
-    with ThreadPoolExecutor(max_workers=8) as ex:
-        for gid, n in ex.map(_one, gids):
-            out[gid] = n   # never 0: the client re-checks real items per genre
-    if out:
-        _counts[uid] = {"t": now, "map": out}
-    return out or (hit or {}).get("map", {})
+        def _one(gid):
+            rem = deadline - time.monotonic()
+            if rem <= 0.2:
+                return gid, stale_map.get(gid, 1), False
+            try:
+                gid_q = urllib.parse.quote(gid, safe="")
+                st, data = _upstream(
+                    "%sUsers/%s/Items?GenreIds=%s&Limit=1&Recursive=true"
+                    "&EnableTotalRecordCount=true&IncludeItemTypes=Movie,Series"
+                    % (prefix, uid_q, gid_q),
+                    auth, timeout=min(12.0, rem))
+                if st != 200:
+                    return gid, stale_map.get(gid, 1), False
+                doc = json.loads(data)
+                if not isinstance(doc, dict):
+                    return gid, stale_map.get(gid, 1), False
+                return gid, max(int(doc.get("TotalRecordCount") or 0), 1), True
+            except Exception:
+                return gid, stale_map.get(gid, 1), False
+
+        out = dict(cached_map)
+        good = dict(cached_map)
+        all_ok = True
+        any_ok = False
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            for gid, n, ok in ex.map(_one, missing):
+                out[gid] = n
+                if ok:
+                    good[gid] = n
+                    any_ok = True
+                else:
+                    all_ok = False
+        if any_ok:
+            ttl = CACHE_TTL if all_ok else PARTIAL_TTL
+            with _lock:
+                _lru_put(_counts, ckey, {"t": time.monotonic(), "ttl": ttl, "map": good})
+        return out
+    finally:
+        with _lock:
+            _inflight.pop(ckey, None)
+        ev.set()
 
 
 def _is_year(name):
-    return len(name) == 4 and name.isdigit()
+    return len(name) == 4 and name.isascii() and name.isdigit()
+
+
+def _has_parent_id(path):
+    q = urllib.parse.parse_qs(urllib.parse.urlparse(path or "").query)
+    return any(k.lower() == "parentid" and any(v.strip() for v in vs) for k, vs in q.items())
 
 
 def _clean_genres(items, root, excluded):
     out, seen = [], set()
     for it in items:
+        if not isinstance(it, dict):
+            continue
         nm = it.get("Name")
         if not isinstance(nm, str) or _drop(nm):
             continue
@@ -198,13 +343,13 @@ def _filter(data, path, hdrs):
         if isinstance(j, dict) and isinstance(j.get("Items"), list) and "Genres" not in j:
             if not j["Items"]:
                 return data, False
-            root = "ParentId=" not in path
-            excluded = _excluded_names(hdrs) if root else frozenset()
+            root = not _has_parent_id(path)
+            excluded = _excluded_names(hdrs, path) if root else frozenset()
             items = _clean_genres(j["Items"], root, excluded)
             if not root and len(items) == len(j["Items"]):
                 return data, False  # per-library list unchanged
             if root:
-                counts = _genre_counts(items, hdrs)
+                counts = _genre_counts(items, hdrs, path)
                 for it in items:
                     n = counts.get(it.get("Id"))
                     if n:
@@ -218,7 +363,7 @@ def _filter(data, path, hdrs):
                 j["TotalRecordCount"] = len(items)
             return json.dumps(j, ensure_ascii=False, separators=(",", ":")).encode(), True
         if isinstance(j, dict) and "Genres" in j:
-            j, changed = _clean_filters(j, _excluded_names(hdrs))
+            j, changed = _clean_filters(j, _excluded_names(hdrs, path))
             if changed:
                 return json.dumps(j, ensure_ascii=False, separators=(",", ":")).encode(), True
     except Exception:
@@ -226,42 +371,129 @@ def _filter(data, path, hdrs):
     return data, False
 
 
+def _read_chunked(rfile, limit):
+    out = bytearray()
+    while True:
+        line = rfile.readline(4096)
+        if not line or (len(line) == 4096 and not line.endswith(b"\n")):
+            raise ValueError("malformed chunk header")
+        clen = int(line.split(b";", 1)[0].strip(), 16)
+        if clen < 0:
+            raise ValueError("negative chunk length")
+        if clen == 0:
+            for _ in range(64):
+                tr = rfile.readline(4096)
+                if not tr or tr in (b"\r\n", b"\n"):
+                    return bytes(out)
+            raise ValueError("too many trailers")
+        if len(out) + clen > limit:
+            raise OverflowError("body too large")
+        rem = clen
+        while rem > 0:
+            part = rfile.read(rem)
+            if not part:
+                raise ValueError("truncated chunk")
+            out.extend(part)
+            rem -= len(part)
+        if rfile.readline(4) not in (b"\r\n", b"\n"):
+            raise ValueError("missing chunk CRLF")
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    timeout = 30
 
     def log_message(self, *a):
         pass
 
-    def _proxy(self):
+    def _read_req_body(self):
+        te = (self.headers.get("Transfer-Encoding") or "").lower()
+        cl = self.headers.get("Content-Length")
+        if te:
+            if cl is not None or "chunked" not in te:
+                self.close_connection = True
+                return None, 400
+            try:
+                return _read_chunked(self.rfile, _MAX_REQ_BYTES), None
+            except OverflowError:
+                self.close_connection = True
+                return None, 413
+            except ValueError:
+                self.close_connection = True
+                return None, 400
+        if cl is None:
+            return None, None
         try:
-            n = int(self.headers.get("Content-Length") or 0)
-            body = self.rfile.read(n) if n else None
-            hdrs = {k: v for k, v in self.headers.items() if k.lower() not in HOP}
+            n = int(cl)
+        except ValueError:
+            self.close_connection = True
+            return None, 400
+        if n < 0:
+            self.close_connection = True
+            return None, 400
+        if n > _MAX_REQ_BYTES:
+            self.close_connection = True
+            return None, 413
+        if n == 0:
+            return b"", None
+        body = self.rfile.read(n)
+        if len(body) < n:
+            self.close_connection = True
+            return None, 400
+        return body, None
+
+    def _proxy(self):
+        sent = False
+        conn = None
+        try:
+            body, err = self._read_req_body()
+            if err is not None:
+                self.send_error(err, "invalid or oversized request body")
+                return
+            req_hop = _hop_set(self.headers.items())
+            hdrs = {k: v for k, v in self.headers.items() if k.lower() not in req_hop}
             conn = http.client.HTTPConnection(*UPSTREAM, timeout=60)
             conn.request(self.command, self.path, body=body, headers=hdrs)
             resp = conn.getresponse()
-            data = resp.read()
-            conn.close()
-            if resp.status == 200:
+            raw_headers = resp.getheaders()
+            data = b"" if self.command == "HEAD" else resp.read(_MAX_RESP_BYTES + 1)
+            if len(data) > _MAX_RESP_BYTES:
+                self.send_error(502, "genre-filter response too large")
+                return
+            if self.command == "GET" and resp.status == 200:
                 data, changed = _filter(data, self.path, hdrs)
                 if changed:
                     sys.stderr.write("genre-filter: cleaned %s\n" % self.path.split("?")[0])
+            resp_hop = _hop_set(raw_headers)
+            sent = True
             self.send_response(resp.status)
-            for k, v in resp.getheaders():
-                if k.lower() in HOP or k.lower() == "content-length":
+            for k, v in raw_headers:
+                kl = k.lower()
+                if kl in resp_hop:
+                    if self.command == "HEAD" and kl == "content-length":
+                        self.send_header(k, v)
                     continue
                 self.send_header(k, v)
-            if resp.status not in (204, 304):
+            if self.command != "HEAD" and resp.status not in (204, 304):
                 self.send_header("Content-Length", str(len(data)))
             self.end_headers()
-            if resp.status not in (204, 304):
+            if self.command != "HEAD" and resp.status not in (204, 304):
                 self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
         except Exception as e:
             sys.stderr.write("genre-filter: proxy error (%s)\n" % e)
-            try:
-                self.send_error(502, "genre-filter upstream error")
-            except Exception:
-                pass
+            if not sent:
+                try:
+                    self.send_error(502, "genre-filter upstream error")
+                except Exception:
+                    pass
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
 
     do_GET = do_POST = do_PUT = do_DELETE = do_OPTIONS = do_HEAD = _proxy
 
@@ -285,8 +517,27 @@ def _selftest():
     print("selftest OK")
 
 
+class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    _sem = threading.BoundedSemaphore(128)
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._sem.release()
+
+    def process_request(self, request, client_address):
+        self._sem.acquire()
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._sem.release()
+            raise
+
+
 if __name__ == "__main__":
     if "--selftest" in sys.argv:
         _selftest()
     else:
-        ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()
+        _BoundedThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()

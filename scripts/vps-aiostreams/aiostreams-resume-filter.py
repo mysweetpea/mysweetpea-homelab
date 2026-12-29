@@ -17,6 +17,8 @@ import http.client
 import json
 import os
 import sys
+import threading
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import aios_enrich
@@ -26,6 +28,55 @@ PORT = int(os.environ.get("PORT", "3005"))
 HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
        "te", "trailers", "transfer-encoding", "upgrade", "accept-encoding",
        "content-length"}
+_MAX_UPSTREAM_BYTES = 10 * 1024 * 1024
+
+
+def _hop_set(headers):
+    hop = set(HOP)
+    for k, v in headers:
+        if k.lower() == "connection":
+            for tok in v.split(","):
+                t = tok.strip().lower()
+                if t:
+                    hop.add(t)
+    return hop
+
+
+def _extract_auth(headers, path):
+    auth = headers.get("Authorization") or ""
+    if auth:
+        return auth
+    tok = (headers.get("X-Emby-Token") or headers.get("X-MediaBrowser-Token") or "").strip()
+    if not tok:
+        q = urllib.parse.parse_qs(urllib.parse.urlparse(path or "").query)
+        for k, vs in q.items():
+            if k.lower() in ("apikey", "api_key") and vs and vs[0].strip():
+                tok = vs[0].strip()
+                break
+    if not tok or any(c in tok for c in ('"', "\r", "\n")):
+        return ""
+    return 'MediaBrowser Token="%s"' % tok
+
+
+def _overfetch_path(path):
+    """When StartIndex==0 and Limit is small, over-fetch so dedupe still fills Limit."""
+    parts = urllib.parse.urlsplit(path or "")
+    pairs = urllib.parse.parse_qsl(parts.query, keep_blank_values=True)
+    orig_limit = None
+    start_idx = 0
+    for k, v in pairs:
+        low = k.lower()
+        if low == "limit" and v.isascii() and v.isdigit():
+            orig_limit = int(v)
+        elif low == "startindex" and v.isascii() and v.isdigit():
+            start_idx = int(v)
+    if orig_limit is None or orig_limit <= 0 or orig_limit >= 200 or start_idx != 0:
+        return path, None
+    fetch_limit = min(max(orig_limit * 3, orig_limit + 20), 200)
+    new_pairs = [(k, str(fetch_limit) if k.lower() == "limit" else v) for k, v in pairs]
+    new_path = urllib.parse.urlunsplit(
+        (parts.scheme, parts.netloc, parts.path, urllib.parse.urlencode(new_pairs), parts.fragment))
+    return new_path, orig_limit
 
 
 def _dedupe(items):
@@ -34,9 +85,17 @@ def _dedupe(items):
         key = None
         if isinstance(it, dict):
             if (it.get("Type") or "") == "Episode":
-                key = it.get("SeriesId") or it.get("SeriesName") or it.get("Id")
+                sid, sname, iid = it.get("SeriesId"), it.get("SeriesName"), it.get("Id")
+                if isinstance(sid, str) and sid.strip():
+                    key = ("ep_id", sid.strip())
+                elif isinstance(sname, str) and sname.strip():
+                    key = ("ep_name", sname.strip().casefold())
+                elif isinstance(iid, str) and iid.strip():
+                    key = ("item", iid.strip())
             else:
-                key = it.get("Id")
+                iid = it.get("Id")
+                if isinstance(iid, str) and iid.strip():
+                    key = ("item", iid.strip())
         if key is not None:
             if key in seen:
                 continue
@@ -45,7 +104,7 @@ def _dedupe(items):
     return out
 
 
-def _filter(data, path="", auth=""):
+def _filter(data, path="", auth="", limit=None):
     """Resume payload -> deduped + hydrated payload. Returns (bytes, changed)."""
     try:
         j = json.loads(data)
@@ -56,6 +115,8 @@ def _filter(data, path="", auth=""):
     changed = False
     try:
         items = _dedupe(j["Items"])
+        if limit is not None and len(items) > limit:
+            items = items[:limit]
         if len(items) != len(j["Items"]):
             j["Items"] = items
             changed = True
@@ -78,39 +139,64 @@ def _filter(data, path="", auth=""):
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    timeout = 30
 
     def log_message(self, *a):
         pass
 
     def _proxy(self):
+        sent = False
+        conn = None
         try:
-            hdrs = {k: v for k, v in self.headers.items() if k.lower() not in HOP}
+            req_hop = _hop_set(self.headers.items())
+            hdrs = {k: v for k, v in self.headers.items() if k.lower() not in req_hop}
+            up_path, orig_limit = (
+                _overfetch_path(self.path) if self.command == "GET" else (self.path, None)
+            )
             conn = http.client.HTTPConnection(*UPSTREAM, timeout=60)
-            conn.request(self.command, self.path, headers=hdrs)
+            conn.request(self.command, up_path, headers=hdrs)
             resp = conn.getresponse()
-            data = resp.read()
-            conn.close()
-            if resp.status == 200:
-                data, changed = _filter(
-                    data, self.path, self.headers.get("Authorization", ""))
+            raw_headers = resp.getheaders()
+            data = b"" if self.command == "HEAD" else resp.read(_MAX_UPSTREAM_BYTES + 1)
+            oversized = len(data) > _MAX_UPSTREAM_BYTES
+            if self.command == "GET" and resp.status == 200 and not oversized:
+                auth = _extract_auth(self.headers, self.path)
+                data, changed = _filter(data, self.path, auth, limit=orig_limit)
                 if changed:
                     sys.stderr.write("resume-filter: deduped %s\n" % self.path.split("?")[0])
+            elif oversized:
+                self.send_error(502, "resume-filter response too large")
+                return
+            resp_hop = _hop_set(raw_headers)
+            sent = True
             self.send_response(resp.status)
-            for k, v in resp.getheaders():
-                if k.lower() in HOP or k.lower() == "content-length":
+            for k, v in raw_headers:
+                kl = k.lower()
+                if kl in resp_hop:
+                    if self.command == "HEAD" and kl == "content-length":
+                        self.send_header(k, v)
                     continue
                 self.send_header(k, v)
-            if resp.status not in (204, 304):
+            if self.command != "HEAD" and resp.status not in (204, 304):
                 self.send_header("Content-Length", str(len(data)))
             self.end_headers()
-            if resp.status not in (204, 304):
+            if self.command != "HEAD" and resp.status not in (204, 304):
                 self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
         except Exception as e:
             sys.stderr.write("resume-filter: proxy error (%s)\n" % e)
-            try:
-                self.send_error(502, "resume-filter upstream error")
-            except Exception:
-                pass
+            if not sent:
+                try:
+                    self.send_error(502, "resume-filter upstream error")
+                except Exception:
+                    pass
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
 
     do_GET = do_HEAD = _proxy
 
@@ -147,8 +233,27 @@ def _selftest():
     print("selftest OK")
 
 
+class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    _sem = threading.BoundedSemaphore(128)
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._sem.release()
+
+    def process_request(self, request, client_address):
+        self._sem.acquire()
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._sem.release()
+            raise
+
+
 if __name__ == "__main__":
     if "--selftest" in sys.argv:
         _selftest()
     else:
-        ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()
+        _BoundedThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()

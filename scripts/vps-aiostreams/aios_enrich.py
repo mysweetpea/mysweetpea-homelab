@@ -11,6 +11,8 @@ merges the requested fields back into the list items (cached per id, 6h).
 Used by aiostreams-pi-filter.py (all rows, NextUp, Latest, /Items) and
 aiostreams-resume-filter.py (Continue Watching).
 """
+from collections import OrderedDict
+import copy
 import http.client
 import json
 import os
@@ -30,8 +32,9 @@ HYD_MAP = {f.lower(): f for f in HYD_FIELDS}
 CACHE_TTL = 6 * 3600
 CACHE_MAX = 20000
 MISS_TTL = 300          # an empty/None answer (upstream blip) is retried after 5 min
+_MAX_UPSTREAM_BYTES = 10 * 1024 * 1024
 
-_cache = {}
+_cache = OrderedDict()
 _lock = threading.Lock()
 
 # Playable-trailer overrides: {itemId: "https://www.youtube.com/watch?v=..."}
@@ -48,14 +51,18 @@ def _trailer_map():
         st = os.stat(TRAILER_FIX_PATH)
     except OSError:
         return {}
+    sig = (st.st_mtime_ns, st.st_size)
     with _trailer_lock:
-        if _trailer["mtime"] != st.st_mtime:
+        if _trailer["mtime"] != sig:
             try:
-                with open(TRAILER_FIX_PATH) as fh:
-                    _trailer["map"] = json.load(fh) or {}
+                with open(TRAILER_FIX_PATH, "r", encoding="utf-8") as fh:
+                    loaded = json.load(fh)
+                if not isinstance(loaded, dict):
+                    raise ValueError("trailer_fix.json must be a JSON object")
+                _trailer["map"] = loaded
+                _trailer["mtime"] = sig
             except Exception:
-                _trailer["map"] = {}
-            _trailer["mtime"] = st.st_mtime
+                pass  # retain last good map; retry on next call
         return _trailer["map"]
 
 
@@ -97,16 +104,25 @@ def mount_prefix(path):
 
 def upstream_json(path, auth, timeout=20):
     """GET JSON from the AIOStreams app directly (never through a filter)."""
-    conn = http.client.HTTPConnection(*UPSTREAM, timeout=timeout)
+    if auth and ("\r" in auth or "\n" in auth):
+        return None
     hdrs = {"Accept": "application/json"}
     if auth:
         hdrs["Authorization"] = auth
-    conn.request("GET", path, headers=hdrs)
-    resp = conn.getresponse()
-    data = resp.read()
-    conn.close()
-    if resp.status != 200:
+    conn = http.client.HTTPConnection(*UPSTREAM, timeout=timeout)
+    try:
+        conn.request("GET", path, headers=hdrs)
+        resp = conn.getresponse()
+        data = resp.read(_MAX_UPSTREAM_BYTES + 1)
+        if resp.status != 200 or len(data) > _MAX_UPSTREAM_BYTES:
+            return None
+    except Exception:
         return None
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
     try:
         return json.loads(data)
     except Exception:
@@ -116,11 +132,14 @@ def upstream_json(path, auth, timeout=20):
 def _wanted(path):
     q = urllib.parse.parse_qs(urllib.parse.urlparse(path).query)
     out = set()
-    for v in q.get("Fields", []):
-        for f in v.split(","):
-            low = f.strip().lower()
-            if low in HYD_MAP:
-                out.add(low)
+    for k, vs in q.items():
+        if k.lower() != "fields":
+            continue
+        for v in vs:
+            for f in v.split(","):
+                low = f.strip().lower()
+                if low in HYD_MAP:
+                    out.add(low)
     return out
 
 
@@ -171,7 +190,7 @@ def hydrate_list(payload, path, auth):
         items = _items_of(payload)
         if not items:
             return False
-        now = time.time()
+        now = time.monotonic()
         ids = []
         for it in items:
             if not isinstance(it, dict):
@@ -182,13 +201,18 @@ def hydrate_list(payload, path, auth):
         if not ids:
             return False
         ids = list(dict.fromkeys(ids))
+        resolved = {}
+        to_fetch = []
         with _lock:
-            to_fetch = [
-                i for i in ids
-                if not (_cache.get(i) and now - _cache[i][0] <=
-                        (CACHE_TTL if _cache[i][1] else MISS_TTL))
-            ]
+            for i in ids:
+                hit = _cache.get(i)
+                if hit and now - hit[0] <= (CACHE_TTL if hit[1] else MISS_TTL):
+                    _cache.move_to_end(i)
+                    resolved[i] = hit[1]
+                else:
+                    to_fetch.append(i)
         fetched = {}
+        succeeded_ids = []
         for at in range(0, len(to_fetch), 100):
             chunk = to_fetch[at:at + 100]
             qs = urllib.parse.urlencode({
@@ -197,28 +221,42 @@ def hydrate_list(payload, path, auth):
             })
             data = upstream_json(mount_prefix(path) + "Items?" + qs, auth)
             if not isinstance(data, dict):
+                continue  # transport/non-200 failure: do NOT poison MISS_TTL cache
+            raw_items = data.get("Items")
+            if not isinstance(raw_items, list):
                 continue
-            for h in data.get("Items") or []:
+            succeeded_ids.extend(chunk)
+            for h in raw_items:
+                if not isinstance(h, dict):
+                    continue
                 hid = h.get("Id")
                 if isinstance(hid, str):
-                    fetched[hid] = {
-                        k: h.get(k) for k in HYD_FIELDS
-                        if h.get(k) not in (None, "", [])
-                    }
-        if to_fetch:
+                    slim = {}
+                    for k in HYD_FIELDS:
+                        v = h.get(k)
+                        if k == "ProviderIds":
+                            if isinstance(v, dict) and v:
+                                slim[k] = v
+                        elif not _missing(k, v):
+                            slim[k] = v
+                    fetched[hid] = slim
+        if succeeded_ids:
+            ts = time.monotonic()
             with _lock:
-                for iid in to_fetch:
-                    _cache[iid] = (now, fetched.get(iid, {}))
-                if len(_cache) > CACHE_MAX:
-                    _cache.clear()
+                for iid in succeeded_ids:
+                    slim = fetched.get(iid, {})
+                    _cache[iid] = (ts, slim)
+                    _cache.move_to_end(iid)
+                    resolved[iid] = slim
+                while len(_cache) > CACHE_MAX:
+                    _cache.popitem(last=False)
         changed = False
         for it in items:
             if not isinstance(it, dict):
                 continue
-            hit = _cache.get(it.get("Id"))
-            if not hit:
+            slim = resolved.get(it.get("Id"))
+            if not slim:
                 continue
-            slim = hit[1]
             for low in wanted:
                 f = HYD_MAP[low]
                 if f not in slim:
@@ -231,7 +269,8 @@ def hydrate_list(payload, path, auth):
                         changed = True
                     continue
                 if _missing(f, it.get(f)):
-                    it[f] = slim[f]
+                    val = slim[f]
+                    it[f] = copy.deepcopy(val) if isinstance(val, (list, dict)) else val
                     changed = True
         return changed
     except Exception:
