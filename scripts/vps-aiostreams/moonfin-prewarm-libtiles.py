@@ -4,7 +4,7 @@ Replays the exact Smart-TV boot shapes (from the 23:22 nginx log) so the next
 TV launch is all HITs: 170 libraries x 2 shapes per user, 3h TTL entries in
 the aios_api zone (served stale + refreshed in background after that).
 """
-import json, socket, ssl, sys, time, http.client
+import fcntl, json, os, socket, ssl, sys, time, http.client
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from urllib.parse import quote
@@ -23,14 +23,16 @@ F64 = "DateCreated%2CPremiereDate%2CPrimaryImageAspectRatio%2COfficialRating%2CO
 class SNIConn(http.client.HTTPSConnection):
     def __init__(self, timeout=60):
         ctx = ssl.create_default_context()
-        ctx.check_hostname = False
-        ctx.verify_mode = ssl.CERT_NONE
         super().__init__("127.0.0.1", 443, timeout=timeout, context=ctx)
         self._sni = HOST
 
     def connect(self):
         sock = socket.create_connection(("127.0.0.1", 443), self.timeout)
-        self.sock = self._context.wrap_socket(sock, server_hostname=self._sni)
+        try:
+            self.sock = self._context.wrap_socket(sock, server_hostname=self._sni)
+        except Exception:
+            sock.close()
+            raise
 
 
 def get(path, token):
@@ -39,6 +41,7 @@ def get(path, token):
         c.request("GET", path, headers={
             "Host": HOST,
             "Authorization": 'MediaBrowser Token="%s"' % token,
+            "X-Aios-Warm": "1",
             "User-Agent": "Mozilla/5.0 (SMART-TV; LINUX; Tizen 5.0) AppleWebKit/537.36",
         })
         r = c.getresponse()
@@ -49,16 +52,22 @@ def get(path, token):
 
 
 def login(slug, pin):
-    for attempt in range(4):
-        try:
-            return w.login_persona(slug, pin)
-        except Exception as exc:
-            print("  login %s retry %d: %s" % (slug, attempt, exc), flush=True)
-            time.sleep(25)
-    return None
+    try:
+        return w.login_persona(slug, pin)
+    except Exception as exc:
+        print("  login %s failed: %s" % (slug, str(exc)[:100]), flush=True)
+        return None
 
 
 def main():
+    lock_path = "/run/moonfin-prewarm-libtiles.lock"
+    os.makedirs(os.path.dirname(lock_path), exist_ok=True)
+    lock_fh = open(lock_path, "w")
+    try:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print("another prewarm run is active; exiting", flush=True)
+        return 1
     owner_tok, owner_uid = w.auth()
     tok = owner_tok
     views, _ = w.call("/UserViews", tok)
@@ -66,7 +75,9 @@ def main():
     print("views:", len(vids), flush=True)
     users = w.discover_users(tok, owner_uid)
     targets = [(owner_uid, owner_tok, "owner")]
-    for u in users[1:]:
+    for u in users:
+        if u.get("id") == owner_uid:
+            continue
         slug = next((s for s, e in pins.items() if isinstance(e, dict) and e.get("name") == u.get("name")), None)
         if not slug or not pins[slug].get("pin"):
             print("skip (no pin):", u.get("name"), flush=True); continue
@@ -101,7 +112,8 @@ def main():
                         bad.append((st, cache))
         print("%-10s %3d reqs in %.1fs, bad=%s" % (name, len(urls), time.time() - t0, bad), flush=True)
     print("stats:", stats, flush=True)
+    return 1 if stats["err"] else 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
