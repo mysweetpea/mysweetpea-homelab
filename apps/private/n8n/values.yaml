@@ -18,6 +18,9 @@ controllers:
           EXECUTIONS_DATA_PRUNE: "true"
           EXECUTIONS_DATA_MAX_AGE: "168"
           EXECUTIONS_DATA_HARD_PRUNE: "true"
+          # Allow $env.MSP_* expressions in workflows (secrets live in the
+          # n8n-secrets SealedSecret so workflow exports stay clean).
+          N8N_BLOCK_ENV_ACCESS_IN_NODE: "false"
         resources:
           requests:
             memory: 256Mi
@@ -28,6 +31,8 @@ controllers:
         envFrom:
         - secretRef:
             name: n8n-db-creds
+        - secretRef:
+            name: n8n-secrets
         image:
           repository: n8nio/n8n
           tag: "2.50.8"
