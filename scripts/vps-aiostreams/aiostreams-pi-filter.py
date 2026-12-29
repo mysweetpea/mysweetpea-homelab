@@ -58,7 +58,7 @@ MOBILE_TV = re.compile(r"Roku|CFNetwork|Darwin|Dalvik|okhttp", re.I)
 # what tells them apart. Phones get the same H.264-only lane as browsers and
 # Roku: x265 BluRay rips restart playback far more often than H.264 (41% vs 27%
 # of episode groups in the stream log), and every phone decodes H.264.
-MOONFIN_PHONE = re.compile(r'Client="Moonfin for (?:iOS|Android)"', re.I)
+MOONFIN_PHONE = re.compile(r'Client="Moonfin (?:for )?(?:iOS|Android)"', re.I)
 BITRATE_CAP = 12_000_000
 # Per-class streaming ceiling: measured cold usenet read is ~1.5-2.3 MB/s.  A
 # native desktop player buffers ahead and can take up to 20 Mbps; phones and
@@ -667,7 +667,7 @@ class _TTLCache:
 # ==========================================================================
 
 TEXT_SUB_CODECS = frozenset({
-    "srt", "subrip", "vtt", "webvtt", "ass", "ssa", "smi", "sami", "mov_text", "tx3g",
+    "srt", "subrip", "vtt", "webvtt", "ass", "ssa", "smi", "sami", "mov_text", "tx3g", "ttml",
 })
 IMAGE_SUB_CODECS = frozenset({
     "pgs", "pgssub", "hdmv_pgs_subtitle", "dvdsub", "dvd_subtitle",
@@ -678,15 +678,15 @@ TIZEN_UA = re.compile(r"SMART-TV|Tizen", re.I)
 WEBOS = re.compile(r"Web0S|webOS", re.I)
 # Separate Core phone apps (subject to H.264 lane) from Core TV/desktop native
 # AVPlayer/Media3 apps (same audio limits as phones, but hardware HEVC/4K OK).
-CORE_NATIVE_PHONE = re.compile(r'Client="Moonfin for (?:iOS|Android)"', re.I)
-CORE_NATIVE_TV = re.compile(r'Client="Moonfin for (?:Android TV|tvOS|macOS)"', re.I)
+CORE_NATIVE_PHONE = re.compile(r'Client="Moonfin (?:for )?(?:iOS|Android)"', re.I)
+CORE_NATIVE_TV = re.compile(r'Client="Moonfin (?:for )?(?:Android TV|tvOS|macOS)"', re.I)
 
 TIZEN_MAX_TEXT_TRACKS = 30
 ROKU_AAC_MAXCH = 6
 
 # Subtitle / audio title classifiers
 _RE_SIGNS_OR_FORCED = re.compile(
-    r"\b(?:forced|signs(?:\s*(?:&|and|\+)\s*songs)?|songs?\s*only)\b", re.I
+    r"(?<!non[- ])\b(?:forced|signs(?:\s*(?:&|and|\+)\s*songs)?|songs?\s*only|commentary|trivia|lyrics)\b", re.I
 )
 _RE_FULL_SUB = re.compile(r"\b(?:full|dialogue|dialog|complete)\b", re.I)
 _RE_SDH = re.compile(r"\b(?:sdh|cc|hi|hearing[\s_-]*impaired)\b", re.I)
@@ -720,7 +720,7 @@ AUDIO_OK = {
     "native_tv": frozenset({"aac", "mp3", "ac3", "eac3", "opus", "vorbis"}),
     "browser":   frozenset({"aac", "mp3", "opus", "vorbis", "flac", "wav"}),
 }
-DV_DROP = frozenset({"tizen"})
+DV_DROP = frozenset({"tizen", "webos", "roku", "phone", "browser"})
 VIDEO_OK = frozenset({"h264", "hevc", "vp9", "mpeg2video", "av1"})
 RESTRICTED_VIDEO = frozenset({"roku", "phone", "browser"})
 TV_DEFAULT_AUDIO_CLASSES = frozenset({"tizen", "webos", "roku"})
@@ -738,6 +738,7 @@ _AUD_ALIAS = {
     "mlp": "truehd",
     "mpeg": "mp3", "mpga": "mp3",
     "lpcm": "pcm", "pcm_s16le": "pcm", "pcm_s24le": "pcm", "pcm_s16be": "pcm", "pcm_f32le": "pcm",
+    "pcm_s20le": "pcm", "pcm_alaw": "pcm", "pcm_mulaw": "pcm",
 }
 _CONT_ALIAS = {"matroska": "mkv", "m4v": "mp4"}
 
@@ -1016,10 +1017,15 @@ def _profile_caps(dp):
     """Per-container direct-play caps from a Jellyfin DeviceProfile, or None."""
     if not isinstance(dp, dict):
         return None
-    dpp = _ci(dp, "DirectPlayProfiles")
+    raw_dpp = _ci(dp, "DirectPlayProfiles")
+    raw_silo = _ci(dp, "SiloDirectPlayProfiles")
+    dpp = raw_dpp
     if not isinstance(dpp, list) or not dpp:
-        dpp = _ci(dp, "SiloDirectPlayProfiles")
+        dpp = raw_silo
     if not isinstance(dpp, list) or not dpp:
+        if isinstance(raw_dpp, list) or isinstance(raw_silo, list):
+            return {"containers": {}, "maxch": {}, "maxw": {}, "maxh": {},
+                    "out_maxch": None, "disabled_video": set(), "disabled_ranges": {}}
         return None
 
     conts = {}
@@ -1073,36 +1079,56 @@ def _profile_caps(dp):
     }
 
     maxch, maxw, maxh = {}, {}, {}
+    disabled_video = set()
+    disabled_ranges = {}
     for cp in _ci(dp, "CodecProfiles") or []:
         if not isinstance(cp, dict):
             continue
+        if _ci(cp, "Container") or _ci(cp, "ApplyConditions"):
+            continue
         t = str(_ci(cp, "Type") or "").lower()
         raw_codecs = str(_ci(cp, "Codec") or "").strip().lower()
-        if not raw_codecs:
-            continue
         if t in ("videoaudio", "audio"):
-            codecs = [_codec_alias(x, _AUD_ALIAS) for x in raw_codecs.split(",") if x.strip()]
+            codecs = ([_codec_alias(x, _AUD_ALIAS) for x in raw_codecs.split(",") if x.strip()]
+                      if raw_codecs else ["*"])
         elif t == "video":
-            codecs = [_codec_alias(x, _VID_ALIAS) for x in raw_codecs.split(",") if x.strip()]
+            codecs = ([_codec_alias(x, _VID_ALIAS) for x in raw_codecs.split(",") if x.strip()]
+                      if raw_codecs else ["*"])
         else:
             continue
         for cond in _ci(cp, "Conditions") or []:
             if not isinstance(cond, dict):
                 continue
-            if str(_ci(cond, "Condition") or "") != "LessThanEqual":
+            cname = str(_ci(cond, "Condition") or "").lower()
+            prop = str(_ci(cond, "Property") or "").lower()
+            raw_val = _ci(cond, "Value")
+            if (t == "video" and cname == "equals" and prop == "videoprofile"
+                    and str(raw_val or "").strip().lower() == "none"):
+                disabled_video.update(codecs)
+                continue
+            if (t == "video" and cname == "notequals"
+                    and prop == "videorangetype" and raw_val):
+                for tok in str(raw_val).split("|"):
+                    tk = _range_key(tok)
+                    if tk:
+                        for codec in codecs:
+                            disabled_ranges.setdefault(codec, set()).add(tk)
+                continue
+            if cname != "lessthanequal":
                 continue
             try:
-                val = int(_ci(cond, "Value"))
+                val = int(raw_val)
             except (TypeError, ValueError):
                 continue
-            prop = str(_ci(cond, "Property") or "")
+            if val <= 0:
+                continue
             for codec in codecs:
                 if t in ("videoaudio", "audio"):
-                    if prop == "AudioChannels" and (codec not in maxch or val > maxch[codec]):
+                    if prop == "audiochannels" and (codec not in maxch or val < maxch[codec]):
                         maxch[codec] = val
-                elif prop == "Width" and (codec not in maxw or val > maxw[codec]):
+                elif prop == "width" and (codec not in maxw or val < maxw[codec]):
                     maxw[codec] = val
-                elif prop == "Height" and (codec not in maxh or val > maxh[codec]):
+                elif prop == "height" and (codec not in maxh or val < maxh[codec]):
                     maxh[codec] = val
 
     out_maxch = None
@@ -1113,7 +1139,7 @@ def _profile_caps(dp):
             v = int(_ci(tp, "MaxAudioChannels"))
         except (TypeError, ValueError):
             continue
-        if out_maxch is None or v > out_maxch:
+        if v > 0 and (out_maxch is None or v < out_maxch):
             out_maxch = v
 
     return {
@@ -1122,6 +1148,8 @@ def _profile_caps(dp):
         "maxw": maxw,
         "maxh": maxh,
         "out_maxch": out_maxch,
+        "disabled_video": disabled_video,
+        "disabled_ranges": disabled_ranges,
     }
 
 
@@ -1176,6 +1204,8 @@ _NON_GROUP_TOKENS = frozenset({
     "dl", "rip", "hdr", "sdr", "10bit", "8bit", "x264", "x265", "h264", "h265",
     "hevc", "avc", "aac", "ac3", "eac3", "dts", "ddp", "remux", "bluray",
     "webrip", "web", "hd", "uhd", "proper", "repack", "internal", "multi", "dual",
+    "2160p", "1080p", "720p", "480p", "4k", "eng", "jap", "jpn", "esub", "subs",
+    "amzn", "nf", "dsnp", "hmax", "atvp",
 })
 
 
@@ -1222,7 +1252,8 @@ def _trusted_groups():
                 ok[g] = ok.get(g, 0) + 1
         for nm, in con.execute(
             "SELECT name FROM usenet_library "
-            "WHERE status='failed' AND error_code = 'archive_damaged'"
+            "WHERE status='failed' AND error_code = 'archive_damaged' "
+            "AND added_at >= ?", (ago,)
         ):
             g = _group_of(nm)
             if g:
@@ -1333,11 +1364,13 @@ def _inspect_source(ms):
                 dflt_audio = s
             raw_lang = s.get("Language")
             if raw_lang:
-                any_audio_lang = True
                 if _norm_lang(raw_lang) == "en":
+                    any_audio_lang = True
                     title = str(s.get("Title") or s.get("DisplayTitle") or "")
                     if not (title and _RE_COMMENTARY.search(title)):
                         en_audio = True
+                elif _norm_lang(raw_lang):
+                    any_audio_lang = True
         elif stype == "Subtitle":
             if _is_text_sub_stream(s):
                 nsub += 1
@@ -1355,9 +1388,12 @@ def _inspect_source(ms):
         width = height = 0
 
     vr = str(video.get("VideoRangeType") or video.get("VideoRange") or "").upper()
+    if vr == "UNKNOWN":
+        vr = str(video.get("VideoRange") or "").upper()
     is_dv_only = (
         ("DOVI" in vr or "DOLBY" in vr)
         and "SDR" not in vr and "HDR" not in vr and "HLG" not in vr
+        and "EL" not in vr and "INVALID" not in vr
     )
 
     acodec = _codec_alias((dflt or {}).get("Codec"), _AUD_ALIAS)
@@ -1395,8 +1431,9 @@ def _inspect_source(ms):
                 bad = [l for l in others if l not in ("english", "multi", "unknown", "original", "dubbed")]
                 fn = str(meta.get("filename") or "").lower()
                 foreign_fn = re.search(
-                    r"\b(?:german|deutsch|french|francais|français|spanish|espanol|portuguese|"
-                    r"italian|russian|turkish|hindi|korean|chinese|japanese|vostfr|truefrench|dublado)\b", fn
+                    r"\b(?:german|deutsch|ger|french|francais|français|fre|spanish|espanol|spa|"
+                    r"castellano|portuguese|por|italian|ita|russian|rus|turkish|tur|hindi|"
+                    r"korean|kor|chinese|chi|polish|dutch|swedish|vostfr|truefrench|vff|vfq|vf|dublado)\b", fn
                 )
                 if not bad and not foreign_fn:
                     dual_only = True
@@ -1407,6 +1444,7 @@ def _inspect_source(ms):
         "vcodec": vcodec,
         "width": width,
         "height": height,
+        "video_range_type": vr,
         "is_dv_only": is_dv_only,
         "has_audio": dflt is not None,
         "acodec": acodec,
@@ -1428,10 +1466,21 @@ def _default_audio(ms):
     return _pick_default_audio(ms)
 
 
+def _range_key(v):
+    return re.sub(r"[^a-z0-9]", "", str(v or "").lower())
+
+
+def _cap_min(mapping, key):
+    vals = [mapping[k] for k in (key, "*") if k in mapping and mapping[k]]
+    return min(vals) if vals else None
+
+
 def _match_container_entry(containers, caps):
     """Find matching DirectPlayProfiles entry across comma-separated Container tokens."""
     cmap = caps["containers"]
     if not containers:
+        if not cmap:
+            return None, False
         return cmap.get("*"), True   # unknown container: don't reject unless specific check fails
     for c in containers:
         if c in cmap:
@@ -1445,10 +1494,13 @@ def _video_ok(info, cls, caps):
     """Single source of truth for video direct-playability (DV_DROP always enforced)."""
     if cls is None:
         return True
-    if cls in DV_DROP and info["is_dv_only"]:
+    if info["is_dv_only"] and (cls in DV_DROP or (cls == "native_tv" and caps is None)):
         return False
     vcodec = info["vcodec"]
-    if caps is None and cls != "native_tv" and info["width"] >= 3800 and vcodec == "h264":
+    maxw_lim = _cap_min(caps["maxw"], vcodec) if caps is not None else None
+    maxh_lim = _cap_min(caps["maxh"], vcodec) if caps is not None else None
+    if (cls != "native_tv" and info["width"] >= 3800 and vcodec == "h264"
+            and maxw_lim is None and maxh_lim is None):
         # Limited players (Tizen/Roku/phone/browser/Core phone) have no profile
         # saying they decode 4K H.264; keep 1080p H.264 above it.
         return False
@@ -1457,17 +1509,26 @@ def _video_ok(info, cls, caps):
         if not matched:
             return False
         if not vcodec:
-            return cls not in RESTRICTED_VIDEO
+            return False
+        disabled_v = caps.get("disabled_video") or set()
+        if vcodec in disabled_v or "*" in disabled_v:
+            return False
+        vrk = _range_key(info.get("video_range_type"))
+        if vrk:
+            dr = caps.get("disabled_ranges") or {}
+            blocked = (dr.get(vcodec) or set()) | (dr.get("*") or set())
+            if vrk in blocked:
+                return False
         if entry is not None and entry["video"] is not None and vcodec not in entry["video"]:
             return False
-        if info["width"] and caps["maxw"].get(vcodec) and info["width"] > caps["maxw"][vcodec]:
+        if info["width"] and maxw_lim and info["width"] > maxw_lim:
             return False
-        if info["height"] and caps["maxh"].get(vcodec) and info["height"] > caps["maxh"][vcodec]:
+        if info["height"] and maxh_lim and info["height"] > maxh_lim:
             return False
         return True
     if cls in RESTRICTED_VIDEO:
         return vcodec == "h264"
-    if vcodec and vcodec not in VIDEO_OK:
+    if not vcodec or vcodec not in VIDEO_OK:
         return False
     return True
 
@@ -1487,16 +1548,14 @@ def _audio_ok(info, cls, caps):
             return False
         if entry is not None and entry["audio"] is not None and acodec not in entry["audio"]:
             return False
-        lim = caps["maxch"].get(acodec)
-        if lim and cls == "roku" and acodec == "aac":
-            lim = max(lim, ROKU_AAC_MAXCH)
-        if lim and info["ach"] == 0 and not (cls == "roku" and acodec == "aac"):
-            return False  # unknown channels under a stereo/profile cap: be conservative
+        lim = _cap_min(caps["maxch"], acodec)
+        if lim and info["ach"] == 0:
+            return False
         if lim and info["ach"] > lim:
             return False
-        # Roku's audio support is the TV's EDID (profile replaces static row).
-        # Non-Roku players keep AUDIO_OK as a hard upper bound.
-        if cls != "roku" and acodec not in AUDIO_OK.get(cls, ()):
+        # Trust an explicit DeviceProfile audio allow-list when present; only
+        # fall back to the static per-class row when the profile leaves audio open.
+        if (entry is None or entry["audio"] is None) and cls != "roku" and acodec not in AUDIO_OK.get(cls, ()):
             return False
         return True
     return acodec in AUDIO_OK.get(cls, ())
@@ -1584,14 +1643,16 @@ def _dual_hint(info, orig_lang, lang, comp):
 def _compliance_class(info, orig_lang, prefer_eng):
     comp = _en_class(info, orig_lang)
     lang = _lang_tier(info, orig_lang, prefer_eng)
-    return 4 if _dual_hint(info, orig_lang, lang, comp) else comp
+    return 1 if _dual_hint(info, orig_lang, lang, comp) else comp
 
 
-def _stream_quality_bonus(info, trusted):
+def _stream_quality_bonus(info, trusted, bitrate_cap=None):
     bonus = 2 if (info["group"] and info["group"] in trusted) else 0
     bonus += _QUALITY_BONUS.get(info["quality"], 0)
     br = info["bitrate"]
     w = info["width"]
+    if bitrate_cap and br > bitrate_cap:
+        bonus -= 4
     if br >= 10_000_000:
         bonus += 4
     elif br >= 6_000_000:
@@ -1602,13 +1663,14 @@ def _stream_quality_bonus(info, trusted):
         bonus += 1
     elif br and w >= 1260 and br < 1_200_000:
         bonus -= 3
-    if br and w >= 3800 and br < 5_000_000:
+    if br and w >= 3800 and 1_200_000 <= br < 5_000_000:
         bonus -= 3
     return bonus
 
 
 def _src_rank_info(info, cls, orig_lang=None, prefer_eng=False, caps=None,
-                   video_only=False, subs_cap=True, trusted=frozenset()):
+                   video_only=False, subs_cap=True, trusted=frozenset(),
+                   bitrate_cap=None):
     """Numeric rank for an inspected MediaSource; None = not direct-playable."""
     if cls == "tizen" and subs_cap and info["nsub"] > TIZEN_MAX_TEXT_TRACKS:
         return None
@@ -1643,13 +1705,13 @@ def _src_rank_info(info, cls, orig_lang=None, prefer_eng=False, caps=None,
         elif not acodec:
             rank += 1
 
-    rank += _stream_quality_bonus(info, trusted)
+    rank += _stream_quality_bonus(info, trusted, bitrate_cap=bitrate_cap)
     lang = _lang_tier(info, orig_lang, prefer_eng)
 
     if orig_lang and orig_lang != "en":
         comp = _en_class(info, orig_lang)
         if _dual_hint(info, orig_lang, lang, comp):
-            lang, comp, rank = 3, 4, rank - 1
+            lang, comp, rank = 3, 1, rank - 1
         # Tier 2: full English text subs + original or English default (comp 2..4)
         # Tier 1: partial English (dub without subs, orig+secondary dub without
         #         subs, or foreign+subs)
@@ -1682,6 +1744,7 @@ def _fix_media_sources(j, ua, auth="", item_hint=None, caps=None):
         return False
 
     cls = _client_class(ua, auth)
+    br_cap = _bitrate_cap(ua, auth)
     infos = [_inspect_source(s) for s in ms]
     prefer_eng = any(info["dflt_lang"] == "en" for info in infos)
     orig = _orig_lang(j, item_hint) if any(info["dflt_lang"] != "en" for info in infos) else None
@@ -1689,7 +1752,8 @@ def _fix_media_sources(j, ua, auth="", item_hint=None, caps=None):
 
     if cls is None:
         scored = [
-            (-_src_rank_info(info, None, orig, prefer_eng, None, trusted=trusted), i, s)
+            (-_src_rank_info(info, None, orig, prefer_eng, None, trusted=trusted,
+                              bitrate_cap=br_cap), i, s)
             for i, (s, info) in enumerate(zip(ms, infos))
         ]
         keep = [s for _, _, s in sorted(scored)]
@@ -1706,6 +1770,7 @@ def _fix_media_sources(j, ua, auth="", item_hint=None, caps=None):
             r = _src_rank_info(
                 info, cls, orig, prefer_eng, caps,
                 video_only=video_only, subs_cap=subs_cap, trusted=trusted,
+                bitrate_cap=br_cap,
             )
             if r is not None:
                 out.append((r, i, s, info))
@@ -1788,7 +1853,11 @@ def _fix_tv_subtitles(j, path, ua):
             continue
         cands.sort(key=lambda x: (x[0], x[1], x[2]))
         best = cands[0][3]
-        if ms.get("DefaultSubtitleStreamIndex") != best.get("Index") or not best.get("IsDefault"):
+        has_extra_default = any(bool(s.get("IsDefault")) and s is not best for s in subs)
+        if (best.get("Index") is not None and
+                (ms.get("DefaultSubtitleStreamIndex") != best.get("Index")
+                 or not best.get("IsDefault")
+                 or has_extra_default)):
             ms["DefaultSubtitleStreamIndex"] = best.get("Index")
             for s in subs:
                 want = s is best
@@ -1838,7 +1907,15 @@ def _trim_unpinned_playbackinfo(j, path, req_body=None):
 # Cold-cache orig-language prime + uncapped Search API fallback
 # ==========================================================================
 
-def _prime_item_orig(path, item_id, auth, ua):
+def _query_api_key(path):
+    _, _, q = (path or "").partition("?")
+    for k, v in urllib.parse.parse_qsl(q, keep_blank_values=True):
+        if k.lower() == "api_key" and v:
+            return v
+    return ""
+
+
+def _prime_item_orig(path, item_id, auth, ua, api_key=""):
     """Warm _ITEM_ORIG for a cold PlaybackInfo; returns fetched item (or None) for reuse."""
     norm_id = _norm_guid(item_id)
     if _ITEM_ORIG.get(norm_id) is not None or _ORIG_TRIED.get(norm_id):
@@ -1846,7 +1923,7 @@ def _prime_item_orig(path, item_id, auth, ua):
     m = _RE_PLAYBACKINFO.match(path.split("?", 1)[0])
     if not m:
         return None
-    item = _upstream_item_json(m.group(1), m.group(2), auth, ua)
+    item = _upstream_item_json(m.group(1), m.group(2), auth, ua, api_key=api_key)
     if not isinstance(item, dict):
         _ORIG_TRIED.set(norm_id, True, _ORIG_MISS_TTL)
         return None
@@ -1866,6 +1943,7 @@ _SEARCH_TTL = 600
 _SEARCH_MISS_TTL = 20
 _SEARCH = _TTLCache(maxsize=250)
 _ADMIN_BASIC = None
+_ADMIN_BASIC_AT = 0.0
 _CFG_FILE = "/opt/moonbase-lite/config.json"
 
 _LANG3 = {
@@ -1878,7 +1956,13 @@ _LANG3 = {
     "czech": "ces", "greek": "ell", "hebrew": "heb", "thai": "tha",
     "vietnamese": "vie", "indonesian": "ind", "ukrainian": "ukr",
     "romanian": "ron", "hungarian": "hun", "bulgarian": "bul",
+    "malay": "msa", "tagalog": "tgl", "filipino": "fil",
+    "slovak": "slk", "croatian": "hrv", "serbian": "srp",
 }
+_LANG3_IGNORE = frozenset({
+    "unknown", "und", "undetermined", "none", "null", "dual", "multi",
+    "original", "dubbed", "zxx", "mis", "mul",
+})
 _CH_COUNT = {
     "1.0": 1, "2.0": 2, "2": 2, "3.0": 3, "5.1": 6, "6.0": 6, "6": 6, "7.1": 8, "8.0": 8,
 }
@@ -1889,7 +1973,7 @@ _RES_DIM = {
 _AUDIO_TAG_CODEC = {
     "AAC": "aac", "DD+": "eac3", "EAC3": "eac3", "DDP": "eac3",
     "DD": "ac3", "AC3": "ac3", "DTS": "dts", "DTS-HD": "dts", "DTS-HD MA": "dts",
-    "TRUEHD": "truehd", "ATMOS": "eac3", "FLAC": "flac", "OPUS": "opus",
+    "TRUEHD": "truehd", "FLAC": "flac", "OPUS": "opus",
     "MP3": "mp3", "PCM": "pcm", "LPCM": "pcm",
 }
 
@@ -1898,7 +1982,13 @@ def _lang3(name):
     s = str(name or "").strip().lower()
     if not s:
         return ""
+    if s in _LANG3_IGNORE:
+        return ""
+    if "portuguese" in s:
+        return "por"
     first = s.split()[0]
+    if first in _LANG3_IGNORE:
+        return ""
     return _LANG3.get(s) or _LANG3.get(first) or first[:3]
 
 
@@ -1912,9 +2002,11 @@ def _channels(v):
 
 
 def _admin_basic():
-    global _ADMIN_BASIC
-    if _ADMIN_BASIC is not None:
+    global _ADMIN_BASIC, _ADMIN_BASIC_AT
+    if _ADMIN_BASIC:
         return _ADMIN_BASIC
+    if _ADMIN_BASIC == "" and time.monotonic() - _ADMIN_BASIC_AT < 60.0:
+        return ""
     try:
         with open(_CFG_FILE) as f:
             cfg = json.load(f)
@@ -1924,6 +2016,7 @@ def _admin_basic():
         ) if u and p else ""
     except Exception:
         _ADMIN_BASIC = ""
+    _ADMIN_BASIC_AT = time.monotonic()
     return _ADMIN_BASIC
 
 
@@ -1939,10 +2032,6 @@ def _search_id(item):
             tm = _RE_TMDB_PATH.search(path)
             if tm:
                 sid = "tmdb:%s" % tm.group(1)
-        if not sid and pids.get("Tmdb"):
-            sid = "tmdb:%s" % pids["Tmdb"]
-        if not sid:
-            sid = pids.get("Imdb")
         se, ep = item.get("ParentIndexNumber"), item.get("IndexNumber")
         if sid and se is not None and ep is not None:
             return "series", "%s:%s:%s" % (sid, se, ep)
@@ -1952,7 +2041,10 @@ def _search_id(item):
     if pids.get("Tmdb"):
         return "movie", "tmdb:%s" % pids["Tmdb"]
     m = _RE_MOVIE_ID.search(path)
-    return ("movie", m.group(1)) if m else None
+    if m:
+        return "movie", m.group(1)
+    tm = _RE_TMDB_PATH.search(path)
+    return ("movie", "tmdb:%s" % tm.group(1)) if tm else None
 
 
 def _search_streams(kind, sid):
@@ -1983,14 +2075,30 @@ def _search_streams(kind, sid):
     return _SEARCH.get_or_load(key, _load, _SEARCH_TTL, miss_ttl=_SEARCH_MISS_TTL)
 
 
+_RE_DV_TAG = re.compile(r"\bDV\d*\b")
+
+
 def _visual_range(p):
     tags = {str(t).strip().upper() for t in (p.get("visualTags") or []) if t}
-    has_dv = any("DV" == t or "DOVI" in t or "DOLBY" in t for t in tags)
-    has_hdr = any("HDR" in t or "HLG" in t for t in tags)
+    if not tags:
+        return "", ""
+    has_dv = any(_RE_DV_TAG.search(t) or "DOVI" in t or "DOLBY" in t for t in tags)
+    has_hdr10p = any("HDR10+" in t or "HDR10PLUS" in t for t in tags)
+    has_hlg = any("HLG" in t for t in tags)
+    has_hdr10 = any("HDR10" in t for t in tags)
+    has_hdr = any(("HDR" in t and "NOHDR" not in t and "NON-HDR" not in t) or "HLG" in t for t in tags)
     if has_dv and has_hdr:
+        if has_hdr10p:
+            return "HDR", "DOVIWithHDR10Plus"
+        if has_hlg and not has_hdr10:
+            return "HDR", "DOVIWithHLG"
         return "HDR", "DOVIWithHDR10"
     if has_dv:
         return "HDR", "DOVI"
+    if has_hdr10p:
+        return "HDR", "HDR10Plus"
+    if has_hlg and not has_hdr10:
+        return "HDR", "HLG"
     if has_hdr:
         return "HDR", "HDR10"
     return "SDR", "SDR"
@@ -2057,8 +2165,10 @@ def _ms_from_stream(s):
     if not any(x["Type"] == "Audio" for x in streams):
         tags = p.get("audioTags") or []
         if tags:
-            tag = str(tags[0]).strip().upper()
-            codec = _AUDIO_TAG_CODEC.get(tag, _codec_alias(tag, _AUD_ALIAS))
+            upper_tags = [str(x).strip().upper() for x in tags if x]
+            concrete = [t for t in upper_tags if t != "ATMOS"]
+            tag = concrete[0] if concrete else upper_tags[0]
+            codec = _AUDIO_TAG_CODEC.get(tag, "" if tag == "ATMOS" else _codec_alias(tag, _AUD_ALIAS))
             chs = p.get("audioChannels") or []
             langs = p.get("languages") or []
             a_idx = 1 if v_idx == 0 else 0
@@ -2099,7 +2209,7 @@ def _ms_from_stream(s):
             while idx in used_idx:
                 idx += 1
         used_idx.add(idx)
-        sub_codec = str(t.get("codec") or "subrip").strip().lower()
+        sub_codec = str(t.get("codec") or "").strip().lower()
         is_text = sub_codec in TEXT_SUB_CODECS
         streams.append({
             "Type": "Subtitle", "Index": idx,
@@ -2115,7 +2225,11 @@ def _ms_from_stream(s):
 
     dur = p.get("duration")
     try:
-        dur_sec = float(dur) if dur else (float(s.get("duration") or 0) / 1000.0)
+        if isinstance(dur, str) and ":" in dur:
+            parts = [float(x) for x in dur.strip().split(":")]
+            dur_sec = sum(v * (60 ** i) for i, v in enumerate(reversed(parts)))
+        else:
+            dur_sec = float(dur) if dur else (float(s.get("duration") or 0) / 1000.0)
         ticks = int(dur_sec * 10_000_000) if dur_sec > 0 else 0
     except (TypeError, ValueError):
         dur_sec = 0.0
@@ -2176,6 +2290,7 @@ def _search_pick(item, caps, cls, max_br=0):
             r = _src_rank_info(
                 info, cls, orig, prefer_eng, caps,
                 video_only=False, subs_cap=subs_cap, trusted=trusted,
+                bitrate_cap=max_br or None,
             )
             if r is not None:
                 out.append((r, i, m, info))
@@ -2194,7 +2309,9 @@ def _search_pick(item, caps, cls, max_br=0):
         return None
 
     if max_br:
-        within = [x for x in ranked if not x[3]["bitrate"] or x[3]["bitrate"] <= max_br]
+        within = [x for x in ranked if 0 < x[3]["bitrate"] <= max_br]
+        if not within:
+            within = [x for x in ranked if not x[3]["bitrate"]]
         if within:
             ranked = within
 
@@ -2222,7 +2339,8 @@ def _profile_fix_playbackinfo(j, path, ua, auth, caps, primed_item=None):
     if not m:
         return False
     prefix, raw_item_id = m.group(1), m.group(2)
-    item = primed_item if isinstance(primed_item, dict) else _upstream_item_json(prefix, raw_item_id, auth, ua)
+    api_key = _query_api_key(path)
+    item = primed_item if isinstance(primed_item, dict) else _upstream_item_json(prefix, raw_item_id, auth, ua, api_key=api_key)
     if not isinstance(item, dict):
         return False
 
@@ -2231,21 +2349,21 @@ def _profile_fix_playbackinfo(j, path, ua, auth, caps, primed_item=None):
     if isinstance(item.get("MediaSources"), list) and item["MediaSources"]:
         if len(item["MediaSources"]) >= 2:
             _fix_media_sources(item, ua, auth, raw_item_id, caps=caps)
-        require_h264 = _limited(ua, auth) and not (caps is not None and cls == "roku")
+        require_h264 = _limited(ua, auth) and caps is None
         _filt_obj(item, require_h264, max_br)
         cands = item.get("MediaSources") or []
 
     picked = None
     via = ""
-    if cands and _fully_playable(cands[0], cls, caps, subs_cap=False) is True:
+    cands_br = _derived_bitrate(cands[0]) if cands else 0
+    if (cands and _fully_playable(cands[0], cls, caps, subs_cap=False) is True
+            and (not max_br or cands_br <= max_br)):
         picked = cands[0]
     if picked is None:
         picked = _search_pick(item, caps, cls, max_br=max_br)
         if picked is not None:
             via = " via search"
-    if (picked is None and cands
-            and not _video_playable(ms[0], cls, caps)
-            and _video_playable(cands[0], cls, caps)):
+    if picked is None and cands and _fully_playable(cands[0], cls, caps, subs_cap=False) is True:
         picked = cands[0]
     if picked is None:
         return False
@@ -2298,7 +2416,8 @@ def _filter(data, ua, path, auth, req_body=None):
 
     caps = _caps_from_body(req_body)
     if caps:
-        _caps_store(auth, caps)
+        if caps.get("containers"):
+            _caps_store(auth, caps)
     else:
         caps = _caps_get(auth)
 
@@ -2306,7 +2425,7 @@ def _filter(data, ua, path, auth, req_body=None):
     item_hint = hint_m.group(1) if hint_m else None
     primed_item = None
     if item_hint and is_playbackinfo:
-        primed_item = _prime_item_orig(path, item_hint, auth, ua)
+        primed_item = _prime_item_orig(path, item_hint, auth, ua, api_key=_query_api_key(path))
 
     if _fix_media_sources(j, ua, auth, item_hint, caps=caps):
         changed = True
@@ -2321,9 +2440,7 @@ def _filter(data, ua, path, auth, req_body=None):
         changed = True
 
     cls = _client_class(ua, auth)
-    require_h264 = _limited(ua, auth)
-    if require_h264 and caps is not None and cls == "roku":
-        require_h264 = False
+    require_h264 = _limited(ua, auth) and caps is None
     max_br = _bitrate_cap(ua, auth)
     if require_h264 or max_br:
         if isinstance(j, dict):
@@ -2355,7 +2472,7 @@ def _filter(data, ua, path, auth, req_body=None):
                 "pi-filter: pick %s%s orig=%s top=%s %s\n"
                 % (item_hint[:8] if item_hint else "-",
                    " pinned" if _pinned_source_id(path, req_body) else "",
-                   _orig_lang(j, item_hint) or "-",
+                   (_ITEM_ORIG.get(_norm_guid(item_hint)) if item_hint else None) or "-",
                    str(_top.get("Id") or "")[:8],
                    str(_fn).split("\n")[0][:72])
             )
@@ -2378,7 +2495,7 @@ def _source_playable(ms, caps, cls=None):
     if not caps or not isinstance(ms, dict):
         return None
     info = _inspect_source(ms)
-    if cls in DV_DROP and info["is_dv_only"]:
+    if info["is_dv_only"] and cls in DV_DROP:
         return False
     entry, matched = _match_container_entry(info["containers"], caps)
     if not matched:
@@ -2386,11 +2503,21 @@ def _source_playable(ms, caps, cls=None):
     if info["vcodec"]:
         if entry is not None and entry["video"] is not None and info["vcodec"] not in entry["video"]:
             return False
+        disabled_v = caps.get("disabled_video") or set()
+        if info["vcodec"] in disabled_v or "*" in disabled_v:
+            return False
+        vrk = _range_key(info.get("video_range_type"))
+        if vrk:
+            dr = caps.get("disabled_ranges") or {}
+            if vrk in ((dr.get(info["vcodec"]) or set()) | (dr.get("*") or set())):
+                return False
     elif cls in RESTRICTED_VIDEO:
         return False
-    if info["width"] and caps["maxw"].get(info["vcodec"]) and info["width"] > caps["maxw"][info["vcodec"]]:
+    lim_w = _cap_min(caps["maxw"], info["vcodec"])
+    if info["width"] and lim_w and info["width"] > lim_w:
         return False
-    if info["height"] and caps["maxh"].get(info["vcodec"]) and info["height"] > caps["maxh"][info["vcodec"]]:
+    lim_h = _cap_min(caps["maxh"], info["vcodec"])
+    if info["height"] and lim_h and info["height"] > lim_h:
         return False
     if not info["has_audio"]:
         return True
@@ -2398,14 +2525,12 @@ def _source_playable(ms, caps, cls=None):
         return cls not in RESTRICTED_VIDEO
     if entry is not None and entry["audio"] is not None and info["acodec"] not in entry["audio"]:
         return False
-    lim = caps["maxch"].get(info["acodec"])
-    if lim and cls == "roku" and info["acodec"] == "aac":
-        lim = max(lim, ROKU_AAC_MAXCH)
-    if lim and info["ach"] == 0 and not (cls == "roku" and info["acodec"] == "aac"):
+    lim = _cap_min(caps["maxch"], info["acodec"])
+    if lim and info["ach"] == 0:
         return False
     if lim and info["ach"] > lim:
         return False
-    if cls and cls != "roku" and info["acodec"] not in AUDIO_OK.get(cls, ()):
+    if (entry is None or entry["audio"] is None) and cls and cls != "roku" and info["acodec"] not in AUDIO_OK.get(cls, ()):
         return False
     return True
 
@@ -2504,7 +2629,7 @@ def _msid_note(j, item_hint=None):
             msid = str(s.get("ETag") or ex.get("id") or s.get("Id") or "").strip().lower()
             # Skip item-id alias so one key cannot collide across releases.
             if msid and (fn or rel) and (not norm_iid or msid != norm_iid):
-                rows.append((msid, (norm_iid, fn, rel, now)))
+                rows.append(((norm_iid, msid), (norm_iid, fn, rel, now)))
 
     if isinstance(j.get("MediaSources"), list):
         _take(j, item_hint or j.get("Id"))
@@ -2514,8 +2639,8 @@ def _msid_note(j, item_hint=None):
     if not rows:
         return
     with _MSID_SEEN_LOCK:
-        for msid, key in rows:
-            _lru_put(_MSID_SEEN, msid, key, _MSID_SEEN_MAX)
+        for msid_key, key in rows:
+            _lru_put(_MSID_SEEN, msid_key, key, _MSID_SEEN_MAX)
 
 
 def _msid_match(sources, fn, rel):
@@ -2571,12 +2696,13 @@ def _stream_msid_fix(path, ua, auth):
         return None
     url_iid = _norm_gid(m.group(2))
     with _MSID_SEEN_LOCK:
-        key = _MSID_SEEN.get(old)
+        skey = (url_iid, old)
+        key = _MSID_SEEN.get(skey)
         if key and time.monotonic() - key[3] >= _MSID_SEEN_TTL:
-            _MSID_SEEN.pop(old, None)
+            _MSID_SEEN.pop(skey, None)
             key = None
         elif key:
-            _MSID_SEEN.move_to_end(old)
+            _MSID_SEEN.move_to_end(skey)
     if not key or not (key[1] or key[2]) or key[0] != url_iid:
         return None
     iid, fn, rel = key[0], key[1], key[2]
@@ -2612,7 +2738,7 @@ def _upstream_item_json(prefix, item_id, auth, ua, api_key=""):
         hdrs = {"Accept": "application/json", "User-Agent": ua or ""}
         if auth:
             hdrs["Authorization"] = auth
-        qs = {"Fields": "MediaSources,MediaStreams"}
+        qs = {"Fields": "MediaSources,MediaStreams,Path,ProviderIds"}
         if not auth and api_key:
             qs["api_key"] = api_key
         target = prefix + urllib.parse.quote(str(item_id), safe="") + "?" + urllib.parse.urlencode(qs)
@@ -2676,12 +2802,17 @@ def _read_chunked(rfile, limit):
         line = rfile.readline(4096)
         if not line or (len(line) == 4096 and not line.endswith(b"\n")):
             raise ValueError("bad chunk size line")
-        chunk_len = int(line.split(b";", 1)[0].strip(), 16)
+        size_tok = line.split(b";", 1)[0].strip()
+        if size_tok.startswith(b"+"):
+            raise ValueError("invalid chunk size sign")
+        chunk_len = int(size_tok, 16)
         if chunk_len < 0:
             raise ValueError("negative chunk size")
         if chunk_len == 0:
             for _ in range(64):
                 tr = rfile.readline(4096)
+                if len(tr) == 4096 and not tr.endswith(b"\n"):
+                    raise ValueError("trailer line too long")
                 if not tr or tr in (b"\r\n", b"\n"):
                     return bytes(out)
             raise ValueError("too many trailers")
@@ -3245,8 +3376,9 @@ def _selftest():
     assert _fully_playable(_unk("u", None, 3840, None, 6), "roku", pcaps) is False
     assert _fully_playable(_unk("u", None, 3840, None, 6), "roku", None) is False
     assert _video_playable(_unk("u", None, 3840, "aac", 2), "roku", pcaps) is False
-    # AAC 5.1 plays on the Roku (player downmixes) even though its profile caps aac at 2
-    assert _source_playable(_unk("a51", "h264", 1920, "aac", 6), pcaps, "roku") is True
+    # Stereo Roku: AAC 5.1 is rejected when its DeviceProfile caps aac at 2
+    assert _source_playable(_unk("a51", "h264", 1920, "aac", 6), pcaps, "roku") is False
+    assert _source_playable(_unk("a2", "h264", 1920, "aac", 2), pcaps, "roku") is True
     # with a codec-less 4K HEVC entry + a real 1080p H.264 entry, H.264 must win
     amb = {"MediaSources": [_unk("unk4k", None, 3840, None, 6), _unk("h264", "h264", 1920, "eac3", 6)]}
     assert _fix_media_sources(amb, "Roku/DVP-16.0 (16.0.4.853-51)", "", None, caps=pcaps) is True
@@ -3287,7 +3419,7 @@ def _selftest():
     assert _ecls(_udual) == 0
     _esub = _anime_src("es", ["jpn"], [("eng", "subrip")], w=1920, br=4_300_000)
     assert (_src_rank(_udual, "tizen", "ja", False)
-            > _src_rank(_esub, "tizen", "ja", False))
+            < _src_rank(_esub, "tizen", "ja", False))
     assert (_src_rank(_anime_src("d", ["jpn", "eng"], [("eng", "subrip")]), "tizen", "ja", True)
             > _src_rank(_anime_src("s", ["jpn"], [("eng", "subrip")]), "tizen", "ja", True)
             > _src_rank(_anime_src("ds", ["eng"], [("eng", "subrip")]), "tizen", "ja", True)
@@ -3362,7 +3494,7 @@ def _selftest():
     _other = {"Id": "c" * 32, "ETag": "3" * 32,
               "aiostreams": {"filename": "Other.S01E06.mkv", "release": "zzz"}}
     _msid_note({"Id": "d" * 32, "MediaSources": [_old]})
-    _seen = _MSID_SEEN.get("1" * 32)
+    _seen = _MSID_SEEN.get(("d" * 32, "1" * 32))
     assert _seen and _seen[:3] == ("d" * 32, "Show.S01E06.DUAL.mkv", "relhash") and len(_seen) == 4
     assert _msid_match([_other, _new], "Show.S01E06.DUAL.mkv", "relhash") == "2" * 32
     assert _msid_match([_other], "Show.S01E06.DUAL.mkv", "relhash") is None
@@ -3465,7 +3597,7 @@ def _selftest():
              {"Type": "Subtitle", "Index": 5, "Codec": "subrip", "Language": "eng"}]}]}
     _pj = {"MediaSources": [_swap_item["MediaSources"][0]], "MediaSourceCount": 1}
     _saved_up3 = _upstream_item_json
-    globals()["_upstream_item_json"] = lambda prefix, iid, auth, ua: _swap_item
+    globals()["_upstream_item_json"] = lambda prefix, iid, auth, ua, api_key="": _swap_item
     try:
         _pout, _pch = _filter(json.dumps(_pj).encode(), tizen,
                               "/jellyfin/u/t/Items/" + "d" * 32 + "/PlaybackInfo", "", b"{}")
