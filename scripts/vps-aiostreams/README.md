@@ -1246,7 +1246,11 @@ compatibility wrappers now). Fixes:
 - Bounded LRU TTL caches with single-flight replace the `.clear()` cliffs;
   `_token_key` includes `DeviceId`.
 
-Selftest extended with regression cases. Live probe: Tizen item `b246284a`
+Selftest extended with regression cases. Standalone ranking fixtures live in
+`test_ranking_fixtures.py`: run `python3 -m unittest test_ranking_fixtures.py`
+from this directory (compliance order, desktop resolution, Tizen 30-track
+waiver, Roku unknown-video/Dolby drop + AAC keep, Tizen DV drop, trusted-group
+tie-break, dual-audio hint, Tizen default-subtitle repoint). Live probe: Tizen item `b246284a`
 unpinned PlaybackInfo → single source `a684a7fe` (`orig=ja`), default English
 ASS subtitle. Backup `/root/aiostreams-pi-filter.py.bak-20261229-gemini`.
 
