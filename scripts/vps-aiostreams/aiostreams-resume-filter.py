@@ -84,6 +84,12 @@ def _dedupe(items):
     for it in items:
         key = None
         if isinstance(it, dict):
+            # Resume can include a finished episode that still carries progress ticks.
+            # Leaving it in makes the merged Continue Watching row show the series
+            # twice (old played episode + next unplayed one).
+            ud = it.get("UserData")
+            if isinstance(ud, dict) and ud.get("Played") is True:
+                continue
             if (it.get("Type") or "") == "Episode":
                 sid, sname, iid = it.get("SeriesId"), it.get("SeriesName"), it.get("Id")
                 if isinstance(sid, str) and sid.strip():
@@ -217,6 +223,12 @@ def _selftest():
     out2 = _dedupe([{"Type": "Episode", "Id": "x", "SeriesId": "A", "SeriesName": "X"},
                     {"Type": "Episode", "Id": "y", "SeriesId": "A", "SeriesName": "X"}])
     assert [i["Id"] for i in out2] == ["x"]
+    # finished episodes with leftover progress ticks are not Continue Watching
+    out3 = _dedupe([
+        {"Type": "Episode", "Id": "done", "SeriesId": "D", "UserData": {"Played": True, "PlaybackPositionTicks": 1}},
+        {"Type": "Episode", "Id": "live", "SeriesId": "L", "UserData": {"Played": False, "PlaybackPositionTicks": 1}},
+    ])
+    assert [i["Id"] for i in out3] == ["live"]
     # payload shape: dedupe the page, preserve the upstream TotalRecordCount
     body = json.dumps({"Items": items, "TotalRecordCount": 7, "StartIndex": 0}).encode()
     out, changed = _filter(body)

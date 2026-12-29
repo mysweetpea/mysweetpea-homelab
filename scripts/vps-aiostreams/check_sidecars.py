@@ -103,6 +103,13 @@ def test_resume_filter():
     ]
     assert len(resume._dedupe(edge)) == 5
 
+    # 2c2. Played episodes with residual progress are dropped; unplayed resume entries stay
+    played = [
+        {"Type": "Episode", "Id": "old", "SeriesId": "S1", "UserData": {"Played": True, "PlaybackPositionTicks": 10}},
+        {"Type": "Episode", "Id": "next", "SeriesId": "S1", "UserData": {"Played": False, "PlaybackPositionTicks": 0}},
+    ]
+    assert [i["Id"] for i in resume._dedupe(played)] == ["next"]
+
     # 2d. Auth extraction supports X-Emby-Token and ?ApiKey=, rejects header injection
     assert resume._extract_auth({"X-Emby-Token": "abc"}, "/x") == 'MediaBrowser Token="abc"'
     assert resume._extract_auth({}, "/x?api_key=xyz") == 'MediaBrowser Token="xyz"'
