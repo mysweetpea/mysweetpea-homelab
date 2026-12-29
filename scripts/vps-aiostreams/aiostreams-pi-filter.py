@@ -1183,6 +1183,9 @@ def _group_of(name):
     s = str(name or "").strip()
     if not s:
         return ""
+    s = re.sub(r"\.(?:mkv|mp4|m4v|avi|ts|m2ts|webm|mov|nzb|rar)$", "", s, flags=re.I).strip()
+    # "-NanDesuKa (FUNi)" -> group token is the hyphen name before the alias
+    s = re.sub(r"\s*\([A-Za-z0-9@_.-]{1,24}\)\s*$", "", s).strip()
     s = _USENET_JUNK_SUFFIX.sub("", s)
     m = _GROUP_RE.search(s)
     if not m:
@@ -1249,16 +1252,25 @@ def _trusted_groups():
 # Single-pass MediaSource feature extraction & unified playability
 # ==========================================================================
 
+def _is_text_sub_stream(s):
+    """True when a Subtitle stream is text (codec or IsTextSubtitleStream)."""
+    if not isinstance(s, dict):
+        return False
+    flag = s.get("IsTextSubtitleStream")
+    if flag is False:
+        return False
+    codec = str(s.get("Codec") or "").strip().lower()
+    if codec:
+        return codec not in IMAGE_SUB_CODECS and codec in TEXT_SUB_CODECS
+    return flag is True
+
+
 def _is_full_text_sub(s):
     """True if Subtitle stream is a non-forced, non-signs-only text track."""
     if s.get("IsForced"):
         return False
-    if s.get("IsTextSubtitleStream") is False:
+    if not _is_text_sub_stream(s):
         return False
-    codec = str(s.get("Codec") or "").strip().lower()
-    if codec:
-        if codec in IMAGE_SUB_CODECS or codec not in TEXT_SUB_CODECS:
-            return False
     title = str(s.get("Title") or s.get("DisplayTitle") or "")
     if title and _RE_SIGNS_OR_FORCED.search(title) and not _RE_FULL_SUB.search(title):
         return False
@@ -1280,6 +1292,19 @@ def _derived_bitrate(ms):
     except (TypeError, ValueError, ZeroDivisionError):
         pass
     return 0
+
+
+def _pick_default_audio(ms, streams=None):
+    audio = [s for s in (streams if streams is not None else (ms.get("MediaStreams") or []))
+             if isinstance(s, dict) and s.get("Type") == "Audio"]
+    if not audio:
+        return None
+    idx = ms.get("DefaultAudioStreamIndex")
+    if idx is not None:
+        for s in audio:
+            if s.get("Index") == idx:
+                return s
+    return next((s for s in audio if s.get("IsDefault")), None) or audio[0]
 
 
 def _inspect_source(ms):
@@ -1314,10 +1339,12 @@ def _inspect_source(ms):
                     if not (title and _RE_COMMENTARY.search(title)):
                         en_audio = True
         elif stype == "Subtitle":
-            nsub += 1
+            if _is_text_sub_stream(s):
+                nsub += 1
             if not en_subs and _norm_lang(s.get("Language")) == "en" and _is_full_text_sub(s):
                 en_subs = True
 
+    dflt_audio = _pick_default_audio(ms, streams)
     dflt = dflt_audio or first_audio
     video = video or {}
     vcodec = _codec_alias(video.get("Codec"), _VID_ALIAS)
@@ -1358,10 +1385,21 @@ def _inspect_source(ms):
             group = _group_of(meta.get("filename"))
         quality = str(meta.get("quality") or "").strip().lower()
         if not any_audio_lang:
-            for l in (meta.get("languages") or ()):
-                if "dual" in str(l).lower():
+            raw_langs = meta.get("languages")
+            langs = [str(x).strip().lower() for x in raw_langs] if isinstance(raw_langs, (list, tuple)) else []
+            if any("dual" in l for l in langs):
+                # Do not lift a "DUAL" release that explicitly names a foreign
+                # language (Dual-Japanese/Portuguese/German) or whose filename
+                # says it is German/French/etc.
+                others = [l for l in langs if "dual" not in l]
+                bad = [l for l in others if l not in ("english", "multi", "unknown", "original", "dubbed")]
+                fn = str(meta.get("filename") or "").lower()
+                foreign_fn = re.search(
+                    r"\b(?:german|deutsch|french|francais|français|spanish|espanol|portuguese|"
+                    r"italian|russian|turkish|hindi|korean|chinese|japanese|vostfr|truefrench|dublado)\b", fn
+                )
+                if not bad and not foreign_fn:
                     dual_only = True
-                    break
     if not group:
         group = _group_of(ms.get("Name"))
 
@@ -1387,11 +1425,7 @@ def _inspect_source(ms):
 
 
 def _default_audio(ms):
-    audio = [s for s in (ms.get("MediaStreams") or [])
-             if isinstance(s, dict) and s.get("Type") == "Audio"]
-    if not audio:
-        return None
-    return next((s for s in audio if s.get("Index") == ms.get("DefaultAudioStreamIndex")), None) or audio[0]
+    return _pick_default_audio(ms)
 
 
 def _match_container_entry(containers, caps):
@@ -1414,6 +1448,10 @@ def _video_ok(info, cls, caps):
     if cls in DV_DROP and info["is_dv_only"]:
         return False
     vcodec = info["vcodec"]
+    if caps is None and cls != "native_tv" and info["width"] >= 3800 and vcodec == "h264":
+        # Limited players (Tizen/Roku/phone/browser/Core phone) have no profile
+        # saying they decode 4K H.264; keep 1080p H.264 above it.
+        return False
     if caps is not None:
         entry, matched = _match_container_entry(info["containers"], caps)
         if not matched:
@@ -1452,6 +1490,8 @@ def _audio_ok(info, cls, caps):
         lim = caps["maxch"].get(acodec)
         if lim and cls == "roku" and acodec == "aac":
             lim = max(lim, ROKU_AAC_MAXCH)
+        if lim and info["ach"] == 0 and not (cls == "roku" and acodec == "aac"):
+            return False  # unknown channels under a stereo/profile cap: be conservative
         if lim and info["ach"] > lim:
             return False
         # Roku's audio support is the TV's EDID (profile replaces static row).
@@ -1728,19 +1768,26 @@ def _fix_tv_subtitles(j, path, ua):
             if s.get("IsTextSubtitleStream") is False:
                 continue
             codec = str(s.get("Codec") or "").strip().lower()
-            if codec not in TEXT_SUB_CODECS:
-                continue
+            if not codec:
+                if s.get("IsTextSubtitleStream") is not True:
+                    continue
+                codec_rank = 3
+            else:
+                if codec in IMAGE_SUB_CODECS or codec not in TEXT_SUB_CODECS:
+                    continue
+                codec_rank = TEXT_SUB_RANK.get(codec, 3)
             if _norm_lang(s.get("Language")) != "en":
                 continue
             title = str(s.get("Title") or s.get("DisplayTitle") or "")
             is_signs = bool(title and _RE_SIGNS_OR_FORCED.search(title) and not _RE_FULL_SUB.search(title))
-            is_forced = bool(s.get("IsForced")) or is_signs
+            if s.get("IsForced") or is_signs:
+                continue  # never make a forced/signs-only track the default
             is_sdh = bool(title and _RE_SDH.search(title))
-            cands.append((is_forced, is_sdh, TEXT_SUB_RANK.get(codec, 3), idx_pos, s))
+            cands.append((is_sdh, codec_rank, idx_pos, s))
         if not cands:
             continue
-        cands.sort(key=lambda x: (x[0], x[1], x[2], x[3]))
-        best = cands[0][4]
+        cands.sort(key=lambda x: (x[0], x[1], x[2]))
+        best = cands[0][3]
         if ms.get("DefaultSubtitleStreamIndex") != best.get("Index") or not best.get("IsDefault"):
             ms["DefaultSubtitleStreamIndex"] = best.get("Index")
             for s in subs:
@@ -1887,7 +1934,15 @@ def _search_id(item):
     path = str(item.get("Path") or "")
     if str(item.get("Type") or "") == "Episode":
         m = _RE_SERIES_IMDB.search(path)
-        sid = m.group(1) if m else pids.get("Imdb")
+        sid = m.group(1) if m else None
+        if not sid:
+            tm = _RE_TMDB_PATH.search(path)
+            if tm:
+                sid = "tmdb:%s" % tm.group(1)
+        if not sid and pids.get("Tmdb"):
+            sid = "tmdb:%s" % pids["Tmdb"]
+        if not sid:
+            sid = pids.get("Imdb")
         se, ep = item.get("ParentIndexNumber"), item.get("IndexNumber")
         if sid and se is not None and ep is not None:
             return "series", "%s:%s:%s" % (sid, se, ep)
@@ -1955,7 +2010,13 @@ def _ms_from_stream(s):
     vcodec = _codec_alias(enc, _VID_ALIAS) if enc else ""
     w, h = _RES_DIM.get(str(p.get("resolution") or ""), (0, 0))
     vrange, vrtype = _visual_range(p)
-    v_idx = int(p.get("videoIndex") or 0)
+    try:
+        v_idx = int(p.get("videoIndex") or 0)
+    except (TypeError, ValueError):
+        v_idx = 0
+    if v_idx < 0:
+        v_idx = 0
+    used_idx = {v_idx}
 
     streams = [{
         "Type": "Video", "Index": v_idx, "Codec": vcodec,
@@ -1972,8 +2033,13 @@ def _ms_from_stream(s):
             idx = int(t["index"])
         except (TypeError, ValueError):
             continue
-        if idx < 0 or idx == v_idx:
+        if idx < 0:
             continue
+        if idx in used_idx:
+            idx = 0
+            while idx in used_idx:
+                idx += 1
+        used_idx.add(idx)
         codec = _codec_alias(t.get("codec"), _AUD_ALIAS)
         ch = t.get("channels")
         d = {
@@ -1996,6 +2062,11 @@ def _ms_from_stream(s):
             chs = p.get("audioChannels") or []
             langs = p.get("languages") or []
             a_idx = 1 if v_idx == 0 else 0
+            if a_idx in used_idx:
+                a_idx = 0
+                while a_idx in used_idx:
+                    a_idx += 1
+            used_idx.add(a_idx)
             streams.append({
                 "Type": "Audio", "Index": a_idx, "Codec": codec,
                 "Language": _lang3(langs[0]) if langs else "",
@@ -2023,6 +2094,11 @@ def _ms_from_stream(s):
             continue
         if idx < 0:
             continue
+        if idx in used_idx:
+            idx = 0
+            while idx in used_idx:
+                idx += 1
+        used_idx.add(idx)
         sub_codec = str(t.get("codec") or "subrip").strip().lower()
         is_text = sub_codec in TEXT_SUB_CODECS
         streams.append({
@@ -2325,6 +2401,8 @@ def _source_playable(ms, caps, cls=None):
     lim = caps["maxch"].get(info["acodec"])
     if lim and cls == "roku" and info["acodec"] == "aac":
         lim = max(lim, ROKU_AAC_MAXCH)
+    if lim and info["ach"] == 0 and not (cls == "roku" and info["acodec"] == "aac"):
+        return False
     if lim and info["ach"] > lim:
         return False
     if cls and cls != "roku" and info["acodec"] not in AUDIO_OK.get(cls, ()):
@@ -3427,6 +3505,47 @@ def _selftest():
         assert _pick_br and _pick_br["Path"] == "https://a/lo", _pick_br
     finally:
         globals()["_search_streams"], globals()["_orig_lang"] = _saved_ss3, _saved_ol3
+    # 2026-12-29 edge fixture pack: TMDB-only episode ids, release-group junk
+    # suffixes, Dual-Audio hint guards, 4K H.264 limited-client cap, PGS tracks
+    # excluded from the Tizen text cap, IsDefault audio fallback, signs-only
+    # subtitle default, and stream-index collisions.
+    assert _search_id({"Type": "Episode", "ProviderIds": {}, "ParentIndexNumber": 1, "IndexNumber": 1,
+                       "Path": "/aiostreams/series/tmdb:61617/Season 1/x.mkv"}) == ("series", "tmdb:61617:1:1")
+    assert _group_of("Asobi.Asobase.Workshop.Of.Fun.S01E01.1080p.WEB.x264.1-ANiURL-Obfuscated.mkv") == "aniurl"
+    assert _group_of("Death Note - S01E01 - ENG UNCUT 540p WEB H.264 -NanDesuKa (FUNi)") == "nandesuka"
+    _d1 = {"Id": "x", "aiostreams": {"languages": ["Dual Audio", "Portuguese"], "filename": "x.mkv"},
+           "MediaStreams": [{"Type": "Video", "Index": 0, "Codec": "h264", "Width": 1920},
+                            {"Type": "Audio", "Index": 1, "Codec": "aac", "Channels": 2}]}
+    assert _dual_audio_only(_d1) is False
+    _d2 = {"Id": "y", "aiostreams": {"languages": ["DUAL"], "filename": "Movie.GERMAN.DUAL.1080p.mkv"},
+           "MediaStreams": [{"Type": "Video", "Index": 0, "Codec": "h264", "Width": 1920},
+                            {"Type": "Audio", "Index": 1, "Codec": "aac", "Channels": 2}]}
+    assert _dual_audio_only(_d2) is False
+    _4k = {"Id": "p", "Container": "mp4", "DefaultAudioStreamIndex": 1, "MediaStreams": [
+        {"Type": "Video", "Index": 0, "Codec": "h264", "Width": 3840, "Height": 2160, "VideoRangeType": "SDR"},
+        {"Type": "Audio", "Index": 1, "Codec": "aac", "Channels": 2, "Language": "eng"}]}
+    for _c in ("tizen", "roku", "phone", "browser"):
+        assert _video_playable(_4k, _c, None) is False, _c
+    _pgs = {"Id": "pgs", "DefaultAudioStreamIndex": 1, "MediaStreams": [
+        {"Type": "Video", "Index": 0, "Codec": "h264", "Width": 1920},
+        {"Type": "Audio", "Index": 1, "Codec": "eac3", "Channels": 2, "Language": "eng"}] +
+        [{"Type": "Subtitle", "Index": i + 2, "Codec": "pgssub", "Language": "eng"} for i in range(31)]}
+    assert _src_rank(_pgs, "tizen", "en", True) is not None
+    _da = {"Id": "da", "MediaStreams": [
+        {"Type": "Video", "Index": 0, "Codec": "h264", "Width": 1920},
+        {"Type": "Audio", "Index": 1, "Codec": "aac", "Language": "jpn"},
+        {"Type": "Audio", "Index": 2, "Codec": "aac", "Language": "eng", "IsDefault": True}]}
+    assert (_default_audio(_da) or {}).get("Language") == "eng"
+    _sg = {"MediaSources": [{"Id": "s", "DefaultSubtitleStreamIndex": -1, "MediaStreams": [
+        {"Type": "Video", "Index": 0, "Codec": "h264"}, {"Type": "Audio", "Index": 1, "Codec": "eac3"},
+        {"Type": "Subtitle", "Index": 2, "Codec": "ass", "Language": "eng", "Title": "Signs & Songs"}]}]}
+    assert _fix_tv_subtitles(_sg, "/Items/" + "a" * 32 + "/PlaybackInfo", tizen) is False
+    assert _sg["MediaSources"][0]["DefaultSubtitleStreamIndex"] == -1
+    _col = {"type": "usenet", "url": "https://x/col", "filename": "M.1080p.WEB-DL.AAC2.0.H.264-G.mkv",
+            "parsedFile": {"resolution": "1080p", "encode": "AVC", "audioTracks": [
+                {"index": 0, "lang": "English", "codec": "aac", "channels": "2.0", "default": True}]}}
+    _cm = _ms_from_stream(_col)
+    assert _cm and len({x["Index"] for x in _cm["MediaStreams"]}) == 2
     print("selftest ok")
 
 
