@@ -65,37 +65,79 @@ BITRATE_CAP = 12_000_000
 # browsers have less headroom; TVs (Tizen/webOS/Roku) stay at the 12 Mbps cap.
 CLASS_BITRATE_CAP = {None: 20_000_000, "tizen": 12_000_000, "webos": 12_000_000,
                      "browser": 10_000_000, "phone": 10_000_000, "roku": 12_000_000}
-UID_RE = re.compile(r"/Users/([0-9a-fA-F]{32})/Items/")
+_REM_GUID = r"(?:[0-9a-fA-F]{32}|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})"
+UID_RE = re.compile(r"/Users/(%s)(?:/|$)" % _REM_GUID, re.I)
 # GET /Users/<uid> and /Users/Me carry the user Configuration Smart-TV reads
 # (getUserConfiguration -> readCurrentUser). See _inject_latest_excludes.
-USERS_CFG_RE = re.compile(r"/Users/(?:[0-9a-fA-F]{32}|Me)$")
-_VIEW_IDS = {"at": 0.0, "ids": []}
+USERS_CFG_RE = re.compile(r"/Users/(?:%s|Me)/?$" % _REM_GUID, re.I)
+_USERS_SPLIT_RE = re.compile(r"/users/", re.I)
+_VIEW_IDS = OrderedDict()   # (prefix_low, auth_key) -> (ts, ttl, [ids])
+_VIEW_IDS_MAX = 128
 _VIEW_IDS_LOCK = threading.Lock()
 
 
+def _norm_gid(val):
+    return str(val or "").replace("-", "").lower()
+
+
+def _auth_key(auth, api_key=""):
+    tok = ""
+    if auth:
+        m = re.search(r'(?i)token="([^"]+)"', auth)
+        tok = m.group(1) if m else auth
+    elif api_key:
+        tok = api_key
+    return hashlib.sha256(tok.encode("utf-8", "ignore")).hexdigest()[:16] if tok else ""
+
+
+def _lru_put(cache, key, val, maxsize):
+    cache[key] = val
+    cache.move_to_end(key)
+    while len(cache) > maxsize:
+        cache.popitem(last=False)
+
+
 def _all_view_ids(path, auth):
-    """Ids of every /UserViews entry, cached 30 min (mount-lane prefix from path)."""
+    """Ids of every /UserViews entry, cached 30 min per (prefix, auth token)."""
     now = time.time()
+    prefix = _USERS_SPLIT_RE.split(path.split("?", 1)[0], 1)[0].rstrip("/")
+    ck = (prefix.lower(), _auth_key(auth))
+    stale = []
     with _VIEW_IDS_LOCK:
-        if _VIEW_IDS["ids"] and now - _VIEW_IDS["at"] < 1800:
-            return _VIEW_IDS["ids"]
-    prefix = path.split("?")[0].split("/Users/")[0]
-    conn = http.client.HTTPConnection(*UPSTREAM, timeout=30)
+        hit = _VIEW_IDS.get(ck)
+        if hit:
+            if now - hit[0] < hit[1]:
+                _VIEW_IDS.move_to_end(ck)
+                return hit[2]
+            stale = hit[2]
+    conn = http.client.HTTPConnection(*UPSTREAM, timeout=10)
+    hdrs = {"Host": "127.0.0.1"}
+    if auth:
+        hdrs["Authorization"] = auth
     try:
-        conn.request("GET", prefix + "/UserViews",
-                     headers={"Authorization": auth, "Host": "127.0.0.1"})
+        conn.request("GET", prefix + "/UserViews", headers=hdrs)
         resp = conn.getresponse()
         raw = resp.read()
+    except Exception as e:
+        sys.stderr.write("pi-filter: UserViews lookup failed (%s)\n" % e)
+        with _VIEW_IDS_LOCK:
+            _lru_put(_VIEW_IDS, ck, (now, 30.0, stale), _VIEW_IDS_MAX)
+        return stale
     finally:
         conn.close()
     if resp.status != 200:
-        return _VIEW_IDS["ids"]
-    d = json.loads(raw)
-    items = d if isinstance(d, list) else (d.get("Items") or [])
+        with _VIEW_IDS_LOCK:
+            _lru_put(_VIEW_IDS, ck, (now, 30.0, stale), _VIEW_IDS_MAX)
+        return stale
+    try:
+        d = json.loads(raw)
+    except Exception:
+        return stale
+    items = d if isinstance(d, list) else (d.get("Items") or [] if isinstance(d, dict) else [])
     ids = [i.get("Id") for i in items if isinstance(i, dict) and i.get("Id")]
     if ids:
         with _VIEW_IDS_LOCK:
-            _VIEW_IDS.update(at=now, ids=ids)
+            _lru_put(_VIEW_IDS, ck, (now, 1800.0, ids), _VIEW_IDS_MAX)
     return ids
 
 
@@ -117,20 +159,30 @@ def _inject_latest_excludes(j, path, auth):
     ids = _all_view_ids(path, auth)
     if not ids:
         return False
-    cfg["LatestItemsExcludes"] = ids
+    cfg["LatestItemsExcludes"] = list(ids)
     return True
-HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
-       "te", "trailers", "transfer-encoding", "upgrade", "accept-encoding"}
 
-_SEASONS = {}          # series id -> (count, ts)
+
+HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
+       "proxy-connection", "te", "trailers", "transfer-encoding", "upgrade",
+       "accept-encoding"}
+
+_SEASONS = OrderedDict()   # (prefix_low, series_id, user_scope) -> (count, ts, ttl)
+_SEASONS_MAX = 4000
 _SEASONS_TTL = 21600
 _SEASONS_LOCK = threading.Lock()
+_H264_CODECS = frozenset({"h264", "avc1", "avc", "x264", "h.264"})
 
 
 def _is_h264(src):
-    for st in src.get("MediaStreams") or []:
+    if not isinstance(src, dict):
+        return False
+    streams = src.get("MediaStreams")
+    if not isinstance(streams, list):
+        return False
+    for st in streams:
         if isinstance(st, dict) and st.get("Type") == "Video":
-            return st.get("Codec") in ("h264", "avc1")
+            return str(st.get("Codec") or "").strip().lower() in _H264_CODECS
     return False
 
 
@@ -142,51 +194,75 @@ def _filt_obj(obj, require_h264=False, max_bitrate=None):
         return False
     keep = ms
     if require_h264:
-        keep = [s for s in keep if _is_h264(s)]
+        h264_keep = [s for s in keep if _is_h264(s)]
+        if h264_keep:
+            keep = h264_keep
     if max_bitrate:
         def _br(s):
-            try:
-                return int(s.get("Bitrate") or 0)
-            except (TypeError, ValueError):
+            if not isinstance(s, dict):
                 return 0
+            try:
+                br = int(s.get("Bitrate") or 0)
+            except (TypeError, ValueError):
+                br = 0
+            if br > 0:
+                return br
+            try:
+                size = int(s.get("Size") or 0)
+                ticks = int(s.get("RunTimeTicks") or 0)
+                if size > 0 and ticks > 0:
+                    return int(size * 8 / (ticks / 10_000_000.0))
+            except (TypeError, ValueError, ZeroDivisionError):
+                pass
+            return 0
         capped = [s for s in keep if _br(s) <= max_bitrate]
         keep = capped or keep          # never blank the list over a bitrate cap
     if keep and len(keep) < len(ms):
         obj["MediaSources"] = keep
-        if isinstance(obj.get("MediaSourceCount"), int):
+        mc = obj.get("MediaSourceCount")
+        if isinstance(mc, int) and not isinstance(mc, bool):
             obj["MediaSourceCount"] = len(keep)
         return True
     return False
 
 
-def _season_count(series_id, uid, auth):
+def _season_count(series_id, uid, auth, prefix="/jellyfin/"):
     now = time.time()
-    key = (series_id, uid)   # per-user: season visibility can differ per member
+    pfx = (prefix or "/jellyfin/").rstrip("/") + "/"
+    user_scope = _norm_gid(uid) if uid else ("tok:" + _auth_key(auth))
+    key = (pfx.lower(), _norm_gid(series_id), user_scope)
     with _SEASONS_LOCK:
         hit = _SEASONS.get(key)
-        if hit and now - hit[1] < _SEASONS_TTL:
+        if hit and now - hit[1] < hit[2]:
+            _SEASONS.move_to_end(key)
             return hit[0]
-    path = "/jellyfin/Shows/%s/Seasons" % series_id
+    path = "%sShows/%s/Seasons" % (pfx, urllib.parse.quote(str(series_id), safe=""))
     if uid:
-        path += "?UserId=" + uid
+        path += "?" + urllib.parse.urlencode({"UserId": uid})
+    conn = http.client.HTTPConnection(*UPSTREAM, timeout=6)
     try:
-        conn = http.client.HTTPConnection(*UPSTREAM, timeout=6)
         hdrs = {"Accept": "application/json"}
         if auth:
             hdrs["Authorization"] = auth
         conn.request("GET", path, headers=hdrs)
         resp = conn.getresponse()
-        body = json.loads(resp.read())
-        conn.close()
+        raw = resp.read()
+        if resp.status != 200:
+            with _SEASONS_LOCK:
+                _lru_put(_SEASONS, key, (None, now, 60.0), _SEASONS_MAX)
+            return None
+        body = json.loads(raw)
+        if not isinstance(body, dict):
+            return None
         n = int(body.get("TotalRecordCount") or len(body.get("Items") or []))
     except Exception as e:
         sys.stderr.write("pi-filter: seasons lookup failed %s (%s)\n" % (series_id, e))
         return None
+    finally:
+        conn.close()
     if n:
         with _SEASONS_LOCK:
-            if len(_SEASONS) > 4000:
-                _SEASONS.clear()
-            _SEASONS[key] = (n, now)
+            _lru_put(_SEASONS, key, (n, now, _SEASONS_TTL), _SEASONS_MAX)
     return n
 
 
@@ -203,7 +279,12 @@ def _fix_series(j, path, auth):
     if not isinstance(sid, str):
         return False
     m = UID_RE.search(path)
-    n = _season_count(sid, m.group(1) if m else None, auth)
+    uid = m.group(1) if m else None
+    if not uid:
+        q = urllib.parse.parse_qs(urllib.parse.urlparse(path).query)
+        uid = _qget(q, "userid") or None
+    pfx = aios_enrich.mount_prefix(path) or "/jellyfin/"
+    n = _season_count(sid, uid, auth, prefix=pfx)
     if not n or n == cc:
         return False
     j["ChildCount"] = n
@@ -250,7 +331,8 @@ def _fix_view_ar(j):
         return False
     if j.get("Type") != "CollectionFolder":
         return False
-    if not (j.get("ImageTags") or {}).get("Primary"):
+    tags = j.get("ImageTags")
+    if not isinstance(tags, dict) or not tags.get("Primary"):
         return False
     if j.get("PrimaryImageAspectRatio") == VIEW_AR:
         return False
@@ -270,26 +352,35 @@ TIZEN_UA = re.compile(r"SMART-TV|Tizen", re.I)
 # (TIZEN_TEXT_TRACK_LIMIT), so sources above the cap are not offered there.
 TIZEN_MAX_TEXT_TRACKS = 30
 
-_GENRE_MAPS = {}        # (auth, includeItemTypes) -> (ts, {name.low: genre id})
+_GENRE_MAPS = OrderedDict()     # (prefix_low, uid, auth_key, inc) -> (ts, {name.low: gid})
 _GENRE_MAP_TTL = 21600
 _GENRE_MAP_LOCK = threading.Lock()
-_GENRE_SAMPLES = {}     # (auth, names, inc, sort, fields, per) -> (ts, response)
+_GENRE_SAMPLES = OrderedDict()  # scoped sample key -> (ts, response)
 _GENRE_SAMPLE_TTL = 600
 _GENRE_SAMPLE_LOCK = threading.Lock()
 # Single-genre answers (the TV's Genres page asks one query per genre, and
 # AIOStreams' SortBy=Random takes ~1-2s each under load). Cached per user and
 # exact query so the page opens instantly once warmed; the home genre-row
 # sample request prewarms the page's shape in the background.
-_SINGLE_CACHE = {}      # (auth, path, canon query) -> (ts, response)
+_SINGLE_CACHE = OrderedDict()   # (auth_key, path, canon query) -> (ts, response)
 _SINGLE_TTL = 21600
 _SINGLE_LOCK = threading.Lock()
-_PREWARMED = {}         # (auth, names) -> ts
+_PREWARMED = OrderedDict()      # (auth_key, path_low, uid, names) -> (ts, ttl)
 _PREWARM_LOCK = threading.Lock()
 
 
-def _single_key(auth, path, qq):
+def _single_key(auth_k, path, qq):
     canon = tuple(sorted((k.lower(), tuple(v)) for k, v in qq.items()))
-    return (auth, path, canon)
+    return (auth_k, path, canon)
+
+
+def _qget_all(q, key):
+    low = key.lower()
+    out = []
+    for k, v in q.items():
+        if k.lower() == low:
+            out.extend(v)
+    return out
 
 
 def _prewarm_tv_genres(page_path, auth, uid, names):
@@ -297,15 +388,14 @@ def _prewarm_tv_genres(page_path, auth, uid, names):
     background. Runs once per user per name-list; failures are ignored."""
     if not uid or not page_path or len(names) < 4 or len(names) > 40:
         return
-    ck = (auth, tuple(n.lower() for n in names))
+    ck = (_auth_key(auth), page_path.lower(), _norm_gid(uid), tuple(n.lower() for n in names))
     now = time.time()
     with _PREWARM_LOCK:
         hit = _PREWARMED.get(ck)
-        if hit and now - hit[0] < _SINGLE_TTL:
+        if hit and now - hit[0] < hit[1]:
+            _PREWARMED.move_to_end(ck)
             return
-        if len(_PREWARMED) > 50:
-            _PREWARMED.clear()
-        _PREWARMED[ck] = (now,)
+        _lru_put(_PREWARMED, ck, (now, 60.0), 100)  # short in-flight / failure cooldown
 
     def one(name):
         params = {
@@ -317,14 +407,15 @@ def _prewarm_tv_genres(page_path, auth, uid, names):
             "Fields": "BackdropImageTags,ParentBackdropImageTags,ParentBackdropItemId",
         }
         try:
-            _genre_items_response(page_path + "?" + urllib.parse.urlencode(params), auth)
+            return _genre_items_response(page_path + "?" + urllib.parse.urlencode(params), auth) is not None
         except Exception:
-            pass
+            return False
 
-    def run():
-        with ThreadPoolExecutor(max_workers=4) as ex:
-            list(ex.map(one, names))
-    threading.Thread(target=run, daemon=True).start()
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        ok = any(ex.map(one, names))
+    if ok:
+        with _PREWARM_LOCK:
+            _lru_put(_PREWARMED, ck, (time.time(), _SINGLE_TTL), 100)
 
 
 def _qget(q, key):
@@ -336,28 +427,30 @@ def _qget(q, key):
 
 def _genre_map(path, auth, q):
     inc = _qget(q, "includeitemtypes")
-    ck = (auth, inc)
+    uid = _qget(q, "userid")
+    pfx = aios_enrich.mount_prefix(path)
+    ck = (pfx.lower(), _norm_gid(uid), _auth_key(auth), inc)
     now = time.time()
     with _GENRE_MAP_LOCK:
         hit = _GENRE_MAPS.get(ck)
         if hit and now - hit[0] < _GENRE_MAP_TTL:
+            _GENRE_MAPS.move_to_end(ck)
             return hit[1]
-    extra = {"UserId": _qget(q, "userid"), "IncludeItemTypes": inc,
-             "Recursive": "true"}
+    extra = {"UserId": uid, "IncludeItemTypes": inc, "Recursive": "true"}
     data = aios_enrich.upstream_json(
-        aios_enrich.mount_prefix(path) + "Genres?" + urllib.parse.urlencode(extra),
-        auth, timeout=20)
+        pfx + "Genres?" + urllib.parse.urlencode(extra), auth, timeout=20)
+    items = data.get("Items") if isinstance(data, dict) else None
     out = {}
-    for it in (data or {}).get("Items") or []:
+    for it in items or []:
+        if not isinstance(it, dict):
+            continue
         nm = it.get("Name")
         gid = it.get("Id")
         if isinstance(nm, str) and nm and gid and nm.lower() not in out:
             out[nm.lower()] = str(gid)
     if out:
         with _GENRE_MAP_LOCK:
-            if len(_GENRE_MAPS) > 50:
-                _GENRE_MAPS.clear()
-            _GENRE_MAPS[ck] = (now, out)
+            _lru_put(_GENRE_MAPS, ck, (now, out), 100)
     return out
 
 
@@ -381,10 +474,10 @@ def _tag_genre(it, name, gid):
 
 def _has_genre_query(path):
     u = urllib.parse.urlparse(path)
-    if not u.path.lower().endswith("/items"):
+    if not u.path.rstrip("/").lower().endswith("/items"):
         return False
     q = urllib.parse.parse_qs(u.query)
-    return bool(q.get("Genres"))
+    return bool(_qget_all(q, "genres"))
 
 
 def _genre_items_response(path, auth):
@@ -393,11 +486,13 @@ def _genre_items_response(path, auth):
         return None
     u = urllib.parse.urlparse(path)
     q = urllib.parse.parse_qs(u.query, keep_blank_values=True)
-    names = []
-    for raw in q.get("Genres", []):
+    names, seen_names = [], set()
+    for raw in _qget_all(q, "genres"):
         for nm in raw.replace(",", "|").split("|"):
             nm = nm.strip()
-            if nm and nm.lower() not in [x.lower() for x in names]:
+            nl = nm.lower()
+            if nm and nl not in seen_names:
+                seen_names.add(nl)
                 names.append(nm)
     if not names:
         return None
@@ -411,13 +506,14 @@ def _genre_items_response(path, auth):
         gid = gm.get(names[0].lower())
         if not gid:
             return None
-        qq = {k: list(v) for k, v in q.items() if k.lower() != "genres"}
+        qq = {k: list(v) for k, v in q.items() if k.lower() not in ("genres", "genreids")}
         qq["GenreIds"] = [gid]
-        ck1 = _single_key(auth, u.path, qq)
+        ck1 = _single_key(_auth_key(auth), u.path, qq)
         now1 = time.time()
         with _SINGLE_LOCK:
             hit = _SINGLE_CACHE.get(ck1)
             if hit and now1 - hit[0] < _SINGLE_TTL:
+                _SINGLE_CACHE.move_to_end(ck1)
                 return hit[1]
         data = aios_enrich.upstream_json(
             u.path + "?" + urllib.parse.urlencode(qq, doseq=True), auth, timeout=30)
@@ -426,9 +522,7 @@ def _genre_items_response(path, auth):
         for it in data["Items"]:
             _tag_genre(it, names[0], gid)
         with _SINGLE_LOCK:
-            if len(_SINGLE_CACHE) > 400:
-                _SINGLE_CACHE.clear()
-            _SINGLE_CACHE[ck1] = (now1, data)
+            _lru_put(_SINGLE_CACHE, ck1, (now1, data), 400)
         return data
     # The TV's genre-row sample request: many names, one Limit for the pool.
     # Fetch a handful of titles per genre in parallel and merge them, tagging
@@ -438,13 +532,18 @@ def _genre_items_response(path, auth):
     except Exception:
         lim = 8
     per = 8 if lim >= 8 else max(1, lim)
-    ck = (auth, tuple(n.lower() for n in names),
+    uid = _qget(q, "userid")
+    ck = (_auth_key(auth), u.path.lower(), _norm_gid(uid),
+          tuple(n.lower() for n in names),
           _qget(q, "includeitemtypes"), _qget(q, "sortby"),
-          _qget(q, "fields"), per)
+          _qget(q, "fields"), _qget(q, "parentid"),
+          _qget(q, "excludeitemtypes"), _qget(q, "collapseboxsetitems"),
+          _qget(q, "recursive"), _qget(q, "filters"), per)
     now = time.time()
     with _GENRE_SAMPLE_LOCK:
         hit = _GENRE_SAMPLES.get(ck)
         if hit and now - hit[0] < _GENRE_SAMPLE_TTL:
+            _GENRE_SAMPLES.move_to_end(ck)
             return hit[1]
     base = {k: list(v) for k, v in q.items()
             if k.lower() not in ("genres", "limit", "startindex", "genreids")}
@@ -457,9 +556,13 @@ def _genre_items_response(path, auth):
         qq["GenreIds"] = [gid]
         qq["Limit"] = [str(per)]
         qq["StartIndex"] = ["0"]
-        data = aios_enrich.upstream_json(
-            u.path + "?" + urllib.parse.urlencode(qq, doseq=True), auth, timeout=30)
-        return name, gid, (data or {}).get("Items") or []
+        try:
+            data = aios_enrich.upstream_json(
+                u.path + "?" + urllib.parse.urlencode(qq, doseq=True), auth, timeout=20)
+        except Exception:
+            return name, gid, []
+        items = data.get("Items") if isinstance(data, dict) else None
+        return name, gid, items if isinstance(items, list) else []
 
     with ThreadPoolExecutor(max_workers=8) as ex:
         results = list(ex.map(fetch, names))
@@ -478,15 +581,13 @@ def _genre_items_response(path, auth):
                 merged.append(it)
     res = {"Items": merged, "TotalRecordCount": len(merged), "StartIndex": 0}
     with _GENRE_SAMPLE_LOCK:
-        if len(_GENRE_SAMPLES) > 100:
-            _GENRE_SAMPLES.clear()
-        _GENRE_SAMPLES[ck] = (now, res)
+        _lru_put(_GENRE_SAMPLES, ck, (now, res), 100)
     # The TV's home genre row just told us the user's genre list; warm the
     # Genres page's own per-genre queries so opening that tab is instant.
     if len(names) >= 4:
         threading.Thread(
             target=_prewarm_tv_genres,
-            args=(u.path, auth, _qget(q, "userid"), names),
+            args=(u.path, auth, uid, names),
             daemon=True,
         ).start()
     return res
@@ -603,10 +704,10 @@ _RE_DEVICE_ID = re.compile(r'DeviceId="([^"]+)"', re.I)
 _RE_EXT = re.compile(r"\.([a-z0-9]{2,4})$", re.I)
 _RE_KNOWN_CONTS = frozenset({"mkv", "mp4", "m4v", "avi", "ts", "m2ts", "webm", "mov"})
 
-_GENRE_MAPS = {}        # (auth, includeItemTypes) -> (ts, {name.low: genre id})
+_GENRE_MAPS = OrderedDict()
 _GENRE_MAP_TTL = 21600
 _GENRE_MAP_LOCK = threading.Lock()
-_GENRE_SAMPLES = {}     # (auth, names, inc, sort, fields, per) -> (ts, response)
+_GENRE_SAMPLES = OrderedDict()
 _GENRE_SAMPLE_TTL = 600
 _GENRE_SAMPLE_LOCK = threading.Lock()
 
@@ -2245,67 +2346,87 @@ def _group_bonus(ms):
     groups = {str(g).lower() for g in _trusted_groups()}
     return 2 if info["group"] and info["group"] in groups else 0
 
+_NON_PIN_VALUES = frozenset({"", "null", "none", "undefined"})
+
+
 def _pinned_source_id(path, req_body):
     """True when the request explicitly asks for one MediaSource."""
-    m = re.search(r"(?i)mediasourceid=([^&]+)", path or "")
-    if m and m.group(1):
-        return True
+    _, _, q = (path or "").partition("?")
+    if q:
+        for k, v in urllib.parse.parse_qsl(q, keep_blank_values=True):
+            if k.lower() == "mediasourceid" and v.strip().lower() not in _NON_PIN_VALUES:
+                return True
     if req_body:
         try:
             b = json.loads(req_body)
-            if isinstance(b, dict):
-                return any(str(k).lower() == "mediasourceid" and v for k, v in b.items())
         except Exception:
-            pass
-        return "mediasourceid" in req_body.decode("utf-8", "ignore").lower()
+            txt = req_body.decode("utf-8", "ignore")
+            for k, v in urllib.parse.parse_qsl(txt, keep_blank_values=True):
+                if k.lower() == "mediasourceid" and v.strip().lower() not in _NON_PIN_VALUES:
+                    return True
+            return False
+        if isinstance(b, dict):
+            for k, v in b.items():
+                if str(k).lower() == "mediasourceid" and v is not None:
+                    if str(v).strip().lower() not in _NON_PIN_VALUES:
+                        return True
     return False
 
 
-_MSID_SEEN = {}                 # mediaSourceId -> (item id, filename, release hash)
+_MSID_SEEN = OrderedDict()      # msid_low -> (norm_item_id, filename, release hash, ts)
 _MSID_SEEN_MAX = 20000
+_MSID_SEEN_TTL = 21600.0
 _MSID_SEEN_LOCK = threading.Lock()
 
-_PLAYING = {}                   # item id -> last stream request (monotonic s)
+_PLAYING = {}                   # norm_item_id -> last stream request (monotonic s)
 _PLAYING_TTL = 120.0
+_PLAYING_LOCK = threading.Lock()
 
 
 def _playing_note(item):
-    with _MSID_SEEN_LOCK:
-        _PLAYING[str(item).lower()] = time.monotonic()
+    now = time.monotonic()
+    key = _norm_gid(item)
+    if not key:
+        return
+    with _PLAYING_LOCK:
+        _PLAYING[key] = now
         if len(_PLAYING) > 500:
-            for k, v in sorted(_PLAYING.items(), key=lambda kv: kv[1])[:100]:
+            expired = [k for k, v in _PLAYING.items() if now - v >= _PLAYING_TTL]
+            for k in expired:
                 _PLAYING.pop(k, None)
+            if len(_PLAYING) > 500:
+                for k, _ in sorted(_PLAYING.items(), key=lambda kv: kv[1])[:100]:
+                    _PLAYING.pop(k, None)
 
 
 def _is_playing(item):
-    with _MSID_SEEN_LOCK:
-        t = _PLAYING.get(str(item).lower())
+    key = _norm_gid(item)
+    if not key:
+        return False
+    with _PLAYING_LOCK:
+        t = _PLAYING.get(key)
     return bool(t and time.monotonic() - t < _PLAYING_TTL)
 
 
 def _msid_note(j, item_hint=None):
-    """Remember which release each mediaSourceId stands for.
-
-    AIOStreams replaces an item's playback memo whenever the pipeline runs
-    again (a detail GET past jellyfin.streamCacheTtl — 180 s — or a Fresh
-    PlaybackInfo) and its stream picker only looks in the CURRENT memo: a
-    stream URL the client kept from the previous list answers 404 "No
-    playable stream".  The TV re-opens that URL for every seek / skip, so
-    scrubbing dies until the URL resolves again.
-    """
     if not isinstance(j, dict):
         return
     rows = []
+    now = time.monotonic()
 
     def _take(it, iid):
+        norm_iid = _norm_gid(iid)
         for s in it.get("MediaSources") or []:
             if not isinstance(s, dict):
                 continue
-            ex = s.get("aiostreams") or {}
+            raw_ex = s.get("aiostreams")
+            ex = raw_ex if isinstance(raw_ex, dict) else {}
             fn = str(ex.get("filename") or "")
+            rel = str(ex.get("release") or "")
             msid = str(s.get("ETag") or ex.get("id") or s.get("Id") or "").strip().lower()
-            if msid and fn:
-                rows.append((msid, (str(iid or ""), fn, str(ex.get("release") or ""))))
+            # Skip item-id alias so one key cannot collide across releases.
+            if msid and (fn or rel) and (not norm_iid or msid != norm_iid):
+                rows.append((msid, (norm_iid, fn, rel, now)))
 
     if isinstance(j.get("MediaSources"), list):
         _take(j, item_hint or j.get("Id"))
@@ -2316,24 +2437,28 @@ def _msid_note(j, item_hint=None):
         return
     with _MSID_SEEN_LOCK:
         for msid, key in rows:
-            _MSID_SEEN[msid] = key
-        while len(_MSID_SEEN) > _MSID_SEEN_MAX:
-            _MSID_SEEN.pop(next(iter(_MSID_SEEN)), None)
+            _lru_put(_MSID_SEEN, msid, key, _MSID_SEEN_MAX)
 
 
 def _msid_match(sources, fn, rel):
     """The msid of the same release in a freshly resolved source list."""
+    valid = []
     for s in sources or []:
         if not isinstance(s, dict):
             continue
-        ex = s.get("aiostreams") or {}
-        sid = str(s.get("ETag") or ex.get("id") or s.get("Id") or "").strip().lower()
-        if not sid:
-            continue
-        if rel and str(ex.get("release") or "") == rel:
-            return sid
-        if fn and str(ex.get("filename") or "") == fn:
-            return sid
+        raw_ex = s.get("aiostreams")
+        ex = raw_ex if isinstance(raw_ex, dict) else {}
+        sid = str(s.get("ETag") or ex.get("id") or s.get("Id") or "").strip()
+        if sid:
+            valid.append((sid, ex))
+    if rel:
+        for sid, ex in valid:
+            if str(ex.get("release") or "") == rel:
+                return sid
+    if fn:
+        for sid, ex in valid:
+            if str(ex.get("filename") or "") == fn:
+                return sid
     return None
 
 
@@ -2345,34 +2470,75 @@ def _stream_msid_fix(path, ua, auth):
     Location (same URL, new mediaSourceId + Tag) or None.
     """
     p0, _, q = (path or "").partition("?")
-    m = re.search(r"(?i)^(.*/)(?:Videos|Items)/[0-9a-f]{32}/(?:stream|original)", p0)
-    qm = re.search(r"(?i)(?:^\||&)mediasourceid=([0-9a-f]{32})", "|" + q)
-    if not m or not qm or "mspmsid=" in q:
+    if not p0.startswith("/") or p0.startswith("//") or "\r" in p0 or "\n" in p0:
         return None
-    old = qm.group(1).lower()
+    m = re.search(
+        r"(?i)^(.*/)(?:Videos|Items)/(%s)/(?:stream(?:\.[a-z0-9]+)?|original)(?:/|$)" % _REM_GUID,
+        p0,
+    )
+    if not m:
+        return None
+    params = urllib.parse.parse_qsl(q, keep_blank_values=True)
+    if any(k.lower() == "mspmsid" for k, _ in params):
+        return None
+    old = ""
+    api_key = ""
+    for k, v in params:
+        kl = k.lower()
+        if kl == "mediasourceid" and not old:
+            old = v.strip().lower()
+        elif kl == "api_key" and not api_key:
+            api_key = v
+    if not old:
+        return None
+    url_iid = _norm_gid(m.group(2))
     with _MSID_SEEN_LOCK:
         key = _MSID_SEEN.get(old)
-    if not key or not key[1] or not re.match(r"^[0-9a-f]{32}$", key[0]):
+        if key and time.monotonic() - key[3] >= _MSID_SEEN_TTL:
+            _MSID_SEEN.pop(old, None)
+            key = None
+        elif key:
+            _MSID_SEEN.move_to_end(old)
+    if not key or not (key[1] or key[2]) or key[0] != url_iid:
         return None
-    iid, fn, rel = key
-    raw = _upstream_item_json(m.group(1) + "Items/", iid, auth, ua)
+    iid, fn, rel = key[0], key[1], key[2]
+    raw = _upstream_item_json(m.group(1) + "Items/", m.group(2), auth, ua, api_key=api_key)
     if not isinstance(raw, dict):
         return None
+    _msid_note(raw, iid)
     new = _msid_match(raw.get("MediaSources"), fn, rel)
-    if not new or new == old:
+    if not new or new.lower() == old or "\r" in new or "\n" in new:
         return None
-    q2 = re.sub(r"(?i)(mediasourceid=)[0-9a-f]{32}", lambda mm: mm.group(1) + new, q)
-    q2 = re.sub(r"(?i)(tag=)[0-9a-f]{32}", lambda mm: mm.group(1) + new, q2)
-    return p0 + "?" + q2 + "&mspmsid=1"
+    new_params = []
+    for k, v in params:
+        kl = k.lower()
+        if kl == "mediasourceid" and v.strip().lower() == old:
+            new_params.append((k, new))
+        elif kl == "tag" and v.strip().lower() == old:
+            new_params.append((k, new))
+        else:
+            new_params.append((k, v))
+    new_params.append(("mspmsid", "1"))
+    loc = p0 + "?" + urllib.parse.urlencode(new_params, doseq=True)
+    if "\r" in loc or "\n" in loc:
+        return None
+    return loc
 
-def _upstream_item_json(prefix, item_id, auth, ua):
+
+def _upstream_item_json(prefix, item_id, auth, ua, api_key=""):
     """Raw item detail straight from AIOStreams (no class filtering applied)."""
+    if not prefix.startswith("/") or prefix.startswith("//"):
+        return None
     conn = http.client.HTTPConnection(*UPSTREAM, timeout=15)
     try:
         hdrs = {"Accept": "application/json", "User-Agent": ua or ""}
         if auth:
             hdrs["Authorization"] = auth
-        conn.request("GET", prefix + item_id + "?Fields=MediaSources,MediaStreams", headers=hdrs)
+        qs = {"Fields": "MediaSources,MediaStreams"}
+        if not auth and api_key:
+            qs["api_key"] = api_key
+        target = prefix + urllib.parse.quote(str(item_id), safe="") + "?" + urllib.parse.urlencode(qs)
+        conn.request("GET", target, headers=hdrs)
         resp = conn.getresponse()
         raw = resp.read()
     except Exception:
@@ -2386,57 +2552,172 @@ def _upstream_item_json(prefix, item_id, auth, ua):
     except Exception:
         return None
 
+
 def _roku_image_path(path):
     """Clamp artwork dimensions for phones/TVs named Roku: the app asks for
     1920x1080 backdrops on a 720p-class box (console warns 'texture larger than
     the UI resolution'); 1280x720 is a quarter of the pixels. Only the size
     args change; the Tag and every other param pass through untouched."""
-    if "/Images/" not in path:
+    p0, sep, q = path.partition("?")
+    if not sep or "/images/" not in p0.lower():
         return path
     for name, cap in (("maxwidth", 1280), ("maxheight", 720)):
         def _sub(m, cap=cap):
             try:
-                return "%s%s" % (m.group(1), min(int(m.group(2)), cap))
+                return "%s%s%s" % (m.group(1), m.group(2), min(int(m.group(3)), cap))
             except ValueError:
                 return m.group(0)
-        path = re.sub(r"(?i)(\b%s=)(\d+)" % name, _sub, path)
-    return path
+        q = re.sub(r"(?i)(^|&)(%s=)(\d+)" % name, _sub, q)
+    return p0 + sep + q
+
+
+_MAX_REQ_BODY = 2 * 1024 * 1024
+_MAX_CLIENTLOG_BYTES = 4 * 1024 * 1024
+_MAX_CLIENTLOG_FILES = 100
+_CLIENTLOG_DIR = "/home/ubuntu/moonfin-clientlog"
+_PLAYING_PATH_RE = re.compile(
+    r"(?i)/(?:Videos|Items)/(%s)/(?:stream(?:\.[a-z0-9]+)?|original|master\.m3u8|main\.m3u8)(?:/|$)" % _REM_GUID
+)
+_PI_ITEM_RE = re.compile(r"(?i)/Items/(%s)/playbackinfo/?$" % _REM_GUID)
+_COLLECTIONS_RE = re.compile(r"(?i)/items/%s/collections/?$" % _REM_GUID)
+
+
+def _hop_headers(headers):
+    hop = set(HOP)
+    for val in headers.get_all("Connection") or ():
+        for tok in val.split(","):
+            tok = tok.strip().lower()
+            if tok:
+                hop.add(tok)
+    return hop
+
+
+def _read_chunked(rfile, limit):
+    out = bytearray()
+    while True:
+        line = rfile.readline(4096)
+        if not line or (len(line) == 4096 and not line.endswith(b"\n")):
+            raise ValueError("bad chunk size line")
+        chunk_len = int(line.split(b";", 1)[0].strip(), 16)
+        if chunk_len < 0:
+            raise ValueError("negative chunk size")
+        if chunk_len == 0:
+            for _ in range(64):
+                tr = rfile.readline(4096)
+                if not tr or tr in (b"\r\n", b"\n"):
+                    return bytes(out)
+            raise ValueError("too many trailers")
+        if len(out) + chunk_len > limit:
+            raise OverflowError("body exceeds limit")
+        rem = chunk_len
+        while rem > 0:
+            part = rfile.read(rem)
+            if not part:
+                raise ValueError("truncated chunk")
+            out.extend(part)
+            rem -= len(part)
+        if rfile.readline(4) not in (b"\r\n", b"\n"):
+            raise ValueError("missing chunk CRLF")
 
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    timeout = 30
 
     def log_message(self, *a):
         pass
 
     def _proxy(self):
+        sent_headers = False
+        conn = None
         try:
-            n = int(self.headers.get("Content-Length") or 0)
-            body = self.rfile.read(n) if n else None
-            hdrs = {k: v for k, v in self.headers.items() if k.lower() not in HOP}
+            p0 = self.path.split("?", 1)[0]
+            p0_low = p0.rstrip("/").lower()
+            is_clientlog = self.command == "POST" and p0_low.endswith("/clientlog/document")
+            limit = _MAX_CLIENTLOG_BYTES if is_clientlog else _MAX_REQ_BODY
+
+            te = (self.headers.get("Transfer-Encoding") or "").lower()
+            cl_hdr = self.headers.get("Content-Length")
+            if te:
+                if cl_hdr is not None:
+                    self.close_connection = True
+                    self.send_error(400, "Conflicting framing headers")
+                    return
+                if "chunked" not in te:
+                    self.close_connection = True
+                    self.send_error(501, "Unsupported Transfer-Encoding")
+                    return
+                try:
+                    body = _read_chunked(self.rfile, limit)
+                except OverflowError:
+                    self.close_connection = True
+                    self.send_error(413, "Payload too large")
+                    return
+                except ValueError:
+                    self.close_connection = True
+                    self.send_error(400, "Malformed chunked body")
+                    return
+                n = len(body)
+            else:
+                try:
+                    n = int(cl_hdr) if cl_hdr is not None else 0
+                except ValueError:
+                    self.close_connection = True
+                    self.send_error(400, "Invalid Content-Length")
+                    return
+                if n < 0:
+                    self.close_connection = True
+                    self.send_error(400, "Invalid Content-Length")
+                    return
+                if n > limit:
+                    self.close_connection = True
+                    self.send_error(413, "Payload too large")
+                    return
+                body = self.rfile.read(n) if n else None
+                if n and (body is None or len(body) < n):
+                    self.close_connection = True
+                    return
+
+            req_hop = _hop_headers(self.headers)
+            req_hop.add("expect")
+            hdrs = {k: v for k, v in self.headers.items() if k.lower() not in req_hop}
+            if te and body is not None:
+                hdrs["Content-Length"] = str(len(body))
             auth = self.headers.get("Authorization", "")
-            if self.command == "POST" and self.path.split("?")[0].lower().endswith("clientlog/document"):
+            if is_clientlog:
                 # Moonfin client crash reports / diagnostic logs (Roku posts the
                 # tail saved before its last crash on the next launch). Keep the
                 # body for review instead of handing it to AIOStreams.
                 try:
-                    d = "/home/ubuntu/moonfin-clientlog"
-                    os.makedirs(d, exist_ok=True)
-                    fn = os.path.join(d, time.strftime("%Y%m%d-%H%M%S") + "-clientlog.txt")
-                    with open(fn, "wb") as f:
+                    os.makedirs(_CLIENTLOG_DIR, mode=0o700, exist_ok=True)
+                    fn = os.path.join(
+                        _CLIENTLOG_DIR,
+                        "%s-%s-clientlog.txt" % (time.strftime("%Y%m%d-%H%M%S"), os.urandom(4).hex()),
+                    )
+                    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+                    fd = os.open(fn, flags, 0o600)
+                    with os.fdopen(fd, "wb") as f:
                         f.write(body or b"")
+                    existing = sorted(f for f in os.listdir(_CLIENTLOG_DIR) if f.endswith("-clientlog.txt"))
+                    for old_fn in existing[:-_MAX_CLIENTLOG_FILES]:
+                        try:
+                            os.unlink(os.path.join(_CLIENTLOG_DIR, old_fn))
+                        except OSError:
+                            pass
                     sys.stderr.write("pi-filter: saved clientlog %s (%d bytes)\n" % (fn, n))
                 except Exception as e:
                     sys.stderr.write("pi-filter: clientlog save failed (%s)\n" % e)
+                sent_headers = True
                 self.send_response(204)
                 self.end_headers()
                 return
-            if self.command == "GET" and re.search(r"(?i)/items/[0-9a-f]{32}/collections$", self.path.split("?")[0]):
+            if self.command == "GET" and _COLLECTIONS_RE.search(p0):
                 # Jellyfin answers {Items:[...]} with the collections holding the
                 # item. AIOStreams answers nothing, and the app then lists EVERY
                 # BoxSet (limit=500, recursive) to work out membership - a slow
                 # fallback on every detail page. Answer the Jellyfin shape.
                 data = b'{"Items":[],"TotalRecordCount":0}'
+                sent_headers = True
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
                 self.send_header("Content-Length", str(len(data)))
@@ -2450,6 +2731,7 @@ class Handler(BaseHTTPRequestHandler):
                 if gj is not None:
                     data = json.dumps(gj, ensure_ascii=False,
                                       separators=(",", ":")).encode()
+                    sent_headers = True
                     self.send_response(200)
                     self.send_header("Content-Type", "application/json; charset=utf-8")
                     self.send_header("Content-Length", str(len(data)))
@@ -2457,18 +2739,18 @@ class Handler(BaseHTTPRequestHandler):
                     self.end_headers()
                     self.wfile.write(data)
                     return
-            conn = http.client.HTTPConnection(*UPSTREAM, timeout=60)
             req_path = self.path
-            _vm = re.search(r"(?i)/Videos/([0-9a-f]{32})/", req_path)
-            if _vm:
-                _playing_note(_vm.group(1))
+            if self.command == "GET":
+                _vm = _PLAYING_PATH_RE.search(p0)
+                if _vm:
+                    _playing_note(_vm.group(1))
             if "roku" in self.headers.get("User-Agent", "").lower():
                 req_path = _roku_image_path(req_path)
+            _pm = _PI_ITEM_RE.search(p0)
             if (self.command == "POST" and body
-                    and req_path.split("?")[0].lower().endswith("/playbackinfo")
+                    and _pm
                     and not _pinned_source_id(req_path, body)
-                    and not _is_playing((re.search(r"(?i)/Items/([0-9a-f]{32})/playbackinfo",
-                                                   req_path.split("?")[0]) or [None, ""])[1])):
+                    and not _is_playing(_pm.group(1))):
                 # AIOStreams reuses a PlaybackInfo memo for up to 4 h (detail
                 # GETs re-resolve after streamCacheTtl, 30 min): Play Next
                 # could be served a list produced hours earlier while opening
@@ -2476,31 +2758,65 @@ class Handler(BaseHTTPRequestHandler):
                 # PlaybackInfo apply the same freshness rule as the detail.
                 try:
                     bj = json.loads(body)
-                    if isinstance(bj, dict) and bj.get("Fresh") is None and bj.get("Refresh") is None:
+                    if isinstance(bj, dict) and not any(
+                        str(k).lower() in ("fresh", "refresh") for k in bj
+                    ):
                         bj["Fresh"] = True
-                        body = json.dumps(bj).encode()
+                        body = json.dumps(bj, ensure_ascii=False).encode()
                         for k in list(hdrs):
                             if k.lower() == "content-length":
-                                hdrs[k] = str(len(body))
+                                del hdrs[k]
+                        hdrs["Content-Length"] = str(len(body))
                 except Exception:
                     pass
+            conn = http.client.HTTPConnection(*UPSTREAM, timeout=60)
             conn.request(self.command, req_path, body=body, headers=hdrs)
             resp = conn.getresponse()
-            data = resp.read()
-            conn.close()
-            if resp.status == 404 and b"No playable stream" in data:
+            resp_hop = _hop_headers(resp.headers)
+            ct = (resp.getheader("Content-Type") or "").lower()
+            ce = (resp.getheader("Content-Encoding") or "").lower()
+            upstream_cl = resp.getheader("Content-Length")
+            stream_passthrough = (
+                self.command != "HEAD"
+                and resp.status in (200, 206)
+                and (resp.status == 206 or ct.startswith(("video/", "audio/", "image/")))
+            )
+            if stream_passthrough:
+                sent_headers = True
+                self.send_response_only(resp.status, resp.reason)
+                for k, v in resp.getheaders():
+                    if k.lower() in resp_hop or k.lower() == "content-length":
+                        continue
+                    self.send_header(k, v)
+                if upstream_cl is not None:
+                    self.send_header("Content-Length", upstream_cl)
+                else:
+                    self.send_header("Connection", "close")
+                    self.close_connection = True
+                self.end_headers()
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                return
+            data = b"" if self.command == "HEAD" else resp.read()
+            if (resp.status == 404 and self.command == "GET"
+                    and len(data) <= 65536 and b"no playable stream" in data.lower()):
                 # A memo re-resolve dropped the mediaSourceId this stream URL
                 # still names; point the client at the same release's new id.
                 loc = _stream_msid_fix(self.path, self.headers.get("User-Agent", ""), auth)
                 if loc:
                     sys.stderr.write("pi-filter: stream msid re-pointed (%s)\n" % loc.split("&mspmsid=")[0][-64:])
+                    sent_headers = True
                     self.send_response(302)
                     self.send_header("Location", loc)
                     self.send_header("Cache-Control", "no-store")
                     self.send_header("Content-Length", "0")
                     self.end_headers()
                     return
-            if resp.status == 200:
+            if (resp.status == 200 and self.command != "HEAD"
+                    and not ce and ("json" in ct or not ct)):
                 data, changed = _filter(
                     data,
                     self.headers.get("User-Agent", ""),
@@ -2509,25 +2825,42 @@ class Handler(BaseHTTPRequestHandler):
                     body,
                 )
                 if changed:
-                    sys.stderr.write("pi-filter: rewrote %s\n" % self.path.split("?")[0])
-            self.send_response(resp.status)
+                    sys.stderr.write("pi-filter: rewrote %s\n" % p0)
+            sent_headers = True
+            self.send_response_only(resp.status, resp.reason)
             for k, v in resp.getheaders():
-                if k.lower() in HOP or k.lower() == "content-length":
+                if k.lower() in resp_hop or k.lower() == "content-length":
                     continue
                 self.send_header(k, v)
-            if resp.status not in (204, 304):
-                self.send_header("Content-Length", str(len(data)))
+            no_body = resp.status in (204, 304) or (100 <= resp.status < 200)
+            if not no_body:
+                if self.command == "HEAD":
+                    if upstream_cl is not None:
+                        self.send_header("Content-Length", upstream_cl)
+                else:
+                    self.send_header("Content-Length", str(len(data)))
             self.end_headers()
-            if resp.status not in (204, 304):
+            if not no_body and self.command != "HEAD":
                 self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True
         except Exception as e:
+            self.close_connection = True
             sys.stderr.write("pi-filter: proxy error (%s)\n" % e)
-            try:
-                self.send_error(502, "pi-filter upstream error")
-            except Exception:
-                pass
+            if not sent_headers:
+                try:
+                    self.send_error(502, "pi-filter upstream error")
+                except Exception:
+                    pass
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
 
     do_GET = do_POST = do_PUT = do_DELETE = do_OPTIONS = do_HEAD = _proxy
+
 
 def _selftest():
     # _fix_series only rewrites Series dicts; everything else passes through.
@@ -2788,7 +3121,7 @@ def _selftest():
     # once (negative cache stops a repeat hit for an item with no tmdb Path)
     _calls = []
     _saved_up = _upstream_item_json
-    globals()["_upstream_item_json"] = lambda prefix, iid, auth, ua: (
+    globals()["_upstream_item_json"] = lambda prefix, iid, auth, ua, api_key="": (
         _calls.append(iid), {"Id": iid, "Path": ""})[1]
     try:
         _ITEM_ORIG.clear(); _ORIG_TRIED.clear()
@@ -2802,14 +3135,15 @@ def _selftest():
     assert USERS_CFG_RE.search("/jellyfin/u/t/Users/" + "a" * 32)
     assert USERS_CFG_RE.search("/Users/Me")
     assert not USERS_CFG_RE.search("/jellyfin/u/t/UserViews")
-    _VIEW_IDS.update(at=time.time(), ids=["a2" + "0" * 30])
+    _VIEW_IDS.clear()
+    _VIEW_IDS[("/jellyfin/u/t", "")] = (time.time(), 1800.0, ["a2" + "0" * 30])
     ubody = json.dumps({"Id": "x", "Configuration": {"LatestItemsExcludes": [], "AudioLanguages": []}}).encode()
     uout, uch = _filter(ubody, "Mozilla/5.0", "/jellyfin/u/t/Users/" + "a" * 32, "")
     assert uch and b'"LatestItemsExcludes":["a2' in uout, uout[:200]
     # already-set lists and other paths are left alone
     ubody2 = json.dumps({"Id": "x", "Configuration": {"LatestItemsExcludes": ["z"]}}).encode()
     assert _filter(ubody2, "Mozilla/5.0", "/jellyfin/u/t/Users/" + "a" * 32, "")[1] is False
-    _VIEW_IDS.update(at=0.0, ids=[])
+    _VIEW_IDS.clear()
     # AdditionalParts: AIOStreams bare array -> Jellyfin QueryResult (Roku chainLookup crash)
     ap_out, ap_ch = _filter(b"[]", "Mozilla/5.0", "/jellyfin/u/t/Videos/" + "a" * 32 + "/AdditionalParts", "")
     assert ap_ch and json.loads(ap_out) == {"Items": [], "TotalRecordCount": 0}, ap_out
@@ -2950,7 +3284,8 @@ def _selftest():
     _other = {"Id": "c" * 32, "ETag": "3" * 32,
               "aiostreams": {"filename": "Other.S01E06.mkv", "release": "zzz"}}
     _msid_note({"Id": "d" * 32, "MediaSources": [_old]})
-    assert _MSID_SEEN.get("1" * 32) == ("d" * 32, "Show.S01E06.DUAL.mkv", "relhash")
+    _seen = _MSID_SEEN.get("1" * 32)
+    assert _seen and _seen[:3] == ("d" * 32, "Show.S01E06.DUAL.mkv", "relhash") and len(_seen) == 4
     assert _msid_match([_other, _new], "Show.S01E06.DUAL.mkv", "relhash") == "2" * 32
     assert _msid_match([_other], "Show.S01E06.DUAL.mkv", "relhash") is None
     assert _msid_match([_new], "", "relhash") == "2" * 32      # release hash wins

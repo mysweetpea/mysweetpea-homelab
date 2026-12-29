@@ -52,6 +52,7 @@ State lives in DATA_DIR (default /opt/moonbase-lite/data):
 from __future__ import annotations
 
 import base64
+from collections import OrderedDict
 import hashlib
 import hmac
 import json
@@ -82,7 +83,10 @@ DEFAULT_CFG = {
 CFG = dict(DEFAULT_CFG)
 if os.path.exists(CFG_PATH):
     try:
-        CFG.update(json.load(open(CFG_PATH)))
+        with open(CFG_PATH, "r", encoding="utf-8") as _cfg_fh:
+            _loaded_cfg = json.load(_cfg_fh)
+        if isinstance(_loaded_cfg, dict):
+            CFG.update(_loaded_cfg)
     except Exception as exc:  # keep booting on a broken config
         print(f"config.json unreadable ({exc}); using defaults", flush=True)
 
@@ -92,13 +96,15 @@ for sub in ("users", "notifications", "themes"):
 
 SCOPES = ("global", "desktop", "mobile", "tv")
 SCHEMA_VERSION = 1
-_io_lock = threading.Lock()
+_io_lock = threading.RLock()
 _settings_lock = threading.Lock()   # settings read-modify-write transactions
 _config_lock = threading.Lock()     # aios config GET->modify->PUT transactions
 _app_pin_lock = threading.Lock()    # app-pin read-modify-write
 _pin_fails_lock = threading.Lock()  # lockout counters
 _subscribers: "list[queue.Queue]" = []
-_auth_cache: "dict[str, tuple[float, dict | None]]" = {}
+_auth_cache: "OrderedDict[str, tuple[float, dict | None]]" = OrderedDict()
+_auth_cache_lock = threading.Lock()
+_AUTH_CACHE_MAX = 2000
 _PLAYLIST_ITEMS_RE = re.compile(r"(?:^|/)Playlists/([^/]+)/Items$")
 _rows_cache: dict = {"mtime": 0.0, "doc": None}
 _user_rows_cache = {}   # path -> (mtime, doc) for per-member rows
@@ -117,31 +123,49 @@ def _read_json(path, default):
         return default
 
 
-def _write_json(path, data):
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(data, fh, ensure_ascii=False, separators=(",", ":"))
-    # _read_json returns a default for BOTH "missing" and "unreadable", so a
-    # transient read error makes load_user() hand back an empty doc and the next
-    # save would os.replace the real one away. Keep the unparseable file beside
-    # it instead of destroying it. ponytail: the member's settings still reset
-    # for that write; full recovery would mean refusing the write and needing
-    # every caller to handle it — upgrade path is a strict loader + 5xx.
-    if os.path.exists(path):
+def _write_json(path, data, check_existing=True):
+    tmp = "%s.%d.%d.%s.tmp" % (path, os.getpid(), threading.get_ident(), secrets.token_hex(4))
+    with _io_lock:
         try:
-            with open(path, "r", encoding="utf-8") as fh:
-                json.load(fh)
-        except Exception:
-            bak = "%s.corrupt-%d" % (path, int(time.time()))
+            with open(tmp, "x", encoding="utf-8") as fh:
+                json.dump(data, fh, ensure_ascii=False, separators=(",", ":"))
+                fh.flush()
+                os.fsync(fh.fileno())
+            if check_existing:
+                try:
+                    with open(path, "r", encoding="utf-8") as fh:
+                        json.load(fh)
+                except FileNotFoundError:
+                    pass
+                except (json.JSONDecodeError, UnicodeDecodeError):
+                    bak = "%s.corrupt-%d-%s" % (path, int(time.time()), secrets.token_hex(4))
+                    try:
+                        # Hardlink keeps path readable until os.replace swaps it atomically.
+                        os.link(path, bak)
+                        print("WARN backing up unparseable %s -> %s" % (path, bak), flush=True)
+                    except Exception as exc:
+                        raise RuntimeError("refusing to overwrite unparseable %s: %s" % (path, exc))
+            os.replace(tmp, path)
+            parent = os.path.dirname(path) or "."
             try:
-                os.replace(path, bak)
-                print("WARN refusing to overwrite unparseable %s -> %s" % (path, bak), flush=True)
-            except Exception as exc:
-                raise RuntimeError("refusing to overwrite unparseable %s: %s" % (path, exc))
-    os.replace(tmp, path)
+                dfd = os.open(parent, os.O_RDONLY)
+                try:
+                    os.fsync(dfd)
+                finally:
+                    os.close(dfd)
+            except OSError:
+                pass
+        except Exception:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
 
 
 def _user_key(uid: str) -> str:
+    if not isinstance(uid, str) or not uid:
+        raise ValueError("invalid uid")
     return hashlib.sha1(uid.encode("utf-8")).hexdigest()[:16]
 
 
@@ -168,7 +192,9 @@ def save_user(uid: str, doc: dict):
 
 def merge_flat(dst: dict, src: dict) -> dict:
     # null means "inherit", so nulls never overwrite (matches Moonbase merge).
-    for k, v in (src or {}).items():
+    if not isinstance(src, dict):
+        return dst
+    for k, v in src.items():
         if v is not None:
             dst[k] = v
     return dst
@@ -343,10 +369,15 @@ def _row_server_for_request(host, orig_uri) -> str:
     if host not in ROW_SERVER_HOSTS:
         return TV_ROW_SERVER
     prefix = ""
-    path = (orig_uri or "").split("?", 1)[0]
-    i = path.find("/Moonfin/")
-    if i > 0:
-        prefix = path[:i].rstrip("/")
+    path = re.split(r"[?#]", orig_uri or "", maxsplit=1)[0]
+    m = re.search(r"/moonfin(?:/|$)", path, re.I)
+    if m and m.start() > 0:
+        cand = path[:m.start()].rstrip("/")
+        if (cand.startswith("/") and not cand.startswith("//")
+                and "\\" not in cand
+                and not re.search(r"[\s\x00-\x1f\x7f]", cand)
+                and ".." not in cand.split("/")):
+            prefix = cand
     return "https://" + host + prefix
 
 
@@ -357,15 +388,18 @@ def _tv_alias_sections(sections, row_server=TV_ROW_SERVER):
     for s in sections:
         if isinstance(s, dict):
             sid = s.get("serverId")
-            if isinstance(sid, str) and "mysweetpea.cc" in sid:
-                s = dict(s)
-                s["serverId"] = row_server or TV_ROW_SERVER
+            if isinstance(sid, str):
+                sid_host = (urllib.parse.urlparse(sid).hostname or "").lower()
+                if sid_host in ROW_SERVER_HOSTS:
+                    s = dict(s)
+                    s["serverId"] = row_server or TV_ROW_SERVER
         out.append(s)
     return out
 
 
 def _tv_home_sections(doc: dict, row_server=TV_ROW_SERVER):
-    secs = (doc.get("global") or {}).get("homeSections")
+    glob = doc.get("global") if isinstance(doc, dict) else None
+    secs = glob.get("homeSections") if isinstance(glob, dict) else None
     if not isinstance(secs, list) or not secs:
         secs = (load_defaults() or {}).get("homeSections")
     return _tv_alias_sections(secs, row_server)
@@ -380,10 +414,8 @@ def resolve_profile(uid: str, scope: str, row_server: str = "") -> dict:
         merge_flat(out, doc.get(scope, {}))
     merge_flat(out, PINS)
     merge_flat(out, SCOPE_PINS.get(scope, {}))
-    if scope == "tv":
-        out["homeSections"] = _tv_alias_sections(out.get("homeSections"), row_server)
-    elif row_server:
-        out["homeSections"] = _tv_alias_sections(out.get("homeSections"), row_server)
+    if (scope == "tv" or row_server) and isinstance(out.get("homeSections"), list) and out["homeSections"]:
+        out["homeSections"] = _tv_alias_sections(out["homeSections"], row_server)
     return out
 
 
@@ -401,36 +433,51 @@ def _http_get_json(url: str, headers: dict, timeout: int = 8):
         return json.loads(resp.read().decode("utf-8"))
 
 
+def _auth_cache_put(key: str, exp: float, user):
+    with _auth_cache_lock:
+        _auth_cache[key] = (exp, user)
+        _auth_cache.move_to_end(key)
+        while len(_auth_cache) > _AUTH_CACHE_MAX:
+            _auth_cache.popitem(last=False)
+
+
 def whoami(auth_header: str):
     """-> (user_dict|None, ok). FAIL CLOSED: any upstream error rejects the
     caller (per-user settings/PINs and credential-bearing files must never be
     reachable through a shared 'anonymous'). Upstream errors are NOT cached,
     so the next request retries immediately; definitive 401/403/404 are."""
-    if not auth_header:
+    if not isinstance(auth_header, str) or not auth_header or "\r" in auth_header or "\n" in auth_header:
         return None, False
-    now = time.time()
-    hit = _auth_cache.get(auth_header)
-    if hit and now - hit[0] < 600:
-        return hit[1], hit[1] is not None
+    key = hashlib.sha256(auth_header.encode("utf-8", "ignore")).hexdigest()
+    now = time.monotonic()
+    with _auth_cache_lock:
+        hit = _auth_cache.get(key)
+        if hit and now < hit[0]:
+            _auth_cache.move_to_end(key)
+            return hit[1], hit[1] is not None
     url = CFG["aios_url"].rstrip("/") + "/jellyfin/Users/Me"
     try:
         data = _http_get_json(url, {"Authorization": auth_header})
+        if not isinstance(data, dict):
+            return None, False
         uid = str(data.get("Id") or data.get("id") or "")
         if not uid:
             return None, False
         user = {"id": uid,
                 "name": data.get("Name") or data.get("name") or "",
                 "persona": bool(data.get("Persona") or data.get("persona"))}
-        _auth_cache[auth_header] = (now, user)
+        _auth_cache_put(key, now + 600.0, user)
         return user, True
     except urllib.error.HTTPError as exc:
-        if exc.code in (401, 403, 404):
-            _auth_cache[auth_header] = (now, None)
+        if exc.code in (401, 403):
+            _auth_cache_put(key, now + 600.0, None)
+        elif exc.code == 404:
+            _auth_cache_put(key, now + 30.0, None)
         else:
             print(f"whoami upstream {exc.code}; rejecting (not cached)", flush=True)
         return None, False
     except ValueError:
-        _auth_cache[auth_header] = (now, None)
+        _auth_cache_put(key, now + 30.0, None)
         return None, False
     except Exception as exc:
         print(f"whoami unreachable ({exc}); rejecting (not cached)", flush=True)
@@ -441,13 +488,21 @@ def whoami(auth_header: str):
 # persona directory: uid -> persona display name, primary uid, admin detection
 # --------------------------------------------------------------------------
 _persona_dir = {"ts": 0.0, "fail_ts": 0.0, "map": {}, "primary": ""}
-_service_token = {"ts": 0.0, "tok": ""}
+_persona_dir_lock = threading.Lock()
+_persona_refresh_lock = threading.Lock()
+_service_token = {"ts": 0.0, "fail_ts": 0.0, "tok": ""}
+_service_token_lock = threading.Lock()
 _pin_fails = {}
+_PIN_FAILS_MAX = 2000
 
 
 def _service_token_get():
-    if time.time() - _service_token["ts"] < 3000 and _service_token["tok"]:
-        return _service_token["tok"]
+    with _service_token_lock:
+        now = time.monotonic()
+        if _service_token["tok"] and now - _service_token["ts"] < 3000.0:
+            return _service_token["tok"]
+        if _service_token["fail_ts"] and now - _service_token["fail_ts"] < 30.0:
+            return ""
     uuid = CFG.get("config_uuid")
     pw = CFG.get("config_password")
     if not uuid or not pw:
@@ -456,9 +511,18 @@ def _service_token_get():
     req = urllib.request.Request(
         CFG["aios_url"].rstrip("/") + "/jellyfin/Users/AuthenticateByName",
         data=body, headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=15) as resp:
-        tok = json.loads(resp.read().decode())["AccessToken"]
-    _service_token.update(ts=time.time(), tok=tok)
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        tok = data.get("AccessToken") if isinstance(data, dict) else None
+        if not isinstance(tok, str) or not tok:
+            raise ValueError("missing AccessToken in AuthenticateByName response")
+    except Exception:
+        with _service_token_lock:
+            _service_token["fail_ts"] = time.monotonic()
+        raise
+    with _service_token_lock:
+        _service_token.update(ts=time.monotonic(), fail_ts=0.0, tok=tok)
     return tok
 
 
@@ -470,7 +534,8 @@ def _service_token_get():
 # so a shim restart just invalidates them (nothing worth persisting).
 _QC = {}
 _QC_LOCK = threading.Lock()
-_QC_TTL = 600
+_QC_TTL = 300
+_QC_MAX = 200
 # Where a Quick Connect code is approved: the dashboard's member page (OIDC
 # login, then one tap). Sent as VerificationUri/VerificationUriComplete on
 # Initiate (the device-code extras Moonfin clients read): Core's QR, the
@@ -488,52 +553,53 @@ def _qc_purge():
 def _qc_new():
     with _QC_LOCK:
         _qc_purge()
-        # ponytail: one pending request per server, not per Initiate. A household
-        # has one TV on the code screen; two would share a code. Split by device
-        # if that ever matters.
-        for s, v in _QC.items():
-            if not v.get("uid") and v["exp"] > time.time() + 60:
-                v["exp"] = time.time() + _QC_TTL
-                print("qc initiate REUSED secret=%s code=%s" % (s[:8], v["code"]), flush=True)
-                return s, v["code"]
-        taken = set(v["code"] for v in _QC.values())
+        if len(_QC) >= _QC_MAX:
+            oldest = min(_QC.items(), key=lambda kv: kv[1]["born"])[0]
+            _QC.pop(oldest, None)
+        taken = {v["code"] for v in _QC.values()}
         code = None
-        for _ in range(50):
+        for _ in range(100):
             c = "%06d" % secrets.randbelow(1000000)
             if c not in taken:
                 code = c
                 break
-        code = code or "%06d" % secrets.randbelow(1000000)
+        if code is None:
+            raise RuntimeError("quickconnect code pool exhausted")
         secret = secrets.token_hex(16)
+        now = time.time()
         _QC[secret] = {"code": code, "uid": None, "name": None,
-                       "exp": time.time() + _QC_TTL, "born": time.time()}
+                       "exp": now + _QC_TTL, "born": now}
         return secret, code
 
 
-def _qc_find(key):
+def _qc_find(key, allow_code=True):
     """Look a pending request up by secret, or by the code the TV displays."""
-    if not key:
+    if not isinstance(key, str) or not key:
         return None, None
     with _QC_LOCK:
         _qc_purge()
-        if key in _QC:
-            return key, _QC[key]
         for s, v in _QC.items():
-            if v["code"] == key:
+            if hmac.compare_digest(s, key):
                 return s, v
+        if allow_code:
+            for s, v in _QC.items():
+                if hmac.compare_digest(v["code"], key):
+                    return s, v
     return None, None
 
 
 def _qc_approver_name(caller, uid):
     """The persona that will own the session an approval mints."""
-    name = caller.get("persona") or ""
-    if name:
+    name = caller.get("persona") if isinstance(caller, dict) else ""
+    if isinstance(name, str) and name:
         return name
     # A token that resolves to the PRIMARY account has no persona; check the
     # directory by uid (covers a persona provisioned since the cached snapshot).
     # Refuse rather than sign the new device in as the service account.
     try:
         d = persona_directory(force=True)
+        if not d.get("primary"):
+            return ""
         for puid, pname in (d.get("map") or {}).items():
             if puid == uid:
                 return str(pname or "")
@@ -561,20 +627,30 @@ def _qc_session(name):
     TV would have sent, minus the typing.
     """
     base = CFG["aios_url"].rstrip("/")
+    if not isinstance(name, str):
+        return None
     if not name:
-        tok = _service_token_get()
-        if not tok:
+        try:
+            tok = _service_token_get()
+            if not tok:
+                return None
+            me = _http_get_json(base + "/jellyfin/Users/Me",
+                                {"Authorization": 'MediaBrowser Token="%s"' % tok})
+            if not isinstance(me, dict) or not me.get("Id"):
+                return None
+            return {"AccessToken": tok, "User": me}
+        except Exception as exc:
+            print("quickconnect: primary mint failed: %s" % exc, flush=True)
             return None
-        me = _http_get_json(base + "/jellyfin/Users/Me",
-                            {"Authorization": 'MediaBrowser Token="%s"' % tok})
-        return {"AccessToken": tok, "User": me}
     pin = str((pins_record(name) or {}).get("pin") or "")
     if not pin:
         print("quickconnect: no PIN on file for %r" % name, flush=True)
         return None
     uuid_seg = str(CFG.get("config_uuid") or "")
     tok_seg = str(CFG.get("mount_token") or "")
-    lane = base + ("/jellyfin/%s/%s" % (uuid_seg, tok_seg)
+    lane = base + ("/jellyfin/%s/%s" % (
+                       urllib.parse.quote(uuid_seg, safe=""),
+                       urllib.parse.quote(tok_seg, safe=""))
                    if (uuid_seg and tok_seg) else "/jellyfin")
     hdr = ('MediaBrowser Token="", Client="Moonfin", Device="Quick Connect", '
            'DeviceId="quickconnect", Version="1"')
@@ -583,9 +659,12 @@ def _qc_session(name):
     # instead of failing the member's approval.
     for attempt in range(3):
         try:
-            return _http_post_json(lane + "/Users/AuthenticateByName",
-                                   {"Username": name, "Pw": pin},
-                                   {"Authorization": hdr})
+            res = _http_post_json(lane + "/Users/AuthenticateByName",
+                                  {"Username": name, "Pw": pin},
+                                  {"Authorization": hdr})
+            if isinstance(res, dict) and isinstance(res.get("AccessToken"), str) and res["AccessToken"]:
+                return res
+            return None
         except urllib.error.HTTPError as exc:
             if exc.code == 429 and attempt < 2:
                 time.sleep(2 + attempt * 3)
@@ -604,10 +683,17 @@ def _avatar_slug(name):
 def _avatar_name_for_uid(uid):
     """uid -> display name, straight out of the persona directory."""
     d = persona_directory()
-    for v in d.values():
-        if isinstance(v, dict) and uid in v:
-            return str(v[uid] or "")
-    return ""
+    return str((d.get("map") or {}).get(uid) or "")
+
+
+def _persona_snapshot():
+    with _persona_dir_lock:
+        return {
+            "ts": _persona_dir["ts"],
+            "fail_ts": _persona_dir["fail_ts"],
+            "map": dict(_persona_dir["map"]),
+            "primary": _persona_dir["primary"],
+        }
 
 
 def persona_directory(force=False):
@@ -617,38 +703,55 @@ def persona_directory(force=False):
     reliable way to tell a persona from the primary account. Fail CLOSED:
     when the directory is unavailable nobody is an admin.
     """
-    now = time.time()
-    if not force and now - _persona_dir["ts"] < 300 and _persona_dir["primary"]:
-        return _persona_dir
+    now = time.monotonic()
+    snap = _persona_snapshot()
+    if not force and snap["primary"] and now - snap["ts"] < 300.0:
+        return snap
     # A failed refresh leaves primary=None, so the guard above never
     # short-circuits — without this backoff EVERY request during an AIOStreams
     # outage re-hits /Users and /Users/Me. Stay failed-closed, retry in 30s.
-    if not force and not _persona_dir["primary"] and now - _persona_dir["fail_ts"] < 30:
-        return _persona_dir
-    try:
-        tok = _service_token_get()
-        if not tok:
-            _persona_dir["primary"] = None  # fail closed: no stale admin
-            _persona_dir["fail_ts"] = now
-            return _persona_dir
-        auth = {"Authorization": 'MediaBrowser Token="%s"' % tok}
-        base = CFG["aios_url"].rstrip("/")
-        users = _http_get_json(base + "/jellyfin/Users", auth)
-        me = _http_get_json(base + "/jellyfin/Users/Me", auth)
-        primary = str(me.get("Id") or "")
-        m = {}
-        for u in users or []:
-            uid = str(u.get("Id") or "")
-            if uid and uid != primary:
-                m[uid] = str(u.get("Name") or "")
-        _persona_dir.update(ts=now, map=m, primary=primary)
-    except Exception as exc:
-        # Names may stay cached for display, but a failed refresh must not
-        # retain admin privileges: fail closed until a fresh snapshot succeeds.
-        _persona_dir["primary"] = None
-        _persona_dir["fail_ts"] = now
-        print("persona directory refresh failed: %s" % exc, flush=True)
-    return _persona_dir
+    if not force and not snap["primary"] and snap["fail_ts"] and now - snap["fail_ts"] < 30.0:
+        return snap
+    with _persona_refresh_lock:
+        now = time.monotonic()
+        snap = _persona_snapshot()
+        if not force and snap["primary"] and now - snap["ts"] < 300.0:
+            return snap
+        if not force and not snap["primary"] and snap["fail_ts"] and now - snap["fail_ts"] < 30.0:
+            return snap
+        try:
+            tok = _service_token_get()
+            if not tok:
+                raise ValueError("no service token")
+            auth = {"Authorization": 'MediaBrowser Token="%s"' % tok}
+            base = CFG["aios_url"].rstrip("/")
+            users = _http_get_json(base + "/jellyfin/Users", auth)
+            me = _http_get_json(base + "/jellyfin/Users/Me", auth)
+            if not isinstance(me, dict):
+                raise ValueError("unexpected /Users/Me shape")
+            primary = str(me.get("Id") or "")
+            if not primary:
+                raise ValueError("empty primary uid")
+            user_rows = users.get("Items") if isinstance(users, dict) else users
+            if not isinstance(user_rows, list):
+                raise ValueError("unexpected /Users shape")
+            m = {}
+            for u in user_rows:
+                if not isinstance(u, dict):
+                    continue
+                uid = str(u.get("Id") or "")
+                if uid and uid != primary:
+                    m[uid] = str(u.get("Name") or "")
+            with _persona_dir_lock:
+                _persona_dir.update(ts=time.monotonic(), fail_ts=0.0, map=m, primary=primary)
+        except Exception as exc:
+            # Names may stay cached for display, but a failed refresh must not
+            # retain admin privileges: fail closed until a fresh snapshot succeeds.
+            with _persona_dir_lock:
+                _persona_dir["primary"] = None
+                _persona_dir["fail_ts"] = time.monotonic()
+            print("persona directory refresh failed: %s" % exc, flush=True)
+        return _persona_snapshot()
 
 
 def _pin_lock_remaining(pid):
@@ -659,16 +762,25 @@ def _pin_lock_remaining(pid):
         count, _first, last = rec
         if count < 5:
             return 0
-        return max(0, int(60 - (time.time() - last)))
+        rem = 60.0 - (time.monotonic() - last)
+        if rem <= 0:
+            return 0
+        return int(rem) + (1 if rem > int(rem) else 0)
 
 
 def _pin_fail(pid):
     with _pin_fails_lock:
-        now = time.time()
+        now = time.monotonic()
         count, first, _last = _pin_fails.get(pid, (0, now, now))
-        if now - first > 600:
+        if now - first > 600.0:
             count, first = 0, now
         _pin_fails[pid] = (count + 1, first, now)
+        if len(_pin_fails) > _PIN_FAILS_MAX:
+            for k in [k for k, v in _pin_fails.items() if now - v[2] > 600.0]:
+                _pin_fails.pop(k, None)
+            if len(_pin_fails) > _PIN_FAILS_MAX:
+                for k, _ in sorted(_pin_fails.items(), key=lambda kv: kv[1][2])[:200]:
+                    _pin_fails.pop(k, None)
 
 
 def _pin_clear_fails(pid):
@@ -676,6 +788,7 @@ def _pin_clear_fails(pid):
         _pin_fails.pop(pid, None)
 
 
+# --------------------------------------------------------------------------
 # --------------------------------------------------------------------------
 # SSE broadcast
 # --------------------------------------------------------------------------
@@ -1695,7 +1808,7 @@ class Handler(BaseHTTPRequestHandler):
         d = persona_directory()
         is_admin = bool(d["primary"]) and uid == d["primary"]
         persona = None if is_admin else d["map"].get(uid)
-        if not is_admin and persona is None and time.time() - d["ts"] > 15:
+        if not is_admin and persona is None and time.monotonic() - d["ts"] > 15:
             # uid missing from the snapshot: a persona provisioned since the
             # last refresh (new members' PINs must work immediately, not in 5 min)
             d = persona_directory(force=True)
@@ -1950,9 +2063,7 @@ class Handler(BaseHTTPRequestHandler):
             # Land the file on the right persona even when the dashboard's
             # display name is a variant: "Faraz Khan" vs persona "Faraz".
             names = {}
-            for v in persona_directory().values():
-                if isinstance(v, dict):
-                    names.update(v)
+            names.update(persona_directory().get("map") or {})
             low = name.lower()
             resolved = ""
             for pname in names.values():
@@ -2031,7 +2142,7 @@ class Handler(BaseHTTPRequestHandler):
             # hand-off. Mints the session once, then the record is gone.
             body = self._read_body() or {}
             key = str(body.get("Secret") or body.get("secret") or "")
-            found, rec = _qc_find(key)
+            found, rec = _qc_find(key, allow_code=False)
             if not rec or not rec.get("uid"):
                 print("qc authenticate %s REFUSED (approved=%s)"
                       % (key[:8], bool(rec and rec.get("uid"))), flush=True)
@@ -2050,7 +2161,7 @@ class Handler(BaseHTTPRequestHandler):
 
         if rel == "/QuickConnect/Authenticate" and method == "GET":
             key = (query.get("secret") or query.get("Secret") or [""])[0]
-            found, rec = _qc_find(key)
+            found, rec = _qc_find(key, allow_code=False)
             if not rec or not rec.get("uid"):
                 self._send(404, {})
                 return
