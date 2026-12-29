@@ -13,6 +13,7 @@ aiostreams-resume-filter.py (Continue Watching).
 """
 from collections import OrderedDict
 import copy
+import hashlib
 import http.client
 import json
 import os
@@ -22,7 +23,8 @@ import time
 import urllib.parse
 
 UPSTREAM = ("127.0.0.1", 3000)
-MOUNT_RE = re.compile(r"^/jellyfin/[0-9a-fA-F-]{20,}/[^/]+/")
+MOUNT_RE = re.compile(r"^/jellyfin/[0-9a-fA-F-]{20,}/([^/?#]+)/")
+_TOKEN_RE = re.compile(r'\bToken="?([^",\s]+)"?', re.IGNORECASE)
 HYD_FIELDS = [
     "Overview", "Genres", "GenreItems", "RunTimeTicks", "OfficialRating",
     "CommunityRating", "CriticRating", "Taglines", "PremiereDate",
@@ -32,6 +34,9 @@ HYD_MAP = {f.lower(): f for f in HYD_FIELDS}
 CACHE_TTL = 6 * 3600
 CACHE_MAX = 20000
 MISS_TTL = 300          # an empty/None answer (upstream blip) is retried after 5 min
+MAX_HYDRATE_CHUNKS = 5
+HYDRATE_BUDGET_S = 10.0
+TRAILER_RETRY_S = 5.0
 _MAX_UPSTREAM_BYTES = 10 * 1024 * 1024
 
 _cache = OrderedDict()
@@ -42,27 +47,49 @@ _lock = threading.Lock()
 # often one Moonfin's YouTube resolver cannot play (VISIONOS refuses kids
 # uploads, ANDROID then answers adaptive-only), and some items have none.
 TRAILER_FIX_PATH = "/usr/local/share/moonfin/trailer_fix.json"
-_trailer = {"mtime": None, "map": {}}
+_trailer = {"mtime": None, "map": {}, "failed_sig": None, "retry_at": 0.0}
 _trailer_lock = threading.Lock()
 
 
 def _trailer_map():
     try:
         st = os.stat(TRAILER_FIX_PATH)
+    except FileNotFoundError:
+        with _trailer_lock:
+            _trailer["mtime"] = None
+            _trailer["map"] = {}
+            _trailer["failed_sig"] = None
+            _trailer["retry_at"] = 0.0
+        return {}
     except OSError:
         return {}
     sig = (st.st_mtime_ns, st.st_size)
+    now = time.monotonic()
     with _trailer_lock:
-        if _trailer["mtime"] != sig:
-            try:
-                with open(TRAILER_FIX_PATH, "r", encoding="utf-8") as fh:
-                    loaded = json.load(fh)
-                if not isinstance(loaded, dict):
-                    raise ValueError("trailer_fix.json must be a JSON object")
-                _trailer["map"] = loaded
-                _trailer["mtime"] = sig
-            except Exception:
-                pass  # retain last good map; retry on next call
+        if _trailer["mtime"] == sig:
+            return _trailer["map"]
+        if _trailer["failed_sig"] == sig and now < _trailer["retry_at"]:
+            return _trailer["map"]
+        try:
+            with open(TRAILER_FIX_PATH, "r", encoding="utf-8") as fh:
+                fst = os.fstat(fh.fileno())
+                read_sig = (fst.st_mtime_ns, fst.st_size)
+                loaded = json.load(fh)
+            if not isinstance(loaded, dict):
+                raise ValueError("trailer_fix.json must be a JSON object")
+            cleaned = {
+                k: v.strip()
+                for k, v in loaded.items()
+                if isinstance(k, str) and k and isinstance(v, str)
+                and v.strip().startswith(("https://", "http://"))
+            }
+            _trailer["map"] = cleaned
+            _trailer["mtime"] = read_sig
+            _trailer["failed_sig"] = None
+            _trailer["retry_at"] = 0.0
+        except Exception:
+            _trailer["failed_sig"] = sig
+            _trailer["retry_at"] = now + TRAILER_RETRY_S
         return _trailer["map"]
 
 
@@ -78,8 +105,11 @@ def _apply_trailer_map(payload, fmap):
     for it in items:
         if not isinstance(it, dict):
             continue
-        url = fmap.get(it.get("Id"))
-        if not url:
+        iid = it.get("Id")
+        if not isinstance(iid, str) or not iid:
+            continue
+        url = fmap.get(iid)
+        if not isinstance(url, str) or not url:
             continue
         want = [{"Name": "Trailer", "Url": url}]
         if it.get("RemoteTrailers") != want:
@@ -99,11 +129,28 @@ def apply_trailer_fix(payload):
 def mount_prefix(path):
     """The /jellyfin/<uuid>/<token>/ prefix the request came in on (or bare)."""
     m = MOUNT_RE.match(path or "")
-    return m.group(0) if m else "/jellyfin/"
+    if m and urllib.parse.unquote(m.group(1)) not in (".", ".."):
+        return m.group(0)
+    return "/jellyfin/"
+
+
+def _cache_scope(path, auth):
+    prefix = mount_prefix(path)
+    if isinstance(auth, str) and auth:
+        tm = _TOKEN_RE.search(auth)
+        basis = tm.group(1) if tm else auth
+        digest = hashlib.blake2b(basis.encode("utf-8", "replace"), digest_size=12).hexdigest()
+    else:
+        digest = ""
+    return (prefix, digest)
 
 
 def upstream_json(path, auth, timeout=20):
     """GET JSON from the AIOStreams app directly (never through a filter)."""
+    if not isinstance(path, str) or "\r" in path or "\n" in path:
+        return None
+    if auth is not None and not isinstance(auth, str):
+        return None
     if auth and ("\r" in auth or "\n" in auth):
         return None
     hdrs = {"Accept": "application/json"}
@@ -113,8 +160,10 @@ def upstream_json(path, auth, timeout=20):
     try:
         conn.request("GET", path, headers=hdrs)
         resp = conn.getresponse()
+        if resp.status != 200:
+            return None
         data = resp.read(_MAX_UPSTREAM_BYTES + 1)
-        if resp.status != 200 or len(data) > _MAX_UPSTREAM_BYTES:
+        if len(data) > _MAX_UPSTREAM_BYTES:
             return None
     except Exception:
         return None
@@ -149,7 +198,8 @@ def _missing(field, cur):
     if field in ("Genres", "GenreItems"):
         return not (isinstance(cur, list) and cur)
     if field == "DateCreated":
-        return (not cur) or str(cur).startswith("2020-01-01")
+        s = str(cur) if cur else ""
+        return (not s) or s == "2020-01-01" or s.startswith("2020-01-01T00:00:00")
     return cur in (None, "", [], {}, 0)
 
 
@@ -201,30 +251,38 @@ def hydrate_list(payload, path, auth):
         if not ids:
             return False
         ids = list(dict.fromkeys(ids))
+        scope = _cache_scope(path, auth)
         resolved = {}
         to_fetch = []
         with _lock:
             for i in ids:
-                hit = _cache.get(i)
+                ck = (scope, i.lower())
+                hit = _cache.get(ck)
                 if hit and now - hit[0] <= (CACHE_TTL if hit[1] else MISS_TTL):
-                    _cache.move_to_end(i)
-                    resolved[i] = hit[1]
+                    _cache.move_to_end(ck)
+                    resolved[i.lower()] = hit[1]
                 else:
                     to_fetch.append(i)
         fetched = {}
         succeeded_ids = []
-        for at in range(0, len(to_fetch), 100):
+        deadline = time.monotonic() + HYDRATE_BUDGET_S
+        limit_n = min(len(to_fetch), MAX_HYDRATE_CHUNKS * 100)
+        for at in range(0, limit_n, 100):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
             chunk = to_fetch[at:at + 100]
             qs = urllib.parse.urlencode({
                 "Ids": ",".join(chunk),
+                "Limit": str(len(chunk)),
                 "Fields": ",".join(HYD_FIELDS),
             })
-            data = upstream_json(mount_prefix(path) + "Items?" + qs, auth)
+            data = upstream_json(mount_prefix(path) + "Items?" + qs, auth, timeout=min(20.0, remaining))
             if not isinstance(data, dict):
-                continue  # transport/non-200 failure: do NOT poison MISS_TTL cache
+                break  # upstream failure: stop fanning out and do NOT poison MISS_TTL cache
             raw_items = data.get("Items")
             if not isinstance(raw_items, list):
-                continue
+                break
             succeeded_ids.extend(chunk)
             for h in raw_items:
                 if not isinstance(h, dict):
@@ -235,26 +293,33 @@ def hydrate_list(payload, path, auth):
                     for k in HYD_FIELDS:
                         v = h.get(k)
                         if k == "ProviderIds":
-                            if isinstance(v, dict) and v:
-                                slim[k] = v
+                            if isinstance(v, dict):
+                                clean_p = {pk: pv for pk, pv in v.items() if isinstance(pk, str) and pv not in (None, "")}
+                                if clean_p:
+                                    slim[k] = clean_p
                         elif not _missing(k, v):
                             slim[k] = v
-                    fetched[hid] = slim
+                    fetched[hid.lower()] = slim
         if succeeded_ids:
             ts = time.monotonic()
             with _lock:
                 for iid in succeeded_ids:
-                    slim = fetched.get(iid, {})
-                    _cache[iid] = (ts, slim)
-                    _cache.move_to_end(iid)
-                    resolved[iid] = slim
+                    lk = iid.lower()
+                    ck = (scope, lk)
+                    slim = fetched.get(lk, {})
+                    _cache[ck] = (ts, slim)
+                    _cache.move_to_end(ck)
+                    resolved[lk] = slim
                 while len(_cache) > CACHE_MAX:
                     _cache.popitem(last=False)
         changed = False
         for it in items:
             if not isinstance(it, dict):
                 continue
-            slim = resolved.get(it.get("Id"))
+            iid = it.get("Id")
+            if not isinstance(iid, str):
+                continue
+            slim = resolved.get(iid.lower())
             if not slim:
                 continue
             for low in wanted:
@@ -262,9 +327,13 @@ def hydrate_list(payload, path, auth):
                 if f not in slim:
                     continue
                 if f == "ProviderIds":
-                    cur = it.get("ProviderIds") if isinstance(it.get("ProviderIds"), dict) else {}
-                    merged = {**slim["ProviderIds"], **cur}
-                    if merged != cur:
+                    raw_cur = it.get("ProviderIds")
+                    cur = raw_cur if isinstance(raw_cur, dict) else {}
+                    merged = dict(cur)
+                    for pk, pv in slim["ProviderIds"].items():
+                        if merged.get(pk) in (None, ""):
+                            merged[pk] = pv
+                    if merged != cur or not isinstance(raw_cur, dict):
                         it["ProviderIds"] = merged
                         changed = True
                     continue
@@ -278,6 +347,7 @@ def hydrate_list(payload, path, auth):
 
 
 def selftest():
+    global upstream_json
     assert mount_prefix("/jellyfin/1b3b8e30-6d93-4f69-aed3-374fb3112cdd/tok/Items?x=1") \
         == "/jellyfin/1b3b8e30-6d93-4f69-aed3-374fb3112cdd/tok/"
     assert mount_prefix("/jellyfin/Items?x=1") == "/jellyfin/"
@@ -300,6 +370,29 @@ def selftest():
     single = {"Id": "a", "Type": "Movie"}
     assert _apply_trailer_map(single, m) is True and single["RemoteTrailers"][0]["Url"] == m["a"]
     assert _apply_trailer_map({"Items": [{"Id": "b"}]}, m) is False
+    assert _apply_trailer_map({"Items": [{"Id": ["unhashable"]}]}, m) is False
+    # cache scope isolates mounts/tokens; GUID case is normalized; empty ProviderIds don't clobber
+    assert mount_prefix("/jellyfin/1b3b8e30-6d93-4f69-aed3-374fb3112cdd/../Items") == "/jellyfin/"
+    assert mount_prefix("/jellyfin/1b3b8e30-6d93-4f69-aed3-374fb3112cdd/tok?x=/Items") == "/jellyfin/"
+    assert _cache_scope("/jellyfin/1b3b8e30-6d93-4f69-aed3-374fb3112cdd/tok/Items", 'Token="abc"') == \
+        _cache_scope("/jellyfin/1b3b8e30-6d93-4f69-aed3-374fb3112cdd/tok/Items", 'Token="abc"')
+    assert _cache_scope("/jellyfin/1b3b8e30-6d93-4f69-aed3-374fb3112cdd/tok/Items", 'Token="abc"') != \
+        _cache_scope("/jellyfin/1b3b8e30-6d93-4f69-aed3-374fb3112cdd/tok/Items", 'Token="xyz"')
+    assert not _missing("DateCreated", "2020-01-01T14:23:05Z")
+    orig_up = upstream_json
+    try:
+        _cache.clear()
+        upstream_json = lambda path, auth, timeout=20: {"Items": [{
+            "Id": "ABC", "Overview": "Real", "ProviderIds": {"Imdb": "tt1"},
+        }]}
+        payload = {"Items": [{"Id": "abc", "ProviderIds": {"Imdb": ""}}]}
+        assert hydrate_list(payload, "/Items?Fields=Overview,ProviderIds", 'Token="t"') is True
+        assert payload["Items"][0]["Overview"] == "Real"
+        assert payload["Items"][0]["ProviderIds"] == {"Imdb": "tt1"}
+        assert (_cache_scope("/Items", 'Token="t"'), "abc") in _cache
+    finally:
+        upstream_json = orig_up
+        _cache.clear()
     print("aios_enrich selftest OK")
 
 
