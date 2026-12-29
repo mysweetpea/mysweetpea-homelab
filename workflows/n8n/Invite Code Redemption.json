@@ -92,7 +92,7 @@
       "parameters": {
         "query": "SELECT id, code, tier, used, name, email,\n  CASE WHEN coalesce(used,false) = false AND coalesce(name,'') <> '' AND coalesce(email,'') <> '' THEN true ELSE false END AS valid,\n  CASE WHEN coalesce(used,false) = true THEN 'Invite code already redeemed.'\n       WHEN coalesce(name,'') = '' OR coalesce(email,'') = '' THEN 'This invite is missing its request details — ask for a fresh invite.'\n       ELSE 'Invite code is valid.' END AS msg\nFROM invite_codes WHERE code = $1\nUNION ALL\nSELECT NULL::int, NULL::text, NULL::text, false, NULL::text, NULL::text, false, 'Invite code not found.'\nWHERE NOT EXISTS (SELECT 1 FROM invite_codes WHERE code = $2);",
         "options": {
-          "queryReplacement": "={{ $json.invite_code }}, {{ $json.invite_code }}"
+          "queryReplacement": "={{ $('Validate Input').first().json.invite_code }}, {{ $('Validate Input').first().json.invite_code }}"
         },
         "operation": "executeQuery"
       },
@@ -496,6 +496,77 @@
         }
       },
       "typeVersion": 2
+    },
+    {
+      "id": "c9a3136b-94f6-4ea3-89cf-2bcc750686f8",
+      "name": "Verify Turnstile",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        672,
+        192
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "https://challenges.cloudflare.com/turnstile/v0/siteverify",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ secret: $env.MSP_TURNSTILE_SECRET, response: (($('Webhook').first().json.body || {})['cf-turnstile-response']) || '' }) }}",
+        "options": {
+          "timeout": 5000
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "26b7c484-36fa-4135-947d-3c6cd61e48ff",
+      "name": "Turnstile OK?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        896,
+        192
+      ],
+      "parameters": {
+        "options": {},
+        "conditions": {
+          "options": {
+            "version": 1,
+            "leftValue": "",
+            "caseSensitive": true,
+            "typeValidation": "strict"
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "afbf7efc-93a8-4caf-bdf9-6fe40c7d2810",
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              },
+              "leftValue": "={{ $json.success === true }}",
+              "rightValue": true
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "8e0a811d-1feb-47fa-997e-a302618a6290",
+      "name": "Human Check Failed",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1120,
+        320
+      ],
+      "parameters": {
+        "options": {
+          "responseCode": 400
+        },
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ok: false, msg: 'Human check failed \\u2014 refresh the page and try again.'}) }}"
+      }
     }
   ],
   "pinData": {},
@@ -584,7 +655,7 @@
       "main": [
         [
           {
-            "node": "Check Code",
+            "node": "Verify Turnstile",
             "type": "main",
             "index": 0
           }
@@ -703,6 +774,35 @@
           }
         ]
       ]
+    },
+    "Verify Turnstile": {
+      "main": [
+        [
+          {
+            "node": "Turnstile OK?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Turnstile OK?": {
+      "main": [
+        [
+          {
+            "node": "Check Code",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Human Check Failed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
     }
   },
   "active": true,
@@ -711,7 +811,7 @@
     "binaryMode": "separate",
     "availableInMCP": false
   },
-  "versionId": "aa01405f-d6f3-4207-a2b3-50b7282190cc",
+  "versionId": "09e494d7-f600-4fac-9c2b-34246e37ed5f",
   "meta": {
     "templateCredsSetupCompleted": true,
     "instanceId": "fbcbb570d3c4d02836cf7b18fe1c11743532a362cdeb07b67a4d9dc4b22c3cf9"

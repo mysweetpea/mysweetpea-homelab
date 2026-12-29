@@ -36,13 +36,15 @@ class NoSecretsTest(unittest.TestCase):
 
     def test_env_refs_present(self):
         expected = {
-            "Request Sweet Pea Access.json": "$env.MSP_TURNSTILE_SECRET",
-            "Donation Request.json": "$env.MSP_TURNSTILE_SECRET",
-            "SweetPea Telegram Bot (Complete).json": "$env.MSP_TG_WEBHOOK_SECRET",
-            "Invite Code Redemption.json": "$env.MSP_MOONBASE_ADMIN_TOKEN",
+            "Request Sweet Pea Access.json": ["$env.MSP_TURNSTILE_SECRET"],
+            "Donation Request.json": ["$env.MSP_TURNSTILE_SECRET"],
+            "Invite Code Redemption.json": ["$env.MSP_TURNSTILE_SECRET", "$env.MSP_MOONBASE_ADMIN_TOKEN"],
+            "SweetPea Telegram Bot (Complete).json": ["$env.MSP_TG_WEBHOOK_SECRET"],
         }
-        for name, ref in expected.items():
-            self.assertIn(ref, (DIR / name).read_text(), name)
+        for name, refs in expected.items():
+            text = (DIR / name).read_text()
+            for ref in refs:
+                self.assertIn(ref, text, f"{name}: {ref}")
 
 
 if __name__ == "__main__":

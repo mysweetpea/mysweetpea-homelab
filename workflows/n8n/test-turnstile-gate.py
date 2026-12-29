@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Structural guard for the Turnstile gate on the two public access forms.
+"""Structural guard for the Turnstile gate on the public access forms.
 
-The public n8n webhooks (sweetpea-request, donation-request) must verify a
-Cloudflare Turnstile token before any downstream work: Input Valid? -> Verify
-Turnstile -> Turnstile OK? -> (true) original next node / (false) Human Check
-Failed (400). If a future re-export drops one of those nodes or re-wires around
-them, these tests fail.
+The public n8n webhooks (sweetpea-request, donation-request, redeem-code) must
+verify a Cloudflare Turnstile token before any downstream work: Input Valid? ->
+Verify Turnstile -> Turnstile OK? -> (true) original next node / (false) Human
+Check Failed (400). If a future re-export drops one of those nodes or re-wires
+around them, these tests fail.
 
 Usage: python3 test-turnstile-gate.py
 """
@@ -17,6 +17,7 @@ HERE = Path(__file__).parent
 WORKFLOWS = {
     "Request Sweet Pea Access.json": "MX Lookup",
     "Donation Request.json": "Check Email",
+    "Invite Code Redemption.json": "Check Code",
 }
 
 
@@ -53,11 +54,10 @@ class TurnstileGateTest(unittest.TestCase):
         self.assertEqual(failed["type"], "n8n-nodes-base.respondToWebhook")
         self.assertEqual(failed["parameters"]["options"]["responseCode"], 400)
 
-    def test_sweetpea_request(self):
-        self.check("Request Sweet Pea Access.json", "MX Lookup")
-
-    def test_donation_request(self):
-        self.check("Donation Request.json", "Check Email")
+    def test_all_workflows(self):
+        for path, after in WORKFLOWS.items():
+            with self.subTest(path=path):
+                self.check(path, after)
 
 
 if __name__ == "__main__":
