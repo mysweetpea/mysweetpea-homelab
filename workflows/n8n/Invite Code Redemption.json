@@ -350,7 +350,7 @@
           "parameters": [
             {
               "name": "X-Admin-Token",
-              "value": "de2ca39c0081b6b4757767a12baa9419"
+              "value": "={{ $env.MSP_MOONBASE_ADMIN_TOKEN }}"
             }
           ]
         }
@@ -718,5 +718,6 @@
   },
   "nodeGroups": [],
   "id": "3jbowv6ymuoY0cHJ",
-  "tags": []
+  "tags": [],
+  "versionCounter": 41
 }

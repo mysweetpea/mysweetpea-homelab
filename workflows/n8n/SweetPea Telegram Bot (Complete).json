@@ -3143,7 +3143,7 @@
         0
       ],
       "parameters": {
-        "jsCode": "const req = $input.first().json;\nconst hdr = req.headers || {};\nif (hdr['x-telegram-bot-api-secret-token'] !== 'ApAlz0DGaIyxJ-ca_F1B4V2mnRDgB7j7vjOjiDe63A8') {\n  return [{ json: { command: '__noop__' } }];\n}\nconst update = req.body || req;\nconst msg = update.message;\nconst ADMIN_ID = 6485376162;\nif (!msg || !msg.text || msg.from?.id !== ADMIN_ID) {\n  return [{ json: { command: '__noop__' } }];\n}\nconst text = msg.text.trim();\nconst chatId = msg.chat?.id;\nconst fromId = msg.from?.id;\nconst parts = text.split(/\\s+/);\nconst cmd = parts[0].replace('/', '').toLowerCase().split('@')[0];\nconst VALID = ['start','help','invite','refer','status','resend','suspend','unsuspend','list','allsubs','count','allcodes','available','usedcodes','search','dbstatus','delsub','delcode','pending','verify','reject','incident','resolve','delinc'];\nreturn [{ json: { command: VALID.includes(cmd) ? cmd : 'unknown', args: parts.slice(1), chatId, fromId, rawText: text } }];"
+        "jsCode": "const req = $input.first().json;\nconst hdr = req.headers || {};\nif (hdr['x-telegram-bot-api-secret-token'] !== $env.MSP_TG_WEBHOOK_SECRET) {\n  return [{ json: { command: '__noop__' } }];\n}\nconst update = req.body || req;\nconst msg = update.message;\nconst ADMIN_ID = 6485376162;\nif (!msg || !msg.text || msg.from?.id !== ADMIN_ID) {\n  return [{ json: { command: '__noop__' } }];\n}\nconst text = msg.text.trim();\nconst chatId = msg.chat?.id;\nconst fromId = msg.from?.id;\nconst parts = text.split(/\\s+/);\nconst cmd = parts[0].replace('/', '').toLowerCase().split('@')[0];\nconst VALID = ['start','help','invite','refer','status','resend','suspend','unsuspend','list','allsubs','count','allcodes','available','usedcodes','search','dbstatus','delsub','delcode','pending','verify','reject','incident','resolve','delinc'];\nreturn [{ json: { command: VALID.includes(cmd) ? cmd : 'unknown', args: parts.slice(1), chatId, fromId, rawText: text } }];"
       },
       "typeVersion": 2
     },
@@ -4730,5 +4730,6 @@
   },
   "nodeGroups": [],
   "id": "niFf5zvpYKalFsmZ",
-  "tags": []
+  "tags": [],
+  "versionCounter": 186
 }

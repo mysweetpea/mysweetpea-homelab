@@ -4,7 +4,7 @@
     {
       "parameters": {
         "httpMethod": "POST",
-        "path": "resend-events-cea832ef8584da95c6419ee1f2a95996",
+        "path": "<RESEND_EVENTS_WEBHOOK_PATH>",
         "responseMode": "onReceived",
         "options": {}
       },
@@ -215,5 +215,7 @@
     "instanceId": "homelab"
   },
   "active": true,
-  "versionId": "65d7d843-1cd2-4cc4-97d1-5b18544c3289"
+  "versionId": "65d7d843-1cd2-4cc4-97d1-5b18544c3289",
+  "id": "hNB8GXCilnU6pg4I",
+  "versionCounter": 8
 }
