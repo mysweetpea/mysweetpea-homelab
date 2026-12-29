@@ -52,6 +52,7 @@ State lives in DATA_DIR (default /opt/moonbase-lite/data):
 from __future__ import annotations
 
 import base64
+import fcntl
 from collections import OrderedDict
 import hashlib
 import hmac
@@ -189,11 +190,26 @@ def load_user(uid: str) -> dict:
     return doc
 
 
+def _users_lock_fh():
+    fd = os.open("/tmp/moonfin-users.lock", os.O_CREAT | os.O_RDWR, 0o666)
+    try:
+        os.fchmod(fd, 0o666)
+    except OSError:
+        pass
+    lf = os.fdopen(fd, "w")
+    fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+    return lf
+
+
 def save_user(uid: str, doc: dict):
     doc["schemaVersion"] = SCHEMA_VERSION
     doc["lastUpdated"] = int(time.time() * 1000)
     with _io_lock:
-        _write_json(user_path(uid), doc)
+        try:
+            with _users_lock_fh():
+                _write_json(user_path(uid), doc)
+        except OSError:
+            _write_json(user_path(uid), doc)
 
 
 def merge_flat(dst: dict, src: dict) -> dict:

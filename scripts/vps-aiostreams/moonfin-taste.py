@@ -38,6 +38,17 @@ CREDS = "/root/.aiostreams-warmer-creds.json"
 _USERS_LOCK = "/tmp/moonfin-users.lock"
 _FOR_YOU_IDS = {"msp-foryou", "msp-because", "msp-deepcuts", "msp-newforme"}
 _MAX_RESP_BYTES = 16 * 1024 * 1024
+
+def _users_lock_fh():
+    fd = os.open(_USERS_LOCK, os.O_CREAT | os.O_RDWR, 0o666)
+    try:
+        os.fchmod(fd, 0o666)
+    except OSError:
+        pass
+    lf = os.fdopen(fd, "w")
+    fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+    return lf
+
 UA = "Moonfin-Taste/1.0"
 MIN_SIGNALS = 3
 TOP_N = 2
@@ -164,8 +175,7 @@ def pick_uid(me, cfg_uuid):
 
 def write_user(uid, hs):
     path = user_path(uid)
-    with open(_USERS_LOCK, "w") as lf:
-        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+    with _users_lock_fh() as lf:
         try:
             with open(path, "r", encoding="utf-8") as fh:
                 doc = json.load(fh)
