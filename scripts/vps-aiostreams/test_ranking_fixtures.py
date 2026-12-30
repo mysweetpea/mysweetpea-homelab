@@ -188,6 +188,43 @@ class RankingFixtures(unittest.TestCase):
         self.assertTrue(pi._fix_tv_subtitles(payload, path, TIZEN_UA))
         self.assertEqual(payload["MediaSources"][0]["DefaultSubtitleStreamIndex"], 6)
 
+    def test_equal_scores_break_tie_deterministically(self):
+        # AIOStreams list order is not stable; equal scores must not flip the pick
+        a = source("zzz", eng_subs=True, bitrate=6_500_000)
+        b = source("aaa", eng_subs=True, bitrate=6_500_000)
+        self.assertEqual(self.fix([a, b])[0], "aaa")
+        self.assertEqual(self.fix([b, a])[0], "aaa")
+
+    def test_equal_scores_prefer_higher_bitrate(self):
+        # same score bucket (6-10 Mbps), different real bitrate -> the higher one wins in both orders
+        lo = source("lo", eng_subs=True, bitrate=6_500_000)
+        hi = source("hi", eng_subs=True, bitrate=9_000_000)
+        self.assertEqual(self.fix([lo, hi])[0], "hi")
+        self.assertEqual(self.fix([hi, lo])[0], "hi")
+
+    def test_resolution_falls_back_to_aiostreams_meta_when_width_missing(self):
+        nores = source("4k_meta", eng_subs=True, width=0, vcodec="hevc", meta={"resolution": "2160p"})
+        hd = source("hd", eng_subs=True, width=1920)
+        self.assertEqual(pi._inspect_source(nores)["width"], 3840)
+        self.assertEqual(self.fix([hd, nores]), ["4k_meta", "hd"])
+        self.assertEqual(self.fix([nores, hd]), ["4k_meta", "hd"])
+
+    def test_resolution_falls_back_to_name_token(self):
+        s = source("named", eng_subs=True, width=0)
+        s["Name"] = "Show.S01E01.1080p.WEB-DL.mkv"
+        self.assertEqual(pi._inspect_source(s)["width"], 1920)
+
+    def test_language_falls_back_to_single_release_language(self):
+        s = source("nolang", lang="", meta={"languages": ["Japanese"]})
+        info = pi._inspect_source(s)
+        self.assertEqual(info["dflt_lang"], "ja")
+        self.assertEqual(pi._lang_tier(info, "ja"), 3)
+        # a multi-language release is ambiguous -> no inference
+        multi = source("multi", lang="", meta={"languages": ["English", "Japanese"]})
+        self.assertEqual(pi._inspect_source(multi)["dflt_lang"], "")
+        dual = source("dual", lang="", meta={"languages": ["Dual Audio"]})
+        self.assertEqual(pi._inspect_source(dual)["dflt_lang"], "")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

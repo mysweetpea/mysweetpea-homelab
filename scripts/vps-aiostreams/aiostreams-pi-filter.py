@@ -1439,6 +1439,10 @@ def _inspect_source(ms):
                     dual_only = True
     if not group:
         group = _group_of(ms.get("Name"))
+    if not width:
+        width, height = _res_from_meta(meta, ms.get("Name"))
+    if not dflt_lang:
+        dflt_lang = _lang_from_meta(meta)
 
     return {
         "vcodec": vcodec,
@@ -1753,10 +1757,10 @@ def _fix_media_sources(j, ua, auth="", item_hint=None, caps=None):
     if cls is None:
         scored = [
             (-_src_rank_info(info, None, orig, prefer_eng, None, trusted=trusted,
-                              bitrate_cap=br_cap), i, s)
+                              bitrate_cap=br_cap), _tie_key(info, s), i, s)
             for i, (s, info) in enumerate(zip(ms, infos))
         ]
-        keep = [s for _, _, s in sorted(scored)]
+        keep = [t[3] for t in sorted(scored)]
         if keep == ms:
             return False
         j["MediaSources"] = keep
@@ -1799,7 +1803,7 @@ def _fix_media_sources(j, ua, auth="", item_hint=None, caps=None):
     if not good:
         return False
 
-    keep = [s for _, _, s, _ in sorted(good, key=lambda t: (-t[0], t[1]))]
+    keep = [s for _, _, s, _ in sorted(good, key=lambda t: (-t[0], _tie_key(t[3], t[2]), t[1]))]
     if keep == ms:
         return False
     j["MediaSources"] = keep
@@ -1970,6 +1974,41 @@ _RES_DIM = {
     "2160p": (3840, 2160), "1080p": (1920, 1080), "720p": (1280, 720),
     "480p": (854, 480), "360p": (640, 360),
 }
+_RE_RES_NAME = re.compile(r"\b(2160p|4k|1080p|720p|480p|360p)\b", re.I)
+_RES_TOKENS = {"4k": "2160p"}
+_META_LANG_IGNORE = frozenset({
+    "dual audio", "dual", "multi", "multi-subs", "multi subs", "unknown", "und",
+    "original", "dubbed", "",
+})
+
+
+def _res_from_meta(meta, name=""):
+    """(w, h) when MediaStreams lack Width: aiostreams.resolution, then name token."""
+    dim = _RES_DIM.get(str((meta or {}).get("resolution") or "").strip().lower())
+    if not dim:
+        m = _RE_RES_NAME.search(str(name or ""))
+        if m:
+            tok = m.group(1).lower()
+            dim = _RES_DIM.get(_RES_TOKENS.get(tok, tok))
+    return dim or (0, 0)
+
+
+def _lang_from_meta(meta):
+    """Default-track language for single-language releases whose track has none."""
+    raw = (meta or {}).get("languages")
+    if not isinstance(raw, (list, tuple)):
+        return ""
+    names = [str(x).strip().lower() for x in raw if str(x).strip()]
+    names = [n for n in names if n not in _META_LANG_IGNORE]
+    if len(names) != 1:
+        return ""
+    return _norm_lang(names[0])
+
+
+def _tie_key(info, ms):
+    """Deterministic order for equal scores: AIOStreams list order is not stable
+    between requests, so bitrate, height and msid decide instead of position."""
+    return (-info["bitrate"], -info["height"], str((ms or {}).get("Id") or ""))
 _AUDIO_TAG_CODEC = {
     "AAC": "aac", "DD+": "eac3", "EAC3": "eac3", "DDP": "eac3",
     "DD": "ac3", "AC3": "ac3", "DTS": "dts", "DTS-HD": "dts", "DTS-HD MA": "dts",
@@ -2116,7 +2155,7 @@ def _ms_from_stream(s):
     # Never fabricate "h264" when encode is unknown: restricted clients must
     # see unknown video as unverified rather than safe H.264.
     vcodec = _codec_alias(enc, _VID_ALIAS) if enc else ""
-    w, h = _RES_DIM.get(str(p.get("resolution") or ""), (0, 0))
+    w, h = _res_from_meta(p, fn)
     vrange, vrtype = _visual_range(p)
     try:
         v_idx = int(p.get("videoIndex") or 0)
@@ -2315,7 +2354,7 @@ def _search_pick(item, caps, cls, max_br=0):
         if within:
             ranked = within
 
-    ranked.sort(key=lambda t: (-t[0], t[1]))
+    ranked.sort(key=lambda t: (-t[0], _tie_key(t[3], t[2]), t[1]))
     return ranked[0][2]
 
 

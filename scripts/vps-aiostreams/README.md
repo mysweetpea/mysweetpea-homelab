@@ -1325,3 +1325,27 @@ Hardening:
   every line twice. stdout only now (cron line is the writer).
 - deleted the stale Oct-18 `scripts/vps-moonbase-lite/moonfin-for-you.py`
   duplicate (superseded by `scripts/vps-aiostreams/moonfin-for-you.py`).
+
+## Version-choice robustness (2026-12-30, round 6)
+
+Ranking stayed as audited; three inputs it relied on were fragile:
+
+- **Deterministic tie-break** (`_tie_key`): AIOStreams list order is not stable
+  between requests, so equal-scoring sources were picked by array position and
+  the "best" msid could flip on a re-resolve. Ties now break on bitrate desc,
+  height desc, msid asc in `_fix_media_sources` (desktop + limited lanes) and
+  `_search_pick`.
+- **Resolution fallback** (`_res_from_meta`): sources whose MediaStreams carry
+  no Width were ranked as 0px (below 480p). Width/Height now fall back to
+  `aiostreams.resolution` (2160p/1080p/720p…), then a name token (incl. 4K).
+  Used by `_inspect_source` and `_ms_from_stream`.
+- **Language fallback** (`_lang_from_meta`): a default audio track with no
+  Language took the release-level `aiostreams.languages` when the release names
+  exactly one language ("Japanese" → ja); multi-language / "Dual Audio" stay
+  unknown.
+
+Fixtures: 13 → 18 (`test_ranking_fixtures.py`): tie stability in both orders,
+higher-bitrate tie, meta + name resolution fallback, single vs multi-language
+fallback. Live check: Tamons S01E05 Tizen detail = 26 h264 sources (VARYG top),
+desktop = 4K WEBRip top (comp 3 + 2160p beats comp 4 1080p dual by 2 pts — the
+documented score design, not a tie).
