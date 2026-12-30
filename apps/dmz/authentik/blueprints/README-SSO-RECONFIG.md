@@ -267,7 +267,7 @@ kubectl -n dmz create secret generic authentik-blueprint-env \
 
 # 5. Commit + push, then sync
 git add -A && git commit -m "Session 35: wire Authentik SSO blueprints" && git push
-argocd login 192.168.20.220 --username admin --password <argocd-admin-password> --insecure
+argocd login 192.168.20.220 --username admin --password '<argocd-admin-password>' --insecure
 argocd app sync authentik
 ```
 
