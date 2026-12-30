@@ -35,7 +35,9 @@ BASE = "https://aiostreams.mysweetpea.cc/jellyfin"
 SERVER_ID = "https://aiostreams.mysweetpea.cc/jellyfin"
 DATA = "/opt/moonbase-lite/data"
 CREDS = "/root/.aiostreams-warmer-creds.json"
-_USERS_LOCK = "/tmp/moonfin-users.lock"
+# shared with moonbase-lite (ubuntu); must not live in /tmp - fs.protected_regular
+# blocks a root O_CREAT open of a file owned by another user in a sticky dir
+_USERS_LOCK = "/opt/moonbase-lite/data/.users.lock"
 _FOR_YOU_IDS = {"msp-foryou", "msp-because", "msp-deepcuts", "msp-newforme"}
 _MAX_RESP_BYTES = 16 * 1024 * 1024
 

@@ -39,7 +39,9 @@ from datetime import datetime, timezone
 BASE = "https://aiostreams.mysweetpea.cc/jellyfin"
 CREDS = "/root/.aiostreams-warmer-creds.json"
 DATA = "/opt/moonbase-lite/data"
-_USERS_LOCK = "/tmp/moonfin-users.lock"
+# shared with moonbase-lite (ubuntu); must not live in /tmp - fs.protected_regular
+# blocks a root O_CREAT open of a file owned by another user in a sticky dir
+_USERS_LOCK = "/opt/moonbase-lite/data/.users.lock"
 _MAX_RESP_BYTES = 16 * 1024 * 1024
 
 def _users_lock_fh():
@@ -86,13 +88,8 @@ F_ITEM = "Genres,ProductionYear,CommunityRating,UserData,Type,SeriesName,DateCre
 
 
 def log(msg):
-    line = "%s %s" % (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), msg)
-    print(line, flush=True)
-    try:
-        with open(LOG, "a") as f:
-            f.write(line + "\n")
-    except OSError:
-        pass
+    # stdout only: root cron redirects >> LOG (writing both doubled every line)
+    print("%s %s" % (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), msg), flush=True)
 
 
 def http(url, token=None, method="GET", body=None, timeout=90):

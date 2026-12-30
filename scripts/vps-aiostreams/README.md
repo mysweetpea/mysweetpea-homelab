@@ -1290,3 +1290,38 @@ backlog is 5, so a search burst (199 meta requests at 16:50 UTC) read as 10 s
 `proxy error (timed out)` in pi-filter. `request_queue_size = 256` on
 `_BoundedThreadingHTTPServer` queues the burst instead. Backup
 `/root/tmdb-search.py.bak-20261230-queue`.
+
+## Robustness round 5 (2026-12-30, after the Gemini-4 audit)
+
+Two production jobs were down since the 2026-12-29 lock changes; both fixed:
+
+- **moonfin-for-you failed to save for every member** (07:20 run, 8/8
+  `FAILED: PermissionError ... '/tmp/moonfin-users.lock'`). Cause:
+  `fs.protected_regular` (Ubuntu default) denies a root `O_CREAT` open of a
+  file owned by another user (ubuntu, created by moonbase-lite) in a sticky
+  world-writable dir. The shared users lock moved to
+  `/opt/moonbase-lite/data/.users.lock` (ubuntu-owned, non-sticky) in
+  moonbase_lite.py, moonfin-for-you.py, moonfin-taste.py.
+- **moonfin-rotate never ran via cron**: root cron wrapped it in
+  `flock -n /tmp/moonfin-rotate.lock` while the script now takes the same lock
+  itself -> "another moonfin-rotate instance holds the lock; exiting" at 07:00.
+  The cron wrapper is gone (script lock stays); backup `/root/crontab.bak-r5`.
+  Manual `moonfin-rotate.py --dry-run` still works.
+
+Hardening:
+- `request_queue_size = 256` on the bounded servers (genre-filter,
+  resume-filter, moonbase-lite) and on pi-filter's ThreadingHTTPServer: same
+  backlog-5 accept-block SYN drop that hit tmdb-search (already fixed there).
+- tmdb-search: meta 404s are negative-cached (`META_MISS_TTL` 600 s, cap 1024).
+  Series 346893/345433 and movie 1187326 (dead TMDB ids) were re-fetched on
+  every row load — 148/75/17 hits in the container log.
+- pi-filter `_drop_search_library`: belt-and-braces for the library-in-search
+  fix — when a response has `searchTerm`, drop items whose Path starts with
+  `/aiostreams/library/` (decrements TotalRecordCount). A config reset that
+  restores the catalog's search extra can no longer bring the release-named
+  "Series" back. Selftest covers it.
+- log() in aiostreams-warmer.py / moonfin-for-you.py / moonfin-rotate.py wrote
+  the log file AND printed to stdout which cron redirects to the same file ->
+  every line twice. stdout only now (cron line is the writer).
+- deleted the stale Oct-18 `scripts/vps-moonbase-lite/moonfin-for-you.py`
+  duplicate (superseded by `scripts/vps-aiostreams/moonfin-for-you.py`).

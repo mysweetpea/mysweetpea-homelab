@@ -84,13 +84,8 @@ q = lambda s: urllib.parse.quote(s, safe='')
 
 
 def log(msg):
-    line = time.strftime('%Y-%m-%d %H:%M:%S ') + msg
-    print(line, flush=True)
-    try:
-        with open(LOGFILE, 'a') as fh:
-            fh.write(line + '\n')
-    except OSError:
-        pass
+    # stdout only: root cron redirects >> LOGFILE (writing both doubled every line)
+    print(time.strftime('%Y-%m-%d %H:%M:%S ') + msg, flush=True)
 
 
 def _budget_left():

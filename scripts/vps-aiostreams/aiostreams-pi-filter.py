@@ -2385,6 +2385,30 @@ def _profile_fix_playbackinfo(j, path, ua, auth, caps, primed_item=None):
 # Request dispatcher
 # ==========================================================================
 
+_SEARCH_Q_RE = re.compile(r"(?:^|&)searchterm=[^&]", re.I)
+_LIBRARY_PATH_PREFIX = "/aiostreams/library/"
+
+
+def _drop_search_library(j, path):
+    """AIOStreams' built-in Library catalog (usenet downloads, named after the
+    release file) is searchable by default and its items come back as 'Series'
+    in every search. The fix is a catalogModification disableSearch; if a config
+    reset ever brings it back, strip its items out of search responses here."""
+    if "?" not in path or not _SEARCH_Q_RE.search(path.split("?", 1)[1]):
+        return False
+    if not isinstance(j, dict) or not isinstance(j.get("Items"), list):
+        return False
+    items = j["Items"]
+    keep = [it for it in items
+            if not (isinstance(it, dict) and str(it.get("Path") or "").startswith(_LIBRARY_PATH_PREFIX))]
+    if len(keep) == len(items):
+        return False
+    j["Items"] = keep
+    if isinstance(j.get("TotalRecordCount"), int):
+        j["TotalRecordCount"] = max(0, j["TotalRecordCount"] - (len(items) - len(keep)))
+    return True
+
+
 def _filter(data, ua, path, auth, req_body=None):
     try:
         j = json.loads(data)
@@ -2401,6 +2425,8 @@ def _filter(data, ua, path, auth, req_body=None):
     else:
         changed = False
 
+    if _drop_search_library(j, path):
+        changed = True
     if _fix_series(j, path, auth):
         changed = True
     if _fix_series_batch(j, path, auth):
@@ -3678,6 +3704,17 @@ def _selftest():
                 {"index": 0, "lang": "English", "codec": "aac", "channels": "2.0", "default": True}]}}
     _cm = _ms_from_stream(_col)
     assert _cm and len({x["Index"] for x in _cm["MediaStreams"]}) == 2
+    # search must not return AIOStreams library releases (Path /aiostreams/library/)
+    _srch = {"Items": [{"Id": "a", "Path": "/aiostreams/library/x/The.Office.S03E13"},
+                       {"Id": "b", "Path": "/aiostreams/library/x/Other"},
+                       {"Id": "c", "Path": "/media/The Office"}],
+             "TotalRecordCount": 3}
+    assert _drop_search_library(_srch, "/Items?searchTerm=The%20Office") is True
+    assert [x["Id"] for x in _srch["Items"]] == ["c"] and _srch["TotalRecordCount"] == 1
+    _browse = {"Items": [{"Id": "a", "Path": "/aiostreams/library/x/The.Office.S03E13"}],
+               "TotalRecordCount": 1}
+    assert _drop_search_library(_browse, "/Items?parentId=a2f5007d714018b77f71ae5a7916c44f") is False
+    assert len(_browse["Items"]) == 1
     print("selftest ok")
 
 
@@ -3685,7 +3722,11 @@ if __name__ == "__main__":
     if "--selftest" in sys.argv:
         _selftest()
         sys.exit(0)
+    # socketserver's default listen backlog is 5: with nginx opening a fresh
+    # connection per request (no upstream keepalive), a burst overflowed it and
+    # dropped SYNs. Queue instead (same fix as tmdb-search 2026-12-30).
     ThreadingHTTPServer.daemon_threads = True
+    ThreadingHTTPServer.request_queue_size = 256
     srv = ThreadingHTTPServer(("127.0.0.1", 3001), Handler)
     sys.stderr.write("pi-filter: listening on 127.0.0.1:3001\n")
     srv.serve_forever()

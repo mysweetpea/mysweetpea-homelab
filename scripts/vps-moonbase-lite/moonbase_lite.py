@@ -190,8 +190,15 @@ def load_user(uid: str) -> dict:
     return doc
 
 
+# Shared with moonfin-for-you.py / moonfin-taste.py (root cron). NOT in /tmp:
+# fs.protected_regular makes a root O_CREAT open of a file owned by another
+# user (ubuntu) fail with EACCES in a sticky world-writable dir, so the 07:20
+# job could not take this lock. The data dir is ubuntu-owned and not sticky.
+_USERS_LOCK = os.path.join(DATA_DIR, ".users.lock")
+
+
 def _users_lock_fh():
-    fd = os.open("/tmp/moonfin-users.lock", os.O_CREAT | os.O_RDWR, 0o666)
+    fd = os.open(_USERS_LOCK, os.O_CREAT | os.O_RDWR, 0o666)
     try:
         os.fchmod(fd, 0o666)
     except OSError:
@@ -3368,6 +3375,9 @@ def _parse_ms(value, default: float = 0.0) -> float:
 class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     _sem = threading.BoundedSemaphore(256)
+    # default backlog is 5: the accept loop blocks on _sem while workers are
+    # busy, so bursts got SYNs dropped (connect timeouts). Queue them.
+    request_queue_size = 256
 
     def process_request_thread(self, request, client_address):
         try:

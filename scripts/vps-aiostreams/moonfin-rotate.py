@@ -151,13 +151,8 @@ CREDS_BASE = ""
 
 
 def log(msg):
-    line = time.strftime("%Y-%m-%d %H:%M:%S ") + msg
-    print(line, flush=True)
-    try:
-        with open(LOG, "a", encoding="utf-8") as fh:
-            fh.write(line + "\n")
-    except OSError:
-        pass
+    # stdout only: root cron redirects >> LOG (writing both doubled every line)
+    print(time.strftime("%Y-%m-%d %H:%M:%S ") + msg, flush=True)
 
 
 def _pin_hash(pin):

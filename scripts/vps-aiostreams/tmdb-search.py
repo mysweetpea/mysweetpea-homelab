@@ -654,6 +654,7 @@ _cache = OrderedDict()
 _pcache = OrderedDict()       # (kind, norm_term, page) -> (ts, (metas, total_pages))
 _dcache = OrderedDict()       # (kind, cache_key, page) -> (ts, (metas, total_pages))
 _meta_cache = OrderedDict()   # (kind, tmdb_id) -> (ts, meta)
+_meta_miss = OrderedDict()    # (kind, tmdb_id) -> (ts, True): TMDB said 404
 _cache_lock = threading.Lock()
 _key_lock = threading.Lock()
 _key_state = {"sig": None, "val": ""}
@@ -1022,6 +1023,7 @@ def _search_term(parts, u, raw_parts=None):
 # Meta resource (v1.8.0)
 # ---------------------------------------------------------------------------
 META_TTL = 21600
+META_MISS_TTL = 600   # dead TMDB ids (404) were re-fetched on every row load
 
 
 def _tmdb(path, params=None, deadline=None):
@@ -1200,6 +1202,8 @@ def _meta_result(kind, tmdb_id):
     hit = _cache_get(_meta_cache, ck, META_TTL)
     if hit is not None:
         return hit, 200
+    if _cache_get(_meta_miss, ck, META_MISS_TTL) is not None:
+        return None, 404
     try:
         if kind == "movie":
             d = _tmdb(f"/movie/{tmdb_id}",
@@ -1214,6 +1218,8 @@ def _meta_result(kind, tmdb_id):
             e.close()
         except Exception:
             pass
+        if code == 404:
+            _cache_put(_meta_miss, ck, True, 1024)
         return None, code
     except Exception as e:
         print(f"tmdb-search: meta {kind} {tmdb_id} failed: {_redact(e)}", flush=True)
@@ -1221,6 +1227,7 @@ def _meta_result(kind, tmdb_id):
     if meta:
         _cache_put(_meta_cache, ck, meta, 4000)
         return meta, 200
+    _cache_put(_meta_miss, ck, True, 1024)
     return None, 404
 
 
@@ -1428,6 +1435,22 @@ def _selftest():
                                      for s in range(15, 34, 15)]
     assert sorted({n for w in windows for n in w}) == list(range(0, 34))
     assert all(len(w) + 5 <= 20 for w in windows)
+    # negative meta cache: a 404 is remembered instead of re-asking TMDB per request
+    global _tmdb
+    _orig_tmdb, calls = _tmdb, []
+
+    def _miss(path, params=None, **kw):
+        calls.append(path)
+        raise urllib.error.HTTPError("http://tmdb", 404, "Not Found", {}, None)
+
+    _tmdb = _miss
+    try:
+        assert _meta_result("series", "999999999") == (None, 404)
+        assert _meta_result("series", "999999999") == (None, 404)
+        assert len(calls) == 1, calls
+    finally:
+        _tmdb = _orig_tmdb
+    _meta_miss.clear()
     print("selftest ok: %d catalogs (%d discover) + meta" % (len(MANIFEST["catalogs"]), len(DISCOVER_CATALOGS)))
 
 

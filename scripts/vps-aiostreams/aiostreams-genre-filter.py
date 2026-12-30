@@ -520,6 +520,9 @@ def _selftest():
 class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     _sem = threading.BoundedSemaphore(128)
+    # default backlog is 5: the accept loop blocks on _sem while workers are
+    # busy, so bursts got SYNs dropped (connect timeouts). Queue them.
+    request_queue_size = 256
 
     def process_request_thread(self, request, client_address):
         try:
