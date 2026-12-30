@@ -1257,3 +1257,36 @@ ASS subtitle. Backup `/root/aiostreams-pi-filter.py.bak-20261229-gemini`.
 Not applied: the suggested AIOStreams `preferredLanguages` / `sortCriteria`
 reorder — it reverses the 2026-12-15 language-order tuning, so measure it on its
 own before changing the engine.
+
+## Library catalog out of search (2026-12-30)
+
+Searching any title also searched AIOStreams' built-in **Library** addon catalog
+(`lib1a2c.aiostreams::library.aiostreams`, the usenet-downloads library — 4,330
+entries). Its items come back as `Series` named after the release file
+(`The.Office.US.S03E13.The.Return.Extended.1080p...`), so "The Office" returned
+~20 fake series next to the real ones. Data-driven, not a code regression: The
+Office episodes entered the library 2026-12-28..30.
+
+Fix = a `catalogModifications` entry (the same switch as the brand catalogs'
+`disableSearch`), applied 2026-12-30 via `PUT /api/v1/user`:
+
+    {"id": "lib1a2c.aiostreams::library.aiostreams", "type": "library",
+     "name": "AIOStreams", "disableSearch": true, "enabled": true}
+
+- Catalog id = `lib` + sha256("AIO")[:4] + `.aiostreams::library.aiostreams`
+  (preset instanceId `lib`, identifier = service shortName `AIO`); its view id
+  `a2f5007d714018b77f71ae5a7916c44f` is the "AIOStreams" UserViews entry.
+- Verified after: search "The Office"/"Firefly"/"Breaking Bad"/"Mandalorian"/
+  "Haikyuu"/"Death Note" → 0 `/aiostreams/library/` items; IncludeItemTypes and
+  excludeItemTypes shapes, Core suggestion shape and `/Search/Hints` all clean;
+  the AIOStreams view still browses (library kept, just not searchable).
+- Backup: `/root/aiostreams-userdata-backup-20261230-libsearch.json`.
+- Not done: hiding the AIOStreams view from UserViews (catalog still enabled).
+
+**tmdb-search backlog (same day):** the Gemini-4 bounded server (64 workers)
+blocks the accept loop on its semaphore while socketserver's default listen
+backlog is 5, so a search burst (199 meta requests at 16:50 UTC) read as 10 s
+`ConnectTimeoutError ... tmdb-search:3010` in the aiostreams log and 97
+`proxy error (timed out)` in pi-filter. `request_queue_size = 256` on
+`_BoundedThreadingHTTPServer` queues the burst instead. Backup
+`/root/tmdb-search.py.bak-20261230-queue`.

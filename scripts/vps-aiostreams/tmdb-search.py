@@ -1434,6 +1434,11 @@ def _selftest():
 class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     _sem = threading.BoundedSemaphore(64)
+    # The accept loop blocks in _sem.acquire() while all 64 workers are busy;
+    # socketserver's default backlog of 5 then drops SYNs, so a search burst
+    # reads as 10 s connect timeouts on the AIOStreams side (199 meta requests
+    # lost at 16:50 UTC 2026-12-30). Queue them instead.
+    request_queue_size = 256
 
     def process_request_thread(self, request, client_address):
         try:
