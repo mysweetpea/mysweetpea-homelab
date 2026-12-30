@@ -2394,7 +2394,12 @@ def _drop_search_library(j, path):
     release file) is searchable by default and its items come back as 'Series'
     in every search. The fix is a catalogModification disableSearch; if a config
     reset ever brings it back, strip its items out of search responses here."""
-    if "?" not in path or not _SEARCH_Q_RE.search(path.split("?", 1)[1]):
+    if "?" not in path:
+        return False
+    q = path.split("?", 1)[1]
+    # global searches carry no parentId; a catalog-scoped search (browsing a
+    # view and typing) is left alone
+    if not _SEARCH_Q_RE.search(q) or re.search(r"(?:^|&)parentid=", q, re.I):
         return False
     if not isinstance(j, dict) or not isinstance(j.get("Items"), list):
         return False
@@ -3714,6 +3719,7 @@ def _selftest():
     _browse = {"Items": [{"Id": "a", "Path": "/aiostreams/library/x/The.Office.S03E13"}],
                "TotalRecordCount": 1}
     assert _drop_search_library(_browse, "/Items?parentId=a2f5007d714018b77f71ae5a7916c44f") is False
+    assert _drop_search_library(_browse, "/Items?searchTerm=office&parentId=a2f5007d714018b77f71ae5a7916c44f") is False
     assert len(_browse["Items"]) == 1
     print("selftest ok")
 
