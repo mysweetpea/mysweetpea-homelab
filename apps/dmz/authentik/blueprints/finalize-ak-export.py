@@ -19,8 +19,8 @@ Keeps: user-created configuration only.
 import sys
 import yaml
 
-SRC = "ak-full-export.yaml"
-DST = "ak-full-export.yaml"
+SRC = "../blueprints-dr/ak-full-export-2026-08-17.yaml"
+DST = "../blueprints-dr/ak-full-export-2026-08-17.yaml"
 
 
 class EnvLoader(yaml.SafeLoader):

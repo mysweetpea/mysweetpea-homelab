@@ -6,7 +6,7 @@ entries:
     authentication_flow: null
     authorization_flow: 6abbee8c-d4bf-4c8a-b7a3-666163f8602a
     client_id: KKscbPxCeEB1O2TqAWbhDQ92pYvcX8NsdAQqRHD7
-    client_secret: __DASHBOARD_ENV__
+    client_secret: !Env AUTHENTIK_BP_DASHBOARD_CLIENT_SECRET
     client_type: public
     encryption_key: null
     grant_types:
@@ -30,7 +30,7 @@ entries:
     - matching_mode: strict
       redirect_uri_type: authorization
       url: https://dashboard.mysweetpea.cc/auth/callback
-    refresh_token_threshold: seconds=0
+    refresh_token_threshold: hours=1
     refresh_token_validity: days=180
     signing_key: 452149c2-c5d0-479f-b551-7f9f4500a1d6
     sub_mode: user_username
