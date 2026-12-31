@@ -20,9 +20,14 @@
    (returns the same alphabetical catalog for every genre). Resolve each name
    through /Genres, query by GenreIds, tag Genres=[name] and (for the TV's
    multi-genre sample request) merge the per-genre results.
-6. Tizen subtitle default: AIOStreams' DefaultSubtitleStreamIndex is often an
-   image PGS track or a forced track, which the TV app can't draw (sidecar
-   404s and AVPlay ignores PGS). Point it at a full English TEXT track.
+6. Platform version & track selection (English-first ladder + DeviceProfile caps):
+   verified playable English audio > English-audio hint > full English subtitles
+   (text preferred) > best playable fallback. Stored ffprobe tracks from
+   AIOStreams' media_info DB hydrate sources directly (bypassing AIOStreams'
+   hasTrackLists skip on indexer track stubs). Unprobed top candidates get a
+   rate-limited loopback probe (<=5/15s globally, <=3/req). DefaultAudioStreamIndex
+   and IsDefault point at a decodable English track when present (all tracks kept
+   switchable) and English subtitles are defaulted when default audio isn't English.
 
 JSON is space-padded back to its original byte length when it shrinks so
 Content-Length stays valid; any parse/upstream issue passes through
@@ -36,11 +41,13 @@ import json
 import os
 import re
 import sqlite3
+import socket
 import sys
 import threading
 import time
 import urllib.parse
 import urllib.request
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -186,13 +193,22 @@ def _is_h264(src):
     return False
 
 
+def _is_ph_source(s):
+    return isinstance(s, dict) and s.get("Type") == "Placeholder"
+
+
 def _filt_obj(obj, require_h264=False, max_bitrate=None):
     if not isinstance(obj, dict):
         return False
     ms = obj.get("MediaSources")
     if not isinstance(ms, list) or not ms:
         return False
-    keep = ms
+    real_ms = [s for s in ms if not _is_ph_source(s)]
+    phs = [s for s in ms if _is_ph_source(s)]
+    if not real_ms:
+        # Only placeholders exist: leave them untouched for lazy resolution.
+        return False
+    keep = real_ms
     if require_h264:
         h264_keep = [s for s in keep if _is_h264(s)]
         if h264_keep:
@@ -216,12 +232,13 @@ def _filt_obj(obj, require_h264=False, max_bitrate=None):
                 pass
             return 0
         capped = [s for s in keep if _br(s) <= max_bitrate]
-        keep = capped or keep          # never blank the list over a bitrate cap
-    if keep and len(keep) < len(ms):
-        obj["MediaSources"] = keep
+        keep = capped or keep  # never blank real sources over a bitrate cap
+    new_ms = keep + phs
+    if len(new_ms) < len(ms) or [id(x) for x in new_ms] != [id(x) for x in ms]:
+        obj["MediaSources"] = new_ms
         mc = obj.get("MediaSourceCount")
         if isinstance(mc, int) and not isinstance(mc, bool):
-            obj["MediaSourceCount"] = len(keep)
+            obj["MediaSourceCount"] = len(new_ms)
         return True
     return False
 
@@ -1024,7 +1041,7 @@ def _profile_caps(dp):
         dpp = raw_silo
     if not isinstance(dpp, list) or not dpp:
         if isinstance(raw_dpp, list) or isinstance(raw_silo, list):
-            return {"containers": {}, "maxch": {}, "maxw": {}, "maxh": {},
+            return {"containers": {}, "maxch": {}, "maxw": {}, "maxh": {}, "max_bitdepth": {},
                     "out_maxch": None, "disabled_video": set(), "disabled_ranges": {}}
         return None
 
@@ -1078,7 +1095,7 @@ def _profile_caps(dp):
         for c, e in conts.items()
     }
 
-    maxch, maxw, maxh = {}, {}, {}
+    maxch, maxw, maxh, max_bitdepth = {}, {}, {}, {}
     disabled_video = set()
     disabled_ranges = {}
     for cp in _ci(dp, "CodecProfiles") or []:
@@ -1130,6 +1147,8 @@ def _profile_caps(dp):
                     maxw[codec] = val
                 elif prop == "height" and (codec not in maxh or val < maxh[codec]):
                     maxh[codec] = val
+                elif t == "video" and prop == "videobitdepth" and (codec not in max_bitdepth or val < max_bitdepth[codec]):
+                    max_bitdepth[codec] = val
 
     out_maxch = None
     for tp in _ci(dp, "TranscodingProfiles") or []:
@@ -1147,6 +1166,7 @@ def _profile_caps(dp):
         "maxch": maxch,
         "maxw": maxw,
         "maxh": maxh,
+        "max_bitdepth": max_bitdepth,
         "out_maxch": out_maxch,
         "disabled_video": disabled_video,
         "disabled_ranges": disabled_ranges,
@@ -1163,9 +1183,10 @@ def _caps_from_body(req_body):
     return _profile_caps(_ci(b, "DeviceProfile")) if isinstance(b, dict) else None
 
 
-def _caps_store(auth, caps):
-    k = _token_key(auth)
-    if not caps or not k:
+def _caps_store(auth, caps, cls=None):
+    tk = _token_key(auth)
+    k = (tk, cls or "all")
+    if not caps or not tk:
         return
     prev = _CAPS.get(k)
     _CAPS.set(k, caps, _CAPS_TTL)
@@ -1173,14 +1194,14 @@ def _caps_store(auth, caps):
         e = caps["containers"].get("mkv") or caps["containers"].get("*") or {}
         sys.stderr.write(
             "pi-filter: device profile %s mkv audio=%s video=%s maxch=%s out=%s\n"
-            % (k[:6], sorted(e.get("audio") or []), sorted(e.get("video") or []),
+            % (tk[:6], sorted(e.get("audio") or []), sorted(e.get("video") or []),
                caps.get("maxch"), caps.get("out_maxch"))
         )
 
 
-def _caps_get(auth):
-    k = _token_key(auth)
-    return _CAPS.get(k) if k else None
+def _caps_get(auth, cls=None):
+    tk = _token_key(auth)
+    return _CAPS.get((tk, cls or "all")) if tk else None
 
 
 # ==========================================================================
@@ -1338,17 +1359,336 @@ def _pick_default_audio(ms, streams=None):
     return next((s for s in audio if s.get("IsDefault")), None) or audio[0]
 
 
+# Probed-track cache: msid -> (now, ttl, payload). Overlay real probed MediaStreams
+# from our loopback probe onto offered ms dicts so detail & PlaybackInfo reuse them.
+_PROBED_TRACKS = OrderedDict()
+_PROBED_TRACKS_MAX = 4000
+_PROBED_TRACKS_LOCK = threading.Lock()
+_PROBE_TRIED = OrderedDict()
+_PROBE_COOL = OrderedDict()          # transient loopback failures -> brief cooldown only, no hint demotion
+_PROBE_TRIED_MAX = 4000
+_PROBE_TRIED_LOCK = threading.Lock()
+_PROBE_COOL_LOCK = threading.Lock()
+
+
+def _ms_msid(ms):
+    if not isinstance(ms, dict):
+        return ""
+    m = ms.get("ETag")
+    if m:
+        return str(m)
+    ai = ms.get("aiostreams")
+    if isinstance(ai, dict) and ai.get("id"):
+        return str(ai["id"])
+    return ""
+
+
+def _cache_get(d, key, lock):
+    if not key:
+        return None
+    now = time.monotonic()
+    with lock:
+        hit = d.get(key)
+        if not hit:
+            return None
+        if now - hit[0] >= hit[1]:
+            d.pop(key, None)
+            return None
+        d.move_to_end(key)
+        return hit[2]
+
+
+def _cache_put(d, key, val, ttl, cap, lock):
+    if not key:
+        return
+    with lock:
+        _lru_put(d, key, (time.monotonic(), ttl, val), cap)
+
+
+def _probed_payload(ms):
+    return {
+        "streams": ms.get("MediaStreams"),
+        "dflt_aud": ms.get("DefaultAudioStreamIndex"),
+        "dflt_sub": ms.get("DefaultSubtitleStreamIndex"),
+        "bitrate": ms.get("Bitrate"),
+        "size": ms.get("Size"),
+        "ticks": ms.get("RunTimeTicks"),
+    }
+
+
+# Tier 1: AIOStreams' own probed media_info store (SQLite). Many releases carry indexer
+# track stubs (audioTracks entries without Language/Codec) that make AIOStreams skip both
+# stored probes and play-wait probes (hasTrackLists check). Reading stored probe records
+# directly restores real track languages/codecs with zero HTTP calls and zero latency.
+_MI_DB = "/opt/aiostreams/data/db.sqlite"
+_MI_ZDICT_B64 = "eNq1Vu9r2zAQ/VeCPm3MK5asOGm+dQulgw5K229jDMVWbK3+ISTbXTr2v+8UN429OT4XtkBCJJ2f3r17d8lPEpVFJVQhDVmRvGy8XHMv58ILEg1v5uXfGfFIXBtRqbIgK7Zg7IwvPGLVkyQruuQ+ZQGfhx7ZqAqiYHPO/UXAqEeiVOhKGktWW5FZ+cv72b9PVKa0D8J7lJucdMMrU0uPAFz0AKsvX92TqojlD7LyIa6MZQTPpyzk8Jg25VZlcC+5UklKukT8/Qv4y62os+oFeKddeKNiWUL8o4qrFHI5ZxCaSgCBSOovYbXVcD8Lzs4Xoc+Cw+fSI6JJLk+dwf1rqR0kLLT6IbPL0kCycOWubjjztUu2zEpzY1QujJIARDbVwj8/HNyKInEUq+awc6dFJP8MuzeisNu9mId9YbWMqltXLtil4aoNBsXuRQI7ooko7GSykRlZcaiSkdtLI3JHgnsgM5Qgg7viTtUGtJdN1NP+M1R1Rn0yUewAjHMUm9HwRWzeEZd3xaT+CTWpDwwGFWU+86dI6uKKaEBVm4Mjmb/kp5R91pHOg56QdEBIUKa5Oei1dKvr9mHonTQ21L/J6mfvdzSnR83dSRr3VF+X2WY3u4eDq/Xs3axdXlR5aR03yLgW+6RlkZysjKhjVbbtVxQys3tyz4trsStrJ/XizLnGilxn8nbfXHwJrdUhyo5E48r2Wd7fvQd+ny+GSFWq2gd9LPNcwnAwu30dXhYY2fBvsvMz+saC394ilIMjZSmiYEDZtUpUJbKZK82YvlaLTirX4JFidpFLoyJRdCdSyNuB9D+y4cds2mQ6/LZGdmm47hulwf6mYcHO+w4e4zDvcBD9AXH9sU/pu3bK/HMGYWdGxXnzTSf2m603bWlG7He3vuoqxN2vmhtQMEyK5FOuhTKuk3tmfMHt3L843g/HRumxS2GSufkAo6/9gsMvx+F1aTrwH4x4UpkSHaGHMM9fK9lpKOqP83vukxEAOplM6+kxLDZOJpEGAQgmk4EpgWDxSZUbAZhPJhNDu4xjhRiZDAFYTCYTPWFlQjyd1oh/6XQDmzofx2KIgRPMdGy6gasaKTlDDGwfMTLTDRxjU4IhBi4wA7PpBt4qjAxiYFNbBGC6gesHLDHMwHKDAEw3sDDInAkQA6eYtMErDJxiZBADNwoxcPCKCVzECBZi4FzsEIDpBn7AmiFADNz7dzQI8IoJnKohrN+nWTGI"
+_MI_ZDICT = None
+_MI_INDEX = {}                  # stem -> list of (origin, size, rk, info_bytes)
+_MI_INDEX_TS = 0.0
+_MI_INDEX_LOCK = threading.Lock()
+_MI_DECODED = OrderedDict()     # rk -> (now, 86400, tracks_obj_or_None)
+_MI_DECODED_MAX = 12000
+_MI_DECODED_LOCK = threading.Lock()
+_MI_DISABLE = False
+_MEDIA_EXTS_RE = re.compile(r"\.(?:mkv|mp4|m4v|avi|ts|m2ts|webm|mov)$", re.I)
+
+
+def _mi_zdict():
+    global _MI_ZDICT
+    if _MI_ZDICT is None:
+        _MI_ZDICT = zlib.decompress(base64.b64decode(_MI_ZDICT_B64))
+    return _MI_ZDICT
+
+
+def _mi_stem(name):
+    s = urllib.parse.unquote(str(name or "").strip())
+    if "/" in s or "\\" in s:
+        s = re.split(r"[/\\]", s)[-1]
+    s = s.split("?", 1)[0]
+    s = _MEDIA_EXTS_RE.sub("", s)
+    return s.strip().lower()
+
+
+def _mi_index():
+    global _MI_INDEX, _MI_INDEX_TS
+    if _MI_DISABLE:
+        return {}
+    now = time.monotonic()
+    if now - _MI_INDEX_TS < 60.0:
+        return _MI_INDEX
+    if not _MI_INDEX_LOCK.acquire(blocking=False):
+        return _MI_INDEX
+    try:
+        if time.monotonic() - _MI_INDEX_TS < 60.0:
+            return _MI_INDEX
+        idx = {}
+        conn = sqlite3.connect("file:%s?mode=ro" % _MI_DB, uri=True, timeout=2)
+        try:
+            cur = conn.execute("SELECT release_key, file, origin, size, info FROM media_info WHERE version = 1")
+            for rk, fn, origin, size, info in cur:
+                st = _mi_stem(fn)
+                if len(st) < 12 or st.startswith("sample"):
+                    continue
+                b = info.encode() if isinstance(info, str) else bytes(info)
+                lst = idx.get(st)
+                if lst is None:
+                    idx[st] = [(origin or "", int(size or 0), rk or "", b)]
+                elif len(lst) < 8 and not any(x[2] == (rk or "") and x[0] == (origin or "") for x in lst):
+                    lst.append((origin or "", int(size or 0), rk or "", b))
+        finally:
+            conn.close()
+        _MI_INDEX = idx
+        _MI_INDEX_TS = time.monotonic()
+    except Exception:
+        _MI_INDEX_TS = time.monotonic() - 45.0
+    finally:
+        _MI_INDEX_LOCK.release()
+    return _MI_INDEX
+
+
+
+
+def _mi_tracks_for(rk, info_bytes):
+    now = time.monotonic()
+    ckey = (rk, info_bytes)
+    with _MI_DECODED_LOCK:
+        hit = _MI_DECODED.get(ckey)
+        if hit and now - hit[0] < hit[1]:
+            _MI_DECODED.move_to_end(ckey)
+            return hit[2]
+    val = None
+    try:
+        if info_bytes[:1] == b"\x01":
+            d = zlib.decompressobj(-15, zdict=_mi_zdict())
+            raw = d.decompress(info_bytes[1:]) + d.flush()
+        else:
+            raw = info_bytes
+        parsed = json.loads(raw.decode("utf-8"))
+        if isinstance(parsed, dict) and isinstance(parsed.get("tracks"), list):
+            val = (parsed["tracks"], parsed.get("bitrate"))
+    except Exception:
+        val = None
+    entry = val if val is not None else False
+    with _MI_DECODED_LOCK:
+        _lru_put(_MI_DECODED, ckey, (time.monotonic(), 3600.0 if val is not None else 300.0, entry), _MI_DECODED_MAX)
+    return entry
+
+
+def _mi_streams_payload(ms, tracks, rec_bitrate):
+    aud_t = [t for t in tracks if isinstance(t, dict) and t.get("type") == "audio"]
+    if not aud_t:
+        return None
+    # Only overlay real probed track info (at least one audio track carries language or codec)
+    if not any(t.get("language") or t.get("codec") for t in aud_t):
+        return None
+    aud_t.sort(key=lambda t: (t.get("index") if isinstance(t.get("index"), int) else 0))
+    sub_t = sorted([t for t in tracks if isinstance(t, dict) and t.get("type") == "subtitle"],
+                   key=lambda t: (t.get("index") if isinstance(t.get("index"), int) else 0))
+    vrow = next((s for s in (ms.get("MediaStreams") or []) if isinstance(s, dict) and s.get("Type") == "Video"), None)
+    rows_c = []
+    for i_t, t in enumerate(aud_t):
+        lang = str(t.get("language") or "").strip() or None
+        codec = _codec_alias(t.get("codec"), _AUD_ALIAS) or None
+        title = t.get("title")
+        row = {
+            "Type": "Audio",
+            "Codec": codec,
+            "Language": lang,
+            "DisplayTitle": title or lang or codec or "Audio",
+            "IsDefault": bool(t.get("default")),
+            "IsTextSubtitleStream": False,
+            "IsHearingImpaired": bool(t.get("hearingImpaired")),
+        }
+        ch = _channels(t.get("channels"))
+        if ch > 0:
+            row["Channels"] = ch
+        if title:
+            row["Title"] = title
+        if t.get("commentary"):
+            row["IsCommentary"] = True
+        if t.get("original"):
+            row["IsOriginal"] = True
+        tidx = t.get("index") if isinstance(t.get("index"), int) else (1000 + i_t)
+        rows_c.append((tidx, row))
+    for i_t, t in enumerate(sub_t):
+        codec = str(t.get("codec") or "").strip().lower()
+        lang = str(t.get("language") or "").strip() or None
+        row = {
+            "Type": "Subtitle",
+            "Codec": codec or None,
+            "Language": lang,
+            "IsForced": bool(t.get("forced")),
+            "IsDefault": bool(t.get("default")),
+            "IsTextSubtitleStream": codec in TEXT_SUB_CODECS,
+        }
+        if t.get("title"):
+            row["Title"] = t["title"]
+        tidx = t.get("index") if isinstance(t.get("index"), int) else (2000 + i_t)
+        rows_c.append((tidx, row))
+    if vrow is not None:
+        rows_c.append((-1, dict(vrow)))
+    rows_c.sort(key=lambda pair: pair[0])
+    streams = []
+    for i, (_ti, row) in enumerate(rows_c):
+        row["Index"] = i
+        streams.append(row)
+    audio_rows = [s for s in streams if s["Type"] == "Audio"]
+    dflt_a = next((s["Index"] for s in audio_rows if s.get("IsDefault")), audio_rows[0]["Index"])
+    dflt_s = next((s["Index"] for s in streams if s["Type"] == "Subtitle" and s.get("IsDefault") and not s.get("IsForced")), -1)
+    return {
+        "streams": streams,
+        "dflt_aud": dflt_a,
+        "dflt_sub": dflt_s,
+        "bitrate": rec_bitrate or None,
+        "size": None,
+        "ticks": None,
+        "probe_src": True,
+    }
+
+
+def _mi_lookup(ms):
+    if _MI_DISABLE or not isinstance(ms, dict):
+        return None
+    msid = _ms_msid(ms)
+    meta = ms.get("aiostreams") if isinstance(ms.get("aiostreams"), dict) else {}
+    # If AIOStreams already applied full probe tracks with all audio languages present, keep them.
+    if meta.get("mediaInfoQuality") == "probe":
+        auds = [s for s in (ms.get("MediaStreams") or []) if isinstance(s, dict) and s.get("Type") == "Audio"]
+        if auds and all(s.get("Language") for s in auds):
+            return None
+    stems = []
+    for cand in (meta.get("filename"), ms.get("Path")):
+        st = _mi_stem(cand)
+        if len(st) >= 12 and not st.startswith("sample") and st not in stems:
+            stems.append(st)
+    if not stems:
+        return None
+    idx = _mi_index()
+    cands = []
+    for st in stems:
+        for row in idx.get(st) or ():
+            cands.append(row)
+    if not cands:
+        return None
+    try:
+        ms_size = int(ms.get("Size") or 0)
+    except (TypeError, ValueError):
+        ms_size = 0
+    # Prefer local origin, then closest size to this upload.
+    cands.sort(key=lambda r: (0 if r[0] == "local" else 1, abs(r[1] - ms_size) if (r[1] and ms_size) else 0))
+    for origin, size, rk, info_bytes in cands[:4]:
+        parsed = _mi_tracks_for(rk, info_bytes)
+        if not parsed:
+            continue
+        tracks, rec_br = parsed
+        p = _mi_streams_payload(ms, tracks, rec_br)
+        if p is not None:
+            return p
+    return None
+
+
+def _hydrate_ms_inplace(ms):
+    if not isinstance(ms, dict):
+        return False
+    msid = _ms_msid(ms)
+    p = _cache_get(_PROBED_TRACKS, msid, _PROBED_TRACKS_LOCK)
+    if not p:
+        try:
+            p = _mi_lookup(ms)
+        except Exception:
+            p = None
+        if p and msid:
+            _cache_put(_PROBED_TRACKS, msid, p, 900, _PROBED_TRACKS_MAX, _PROBED_TRACKS_LOCK)
+    if not p or not isinstance(p.get("streams"), list):
+        return False
+    if ms.get("MediaStreams") == p["streams"]:
+        return False
+    ms["MediaStreams"] = [dict(s) for s in p["streams"]]
+    if isinstance(ms.get("aiostreams"), dict) and any(isinstance(s, dict) and s.get("Language") for s in p["streams"] if s.get("Type") == "Audio"):
+        ms["aiostreams"] = dict(ms["aiostreams"], mediaInfoQuality="probe")
+    for dst_k, pk in (("DefaultAudioStreamIndex", "dflt_aud"), ("DefaultSubtitleStreamIndex", "dflt_sub"),
+                      ("Bitrate", "bitrate"), ("Size", "size"), ("RunTimeTicks", "ticks")):
+        if p.get(pk) is not None:
+            ms[dst_k] = p[pk]
+    return True
+
+
+def _is_full_sub_stream(s, pgs=True):
+    if _is_full_text_sub(s):
+        return True
+    if not pgs or s.get("IsForced"):
+        return False
+    codec = str(s.get("Codec") or "").strip().lower()
+    if codec not in IMAGE_SUB_CODECS:
+        return False
+    title = str(s.get("Title") or s.get("DisplayTitle") or "")
+    if title and _RE_SIGNS_OR_FORCED.search(title) and not _RE_FULL_SUB.search(title):
+        return False
+    return True
+
+
+_VF_SUB_FN = re.compile(r"\bvostfr\b|\bsubfrench\b|\bsubfr\b|\btruefrench\b", re.I)
+_EN_IN_SUBS_FN = re.compile(r"(?:\b[a-z]{2,4}[ ._-]){1,4}(?:subtitles?|subs)\b|\b(?:eng|en|english)[ ._-]+sub(?:s|titles?)?\b", re.I)
+_DUAL_FN = re.compile(r"\bdual\b", re.I)
+_FOREIGN_LANG_FN = re.compile(
+    r"\b(?:german|deutsch|ger|french|francais|français|fre|spanish|espanol|spa|"
+    r"castellano|portuguese|por|italian|ita|russian|rus|turkish|tur|hindi|"
+    r"korean|kor|chinese|chi|polish|dutch|swedish|vostfr|truefrench|vff|vfq|vf|dublado)\b", re.I)
+
+
 def _inspect_source(ms):
     """Extract all ranking/playability fields in ONE pass over MediaStreams."""
     streams = ms.get("MediaStreams") or []
     dflt_idx = ms.get("DefaultAudioStreamIndex")
     video = None
-    dflt_audio = None
     first_audio = None
     any_audio_lang = False
+    en_tracks = []
     en_audio = False
     en_subs = False
+    en_text_subs = False
     nsub = 0
+    n_aud = 0
 
     for s in streams:
         if not isinstance(s, dict):
@@ -1358,29 +1698,40 @@ def _inspect_source(ms):
             if video is None:
                 video = s
         elif stype == "Audio":
+            n_aud += 1
             if first_audio is None:
                 first_audio = s
-            if dflt_idx is not None and s.get("Index") == dflt_idx:
-                dflt_audio = s
-            raw_lang = s.get("Language")
-            if raw_lang:
-                if _norm_lang(raw_lang) == "en":
-                    any_audio_lang = True
-                    title = str(s.get("Title") or s.get("DisplayTitle") or "")
-                    if not (title and _RE_COMMENTARY.search(title)):
-                        en_audio = True
-                elif _norm_lang(raw_lang):
-                    any_audio_lang = True
+            lang = _norm_lang(s.get("Language"))
+            if lang:
+                any_audio_lang = True
+            title = str(s.get("Title") or s.get("DisplayTitle") or "")
+            if lang == "en" and not s.get("IsCommentary") and not (title and _RE_COMMENTARY.search(title)):
+                en_audio = True
+                tc = _codec_alias(s.get("Codec"), _AUD_ALIAS)
+                try:
+                    tch = int(s.get("Channels") or 0)
+                except (TypeError, ValueError):
+                    tch = 0
+                en_tracks.append((s.get("Index"), tc, tch, bool(s.get("IsDefault"))))
         elif stype == "Subtitle":
             if _is_text_sub_stream(s):
                 nsub += 1
-            if not en_subs and _norm_lang(s.get("Language")) == "en" and _is_full_text_sub(s):
-                en_subs = True
+            if _norm_lang(s.get("Language")) == "en" and not s.get("IsForced"):
+                if _is_full_text_sub(s):
+                    en_text_subs = True
+                    en_subs = True
+                elif _is_full_sub_stream(s, pgs=True):
+                    en_subs = True
 
     dflt_audio = _pick_default_audio(ms, streams)
     dflt = dflt_audio or first_audio
+    en_tracks.sort(key=lambda t: (not t[3], t[0] if isinstance(t[0], int) else 9999))
     video = video or {}
     vcodec = _codec_alias(video.get("Codec"), _VID_ALIAS)
+    try:
+        bit_depth = int(video.get("BitDepth") or 0)
+    except (TypeError, ValueError):
+        bit_depth = 0
     try:
         width = int(video.get("Width") or 0)
         height = int(video.get("Height") or 0)
@@ -1411,41 +1762,118 @@ def _inspect_source(ms):
         if tok
     )
 
-    meta = ms.get("aiostreams") if isinstance(ms.get("aiostreams"), dict) else None
-    group = ""
-    quality = ""
-    dual_only = False
-    if meta:
-        group = str(meta.get("releaseGroup") or "").strip().lower()
-        if not group:
-            group = _group_of(meta.get("filename"))
-        quality = str(meta.get("quality") or "").strip().lower()
-        if not any_audio_lang:
-            raw_langs = meta.get("languages")
-            langs = [str(x).strip().lower() for x in raw_langs] if isinstance(raw_langs, (list, tuple)) else []
-            if any("dual" in l for l in langs):
-                # Do not lift a "DUAL" release that explicitly names a foreign
-                # language (Dual-Japanese/Portuguese/German) or whose filename
-                # says it is German/French/etc.
-                others = [l for l in langs if "dual" not in l]
-                bad = [l for l in others if l not in ("english", "multi", "unknown", "original", "dubbed")]
-                fn = str(meta.get("filename") or "").lower()
-                foreign_fn = re.search(
-                    r"\b(?:german|deutsch|ger|french|francais|français|fre|spanish|espanol|spa|"
-                    r"castellano|portuguese|por|italian|ita|russian|rus|turkish|tur|hindi|"
-                    r"korean|kor|chinese|chi|polish|dutch|swedish|vostfr|truefrench|vff|vfq|vf|dublado)\b", fn
-                )
-                if not bad and not foreign_fn:
-                    dual_only = True
+    meta = ms.get("aiostreams") if isinstance(ms.get("aiostreams"), dict) else {}
+    group = str(meta.get("releaseGroup") or "").strip().lower() if meta else ""
+    quality = str(meta.get("quality") or "").strip().lower() if meta else ""
+    fn_src = (meta.get("filename") if meta else None) or ms.get("Name") or ""
+    fn_l = str(fn_src).lower()
+    fn_sp = re.sub(r"[._]+", " ", fn_l)
+
+    if not vcodec:
+        enc = str(meta.get("encode") or "").strip().lower()
+        vcodec = {"xvid": "mpeg4", "divx": "mpeg4"}.get(enc, "")
+        if not vcodec and enc in ("avc", "h264", "x264", "hevc", "h265", "x265", "av1", "av01"):
+            vcodec = {"avc": "h264", "h264": "h264", "x264": "h264", "hevc": "hevc",
+                      "h265": "hevc", "x265": "hevc", "av1": "av1", "av01": "av1"}[enc]
+    if not vcodec:
+        if re.search(r"\b(?:x264|h\.?264|avc)\b", fn_sp):
+            vcodec = "h264"
+        elif re.search(r"\b(?:x265|h\.?265|hevc)\b", fn_sp):
+            vcodec = "hevc"
+    if not bit_depth and ("10bit" in fn_sp or "10-bit" in fn_sp or "hi10" in fn_sp):
+        bit_depth = 10
+    if not acodec:
+        tags = meta.get("audioTags") if isinstance(meta.get("audioTags"), list) else []
+        for t in tags:
+            tu = str(t or "").strip().upper()
+            if not tu or tu in ("ATMOS", "UNKNOWN"):
+                continue
+            cand = _AUDIO_TAG_CODEC.get(tu) or _codec_alias(tu.lower(), _AUD_ALIAS)
+            if cand:
+                acodec = cand
+                break
+    tokens = [t for t in re.split(r"[._\s\[\]()]+", fn_l) if t]
+    if not acodec and tokens:
+        # Prefer widely-decodable lossy codecs when an unprobed filename names several.
+        tok_lc = [t.lower() for t in tokens]
+        for want in ("eac3", "ac3", "aac", "flac", "opus", "dts", "truehd"):
+            found = False
+            for tl in tok_lc:
+                if want == "eac3" and (tl.startswith(("eac3", "ddp", "e-ac-3")) or tl == "dd+"):
+                    found = True
+                elif want == "ac3" and (tl.startswith("ac3") or (tl.startswith("dd") and not tl.startswith("ddp") and len(tl) <= 4)):
+                    found = True
+                elif want == "aac" and tl.startswith("aac"):
+                    found = True
+                elif want == "flac" and tl == "flac":
+                    found = True
+                elif want == "opus" and tl == "opus":
+                    found = True
+                elif want == "dts" and tl.startswith("dts"):
+                    found = True
+                elif want == "truehd" and tl == "truehd":
+                    found = True
+                if found:
+                    acodec = want
+                    break
+            if acodec:
+                break
+    if not ach:
+        achs = meta.get("audioChannels") if isinstance(meta.get("audioChannels"), list) else []
+        if achs:
+            ach = _channels(achs[0])
+    if not ach:
+        mch = re.search(r"(?<!\d)([257])\.([01])(?!\d)", fn_l)
+        if mch:
+            ch_a, ch_b = int(mch.group(1)), mch.group(2)
+            ach = {("2", "0"): 2, ("5", "1"): 6, ("7", "1"): 8, ("2", "1"): 3, ("5", "0"): 5, ("7", "0"): 7}.get((str(ch_a), ch_b), 0)
+
+    vostfr_fn = bool(_VF_SUB_FN.search(fn_l))
+    esub_tok = bool(re.search(r"\besubs?\b", fn_sp))
+    en_sub_fn_any = esub_tok or bool(re.search(r"\bvost(?:en|eng)\b|\bsubeng\b|\benglish[ .-]+subs?\b", fn_sp))
+    in_subs_fn = bool(_EN_IN_SUBS_FN.search(fn_sp))
+
+    raw_langs = meta.get("languages")
+    langs = [str(x).strip().lower() for x in raw_langs] if isinstance(raw_langs, (list, tuple)) else []
+    meta_codes = set()
+    for l in langs:
+        c = _norm_lang(l) or _norm_lang(_lang3(l))
+        if c:
+            meta_codes.add(c)
+
+    foreign_fn = bool(_FOREIGN_LANG_FN.search(fn_l))
+    others_bad = meta_codes - {"en", "ja"}
+    dual_fn_ok = bool(_DUAL_FN.search(fn_sp)) and not vostfr_fn and not others_bad and not (foreign_fn and "en" not in meta_codes)
+    meta_dual_ok = any("dual" in l for l in langs) and not vostfr_fn and not [l for l in langs if "dual" not in l and l not in ("english", "multi", "unknown", "original", "dubbed", "japanese")]
+    dual_ok = (dual_fn_ok or meta_dual_ok) and not foreign_fn and not any_audio_lang
+
+    dub_fn_ok = (not foreign_fn and not vostfr_fn and bool(re.search(r"\bdubbed\b|english[ ._\[]+dub\b|\[english[ ._-]+dub\]", fn_l)))
+    meta_dub_ok = "dubbed" in langs and not foreign_fn and not vostfr_fn
+    en_audio_hint = 0
+    if not vostfr_fn and not in_subs_fn and not (esub_tok and not (dual_ok or dub_fn_ok or meta_dub_ok)):
+        if ((("en" in meta_codes) and not foreign_fn) or dub_fn_ok or meta_dub_ok) and not any_audio_lang:
+            en_audio_hint = 2
+        elif dual_ok:
+            en_audio_hint = 1
+        elif "multi" in langs and not foreign_fn and not any_audio_lang:
+            en_audio_hint = 1
+    elif dual_ok and en_audio_hint == 0 and not esub_tok and not in_subs_fn:
+        en_audio_hint = 1
+    en_subs_hint = (not en_subs) and en_sub_fn_any and not vostfr_fn
+
     if not group:
-        group = _group_of(ms.get("Name"))
+        group = _group_of(meta.get("filename")) or _group_of(ms.get("Name"))
     if not width:
-        width, height = _res_from_meta(meta, ms.get("Name"))
+        width, height = _res_from_meta(meta or None, ms.get("Name"))
     if not dflt_lang:
-        dflt_lang = _lang_from_meta(meta)
+        dflt_lang = _lang_from_meta(meta or None)
+    if not bit_depth and isinstance(meta.get("visualTags"), list) and "10bit" in meta.get("visualTags"):
+        bit_depth = 10
 
     return {
+        "is_placeholder": ms.get("Type") == "Placeholder",
         "vcodec": vcodec,
+        "bit_depth": bit_depth,
         "width": width,
         "height": height,
         "video_range_type": vr,
@@ -1456,13 +1884,22 @@ def _inspect_source(ms):
         "dflt_lang": dflt_lang,
         "is_orig": is_orig,
         "en_audio": en_audio,
+        "en_tracks": tuple(en_tracks),
+        "en_audio_hint": en_audio_hint,
         "en_subs": en_subs,
+        "en_text_subs": en_text_subs,
+        "en_subs_hint": en_subs_hint,
         "nsub": nsub,
+        "n_aud": n_aud,
+        "aud_known_lang": any_audio_lang,
+        "vostfr_fn": vostfr_fn,
         "containers": containers,
         "bitrate": _derived_bitrate(ms),
         "group": group,
         "quality": quality,
-        "dual_only": dual_only,
+        "dual_only": dual_ok,
+        "msid": _ms_msid(ms),
+        "jpn_only_fn": (bool(re.search(r"(?:^|[._\s\[])jpn(?:$|[._\s\]])", fn_l)) and not dual_ok and "en" not in meta_codes),
     }
 
 
@@ -1508,7 +1945,13 @@ def _video_ok(info, cls, caps):
         # Limited players (Tizen/Roku/phone/browser/Core phone) have no profile
         # saying they decode 4K H.264; keep 1080p H.264 above it.
         return False
+    if (vcodec == "h264" and info.get("bit_depth", 0) > 8
+            and cls in ("tizen", "webos", "roku", "phone", "browser")):
+        return False
     if caps is not None:
+        mb_lim = _cap_min(caps.get("max_bitdepth") or {}, vcodec)
+        if mb_lim and info.get("bit_depth", 0) and info["bit_depth"] > mb_lim:
+            return False
         entry, matched = _match_container_entry(info["containers"], caps)
         if not matched:
             return False
@@ -1537,32 +1980,39 @@ def _video_ok(info, cls, caps):
     return True
 
 
-def _audio_ok(info, cls, caps):
-    """Single source of truth for default-audio direct-playability."""
+def _audio_tuple_ok(acodec, ach, cls, caps, containers):
     if cls is None:
         return True
-    acodec = info["acodec"]
+    return _audio_ok_vals(acodec, ach, containers, cls, caps)
+
+
+def _audio_ok_vals(acodec, ach, containers, cls, caps):
+    if cls is None:
+        return True
     if not acodec:
-        # Unknown/missing audio on restricted classes (Roku/phone/browser) is
-        # last-resort only (video_only fallback), never preferred over known-good.
         return cls not in RESTRICTED_VIDEO
     if caps is not None:
-        entry, matched = _match_container_entry(info["containers"], caps)
+        entry, matched = _match_container_entry(containers, caps)
         if not matched:
             return False
         if entry is not None and entry["audio"] is not None and acodec not in entry["audio"]:
             return False
         lim = _cap_min(caps["maxch"], acodec)
-        if lim and info["ach"] == 0:
+        # Unknown channel count is only a risk on stereo-capped devices (e.g. Roku stereo);
+        # on surround-capable TVs (maxch >= 6) the TV decodes/downmixes 5.1 normally.
+        if lim and lim <= 2 and ach == 0:
             return False
-        if lim and info["ach"] > lim:
+        if lim and ach > lim:
             return False
-        # Trust an explicit DeviceProfile audio allow-list when present; only
-        # fall back to the static per-class row when the profile leaves audio open.
         if (entry is None or entry["audio"] is None) and cls != "roku" and acodec not in AUDIO_OK.get(cls, ()):
             return False
         return True
     return acodec in AUDIO_OK.get(cls, ())
+
+
+def _audio_ok(info, cls, caps):
+    """Single source of truth for default-audio direct-playability."""
+    return _audio_ok_vals(info["acodec"], info["ach"], info["containers"], cls, caps)
 
 
 def _video_playable(ms, cls, caps):
@@ -1578,7 +2028,7 @@ def _fully_playable(ms, cls, caps, subs_cap=False):
     info = _inspect_source(ms)
     if cls == "tizen" and subs_cap and info["nsub"] > TIZEN_MAX_TEXT_TRACKS:
         return False
-    return _video_ok(info, cls, caps) and _audio_ok(info, cls, caps)
+    return _video_ok(info, cls, caps) and _audio_playable_for_rank(info, cls, caps)
 
 
 # ==========================================================================
@@ -1628,14 +2078,14 @@ def _en_class(info, orig_lang, _dflt=None):
     lang = info["dflt_lang"]
     orig_default = bool(orig_lang) and (lang == orig_lang or info["is_orig"])
     if orig_default:
-        if info["en_subs"] and info["en_audio"]:
+        if info.get("en_text_subs", info["en_subs"]) and info["en_audio"]:
             return 4
-        if info["en_subs"]:
+        if info.get("en_text_subs", info["en_subs"]):
             return 3
         return 1 if info["en_audio"] else 0
     if lang == "en":
-        return 2 if info["en_subs"] else 1
-    return 1 if (info["en_audio"] or info["en_subs"]) else 0
+        return 2 if info.get("en_text_subs", info["en_subs"]) else 1
+    return 1 if (info["en_audio"] or info.get("en_text_subs", info["en_subs"])) else 0
 
 
 def _dual_hint(info, orig_lang, lang, comp):
@@ -1672,23 +2122,77 @@ def _stream_quality_bonus(info, trusted, bitrate_cap=None):
     return bonus
 
 
+def _best_en_track_in_info(info, cls, caps):
+    """True iff this source has a pointable English audio track this device can decode."""
+    for _idx, tc, tch, _isd in info.get("en_tracks") or ():
+        if _idx is not None and (cls is None or _audio_tuple_ok(tc, tch, cls, caps, info.get("containers"))):
+            return True
+    return False
+
+
+def _audio_playable_for_rank(info, cls, caps):
+    return _audio_ok(info, cls, caps) or _best_en_track_in_info(info, cls, caps)
+
+
+def _lang_band_info(info, cls, orig_lang=None, caps=None):
+    """English-first ladder -> (band, sub_band, bonus).
+
+    Band 4: verified English audio track this device can decode.
+    Band 3: strong unprobed English-audio hint (meta English-only / DUBBED tag).
+    Band 2: verified full English subtitles on a real track (text preferred, then PGS).
+    Band 1: remaining fallbacks — bare Dual/Multi tags (sb 4) then ESub filename / original audio (sb 3).
+
+    Bare 'Dual'/'Multi' tags only carry English ~82-85% of the time (e.g. DUAL-fdx is
+    jpn+por), so when unverified they rank below a source that provably carries full
+    English subtitles; _verify_unpinned_pick still probes them on PlaybackInfo and
+    promotes them to band 4 when a real English audio track is found.
+    """
+    if _best_en_track_in_info(info, cls, caps):
+        bonus = 6 if info["dflt_lang"] == "en" else 0
+        return 4, 0, bonus
+    hint = (info.get("en_audio_hint") or 0) if (not info["en_audio"] and not info.get("aud_known_lang")) else 0
+    if hint and info.get("msid") and _cache_get(_PROBE_TRIED, info["msid"], _PROBE_TRIED_LOCK):
+        hint = 0  # probe already tested this release and could not confirm English audio
+    if hint >= 2 and not info.get("vostfr_fn"):
+        return 3, 2, 0
+    if info["en_subs"]:
+        sb = 2
+        orig_def = bool(orig_lang) and orig_lang != "en" and (
+            info["dflt_lang"] == orig_lang or (orig_lang == "ja" and info.get("is_orig")))
+        bonus = (12 if orig_def else 0) + (3 if info.get("en_text_subs") else 0)
+        return 2, sb, bonus
+    if hint == 1 and not info.get("vostfr_fn"):
+        return 1, 4, 0
+    orig_def = bool(orig_lang) and orig_lang != "en" and (
+        info["dflt_lang"] == orig_lang or (orig_lang == "ja" and info.get("is_orig")))
+    if orig_def or info.get("en_subs_hint"):
+        sb = 3
+    elif not orig_lang or not info["dflt_lang"]:
+        sb = 2
+    else:
+        sb = 1
+    return 1, sb, (-3 if info.get("vostfr_fn") else (-2 if info.get("jpn_only_fn") else 0))
+
+
 def _src_rank_info(info, cls, orig_lang=None, prefer_eng=False, caps=None,
                    video_only=False, subs_cap=True, trusted=frozenset(),
                    bitrate_cap=None):
     """Numeric rank for an inspected MediaSource; None = not direct-playable."""
+    if info.get("is_placeholder"):
+        return None
     if cls == "tizen" and subs_cap and info["nsub"] > TIZEN_MAX_TEXT_TRACKS:
         return None
     if not _video_ok(info, cls, caps):
         return None
-    if not video_only and not _audio_ok(info, cls, caps):
+    if not video_only and not _audio_playable_for_rank(info, cls, caps):
         return None
 
+    band, sub_band, bonus = _lang_band_info(info, cls, orig_lang, caps)
     w = info["width"]
     rank = 30 if w >= 3800 else 20 if w >= 1900 else 10 if w >= 1260 else 0
 
     acodec = info["acodec"]
     if cls is None:
-        # Native desktop (mpv/media_kit): lossless/HD audio outranks lossy
         if acodec in ("truehd", "dts"):
             rank += 5
         elif acodec in ("eac3", "ac3", "flac", "pcm", "wav"):
@@ -1709,27 +2213,9 @@ def _src_rank_info(info, cls, orig_lang=None, prefer_eng=False, caps=None,
         elif not acodec:
             rank += 1
 
-    rank += _stream_quality_bonus(info, trusted, bitrate_cap=bitrate_cap)
-    lang = _lang_tier(info, orig_lang, prefer_eng)
-
-    if orig_lang and orig_lang != "en":
-        comp = _en_class(info, orig_lang)
-        if _dual_hint(info, orig_lang, lang, comp):
-            lang, comp, rank = 3, 1, rank - 1
-        # Tier 2: full English text subs + original or English default (comp 2..4)
-        # Tier 1: partial English (dub without subs, orig+secondary dub without
-        #         subs, or foreign+subs)
-        # Tier 0: non-English default with no English at all
-        comp_tier = 2 if comp >= 2 else (1 if comp >= 1 else 0)
-        eff_lang = lang
-        # On TVs that play the container's default track (ignoring AudioStreamIndex),
-        # an unsubbed original-default release with only a secondary English track
-        # plays unsubbed foreign audio—rank it below an English-default dub.
-        if comp == 1 and cls in TV_DEFAULT_AUDIO_CLASSES and lang == 3 and not info["en_subs"]:
-            eff_lang = 1
-        return comp_tier * 100000 + eff_lang * 10000 + rank + (0, 2, 4, 5, 7)[comp]
-
-    return lang * 10000 + rank
+    rank += _stream_quality_bonus(info, trusted or frozenset(), bitrate_cap=bitrate_cap)
+    rank += bonus
+    return band * 1_000_000 + sub_band * 50_000 + rank
 
 
 def _src_rank(ms, cls, orig_lang=None, prefer_eng=False, caps=None,
@@ -1743,9 +2229,22 @@ def _src_rank(ms, cls, orig_lang=None, prefer_eng=False, caps=None,
 def _fix_media_sources(j, ua, auth="", item_hint=None, caps=None):
     if not isinstance(j, dict):
         return False
-    ms = j.get("MediaSources")
-    if not isinstance(ms, list) or len(ms) < 2 or not all(isinstance(s, dict) for s in ms):
+    raw_ms = j.get("MediaSources")
+    if not isinstance(raw_ms, list) or not all(isinstance(s, dict) for s in raw_ms):
         return False
+    hydrated = False
+    for _s_h in raw_ms:
+        if _hydrate_ms_inplace(_s_h):
+            hydrated = True
+    ph = [s for s in raw_ms if s.get("Type") == "Placeholder"]
+    ms = [s for s in raw_ms if s.get("Type") != "Placeholder"]
+    if len(ms) < 2:
+        if raw_ms != ms + ph and ms:
+            j["MediaSources"] = ms + ph
+            if isinstance(j.get("MediaSourceCount"), int):
+                j["MediaSourceCount"] = len(j["MediaSources"])
+            return True
+        return hydrated
 
     cls = _client_class(ua, auth)
     br_cap = _bitrate_cap(ua, auth)
@@ -1760,13 +2259,13 @@ def _fix_media_sources(j, ua, auth="", item_hint=None, caps=None):
                               bitrate_cap=br_cap), _tie_key(info, s), i, s)
             for i, (s, info) in enumerate(zip(ms, infos))
         ]
-        keep = [t[3] for t in sorted(scored)]
-        if keep == ms:
-            return False
-        j["MediaSources"] = keep
-        if isinstance(j.get("MediaSourceCount"), int):
-            j["MediaSourceCount"] = len(keep)
-        return True
+        keep = [t[3] for t in sorted(scored)] + ph
+        changed = hydrated or keep != raw_ms
+        if changed:
+            j["MediaSources"] = keep
+            if isinstance(j.get("MediaSourceCount"), int):
+                j["MediaSourceCount"] = len(keep)
+        return changed
 
     def _collect(video_only=False, subs_cap=True):
         out = []
@@ -1782,14 +2281,15 @@ def _fix_media_sources(j, ua, auth="", item_hint=None, caps=None):
 
     good = _collect(video_only=False, subs_cap=True)
 
-    # Tizen 30-sub cap waiver: if capping dropped every class-4 (dual+subs) source
-    # on a non-English title, restore those class-4 sources into the ranking.
-    if (cls == "tizen" and orig and orig != "en"
-            and not any(_compliance_class(info, orig, prefer_eng) == 4 for _, _, _, info in good)):
+    # Tizen 30-text-track cap waiver: ONLY for verified playable English audio (band 4)
+    # when no in-cap band-4 exists — never waive >30 text tracks for hints or subs.
+    if cls == "tizen" and good:
+        best_band = max(t[0] // 1_000_000 for t in good)
         seen_idx = {i for _, i, _, _ in good}
-        for entry in _collect(video_only=False, subs_cap=False):
-            if entry[1] not in seen_idx and _compliance_class(entry[3], orig, prefer_eng) == 4:
-                good.append(entry)
+        if best_band < 4:
+            for entry in _collect(video_only=False, subs_cap=False):
+                if entry[1] not in seen_idx and entry[0] // 1_000_000 == 4:
+                    good.append(entry)
 
     # Tizen fallback: prefer audio+video playable (>30 subs) BEFORE silent video_only
     if not good and cls == "tizen":
@@ -1801,37 +2301,99 @@ def _fix_media_sources(j, ua, auth="", item_hint=None, caps=None):
     if not good and cls == "tizen":
         good = _collect(video_only=True, subs_cap=False)
     if not good:
-        return False
+        return hydrated
 
-    keep = [s for _, _, s, _ in sorted(good, key=lambda t: (-t[0], _tie_key(t[3], t[2]), t[1]))]
-    if keep == ms:
-        return False
-    j["MediaSources"] = keep
-    if isinstance(j.get("MediaSourceCount"), int):
-        j["MediaSourceCount"] = len(keep)
-    return True
+    ordered_keep = [s for _, _, s, _ in sorted(good, key=lambda t: (-t[0], _tie_key(t[3], t[2]), t[1]))]
+    seen_rel = set()
+    dedup_keep = []
+    for _s_k in ordered_keep:
+        _meta_k = _s_k.get("aiostreams") if isinstance(_s_k.get("aiostreams"), dict) else {}
+        _fn_k = str(_meta_k.get("filename") or "").split("\n", 1)[0].strip().lower()
+        _rkey = (_fn_k, _s_k.get("Size")) if _fn_k else ("", _s_k.get("Id"), id(_s_k))
+        if _rkey in seen_rel:
+            continue
+        seen_rel.add(_rkey)
+        dedup_keep.append(_s_k)
+    keep = dedup_keep + ph
+    changed = hydrated or keep != raw_ms
+    if changed:
+        j["MediaSources"] = keep
+        if isinstance(j.get("MediaSourceCount"), int):
+            j["MediaSourceCount"] = len(keep)
+    return changed
 
 
 # ==========================================================================
 # Tizen default subtitle fix (runs AFTER swap & trim)
 # ==========================================================================
 
-def _fix_tv_subtitles(j, path, ua):
-    """Tizen: pick a full English TEXT subtitle as default (non-forced, non-signs, non-SDH preferred)."""
-    if not isinstance(j, dict) or not TIZEN_UA.search(ua or ""):
+def _fix_tv_subtitles(j, path, ua, cls=None, caps=None):
+    """PlaybackInfo track defaults: point default audio at a playable English track when present;
+    on Tizen also set English text (or PGS) subs default for subbed sources and subs-off/forced for dubs."""
+    if not isinstance(j, dict):
         return False
     if not path.split("?", 1)[0].rstrip("/").lower().endswith("/playbackinfo"):
         return False
+    is_tizen = bool(TIZEN_UA.search(ua or ""))
     changed = False
     for ms in j.get("MediaSources") or []:
-        if not isinstance(ms, dict):
+        if not isinstance(ms, dict) or ms.get("Type") == "Placeholder":
             continue
         streams = ms.get("MediaStreams")
         if not isinstance(streams, list):
             continue
+        auds = [s for s in streams if isinstance(s, dict) and s.get("Type") == "Audio"]
         subs = [s for s in streams if isinstance(s, dict) and s.get("Type") == "Subtitle"]
-        if not subs:
+
+        info = _inspect_source(ms)
+        chosen_a = None
+        cur_a = _pick_default_audio(ms, streams)
+        ordered_auds = ([cur_a] + [a for a in auds if a is not cur_a]) if cur_a is not None else auds
+        for a in ordered_auds:
+            if a.get("Index") is None:
+                continue
+            title = str(a.get("Title") or a.get("DisplayTitle") or "")
+            if _norm_lang(a.get("Language")) != "en" or a.get("IsCommentary") or (title and _RE_COMMENTARY.search(title)):
+                continue
+            ac = _codec_alias(a.get("Codec"), _AUD_ALIAS)
+            try:
+                ach_a = int(a.get("Channels") or 0)
+            except (TypeError, ValueError):
+                ach_a = 0
+            if _audio_tuple_ok(ac, ach_a, cls, caps, info["containers"]):
+                chosen_a = a
+                break
+        if chosen_a is not None:
+            tidx = chosen_a.get("Index")
+            if ms.get("DefaultAudioStreamIndex") != tidx or any(
+                    bool(s.get("IsDefault")) != (s is chosen_a) for s in auds):
+                ms["DefaultAudioStreamIndex"] = tidx
+                for s in auds:
+                    s["IsDefault"] = s is chosen_a
+                changed = True
+
+        if (not is_tizen and cls is None) or not subs:
             continue
+
+        dflt_lang = _norm_lang((_pick_default_audio(ms) or {}).get("Language"))
+        best = None
+        if dflt_lang == "en":
+            if not is_tizen:
+                continue
+            forced = [s for s in subs if s.get("IsForced") and _norm_lang(s.get("Language")) == "en"]
+            if forced:
+                best = forced[0]
+                want_sub_idx = best.get("Index")
+            else:
+                want_sub_idx = -1
+            if ms.get("DefaultSubtitleStreamIndex") != want_sub_idx or any(
+                    bool(s.get("IsDefault")) != (s is best) for s in subs):
+                ms["DefaultSubtitleStreamIndex"] = want_sub_idx
+                for s in subs:
+                    s["IsDefault"] = s is best
+                changed = True
+            continue
+
         cands = []
         for idx_pos, s in enumerate(subs):
             if s.get("IsTextSubtitleStream") is False:
@@ -1850,24 +2412,288 @@ def _fix_tv_subtitles(j, path, ua):
             title = str(s.get("Title") or s.get("DisplayTitle") or "")
             is_signs = bool(title and _RE_SIGNS_OR_FORCED.search(title) and not _RE_FULL_SUB.search(title))
             if s.get("IsForced") or is_signs:
-                continue  # never make a forced/signs-only track the default
+                continue
             is_sdh = bool(title and _RE_SDH.search(title))
             cands.append((is_sdh, codec_rank, idx_pos, s))
-        if not cands:
-            continue
-        cands.sort(key=lambda x: (x[0], x[1], x[2]))
-        best = cands[0][3]
-        has_extra_default = any(bool(s.get("IsDefault")) and s is not best for s in subs)
-        if (best.get("Index") is not None and
-                (ms.get("DefaultSubtitleStreamIndex") != best.get("Index")
-                 or not best.get("IsDefault")
-                 or has_extra_default)):
-            ms["DefaultSubtitleStreamIndex"] = best.get("Index")
+        if cands:
+            cands.sort(key=lambda x: (x[0], x[1], x[2]))
+            best = cands[0][3]
+        else:
             for s in subs:
-                want = s is best
-                if bool(s.get("IsDefault")) != want:
-                    s["IsDefault"] = want
+                if (_is_full_sub_stream(s, pgs=True) and not _is_text_sub_stream(s)
+                        and _norm_lang(s.get("Language")) == "en"):
+                    title = str(s.get("Title") or s.get("DisplayTitle") or "")
+                    if title and _RE_SDH.search(title):
+                        continue
+                    best = s
+                    break
+        if best is None:
+            continue
+        if best.get("Index") is not None:
+            if (ms.get("DefaultSubtitleStreamIndex") != best.get("Index")
+                    or not best.get("IsDefault")
+                    or any(bool(s.get("IsDefault")) and s is not best for s in subs)):
+                ms["DefaultSubtitleStreamIndex"] = best.get("Index")
+                for s in subs:
+                    s["IsDefault"] = s is best
+                changed = True
+    return changed
+
+
+_PROBE_BUDGET_LOCK = threading.Lock()
+_PROBE_CALLS = []
+_PROBE_RATE_MAX = 5               # per 15 s (AIOStreams stremioStream default is 10/15 s)
+_PROBE_RATE_WIN = 15.0
+_PROBE_INFLIGHT_LOCK = threading.Lock()
+_PROBE_INFLIGHT = set()
+
+
+def _probe_budget_take():
+    now = time.monotonic()
+    with _PROBE_BUDGET_LOCK:
+        while _PROBE_CALLS and now - _PROBE_CALLS[0] >= _PROBE_RATE_WIN:
+            _PROBE_CALLS.pop(0)
+        if len(_PROBE_CALLS) >= _PROBE_RATE_MAX:
+            return False
+        _PROBE_CALLS.append(now)
+        return True
+
+
+def _loopback_conn(src_ip, timeout_s):
+    """HTTPConnection to AIOStreams bound to a dedicated loopback source IP so internal
+    calls get isolated per-IP rate-limit buckets and never consume client quota."""
+    conn = http.client.HTTPConnection(*UPSTREAM, timeout=timeout_s)
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.settimeout(timeout_s)
+        s.bind((src_ip, 0))
+        s.connect(UPSTREAM)
+        conn.sock = s
+    except OSError:
+        s.close()
+    return conn
+
+
+def _upstream_probe_pi(path, msid, auth, ua, api_key="", req_body=None, timeout_s=12):
+    """Loopback pinned PlaybackInfo so AIOStreams playWait probes msid and returns real tracks."""
+    p0 = (path or "").split("?", 1)[0]
+    if not p0.startswith("/") or p0.startswith("//") or "\r" in p0 or "\n" in p0:
+        return None, 0.0
+    body = {
+        "MediaSourceId": str(msid),
+        "IsPlayback": True,
+        "EnableDirectPlay": True,
+        "EnableDirectStream": True,
+        "EnableTranscoding": False,
+        "EnableRequiredHttpHeaders": True,
+        "EnableUsenet": True,
+        "EnableTorrents": False,
+        "EnableYouTube": False,
+    }
+    if req_body:
+        try:
+            rb = json.loads(req_body) if isinstance(req_body, (bytes, str)) else None
+            if isinstance(rb, dict) and isinstance(rb.get("DeviceProfile"), dict):
+                body["DeviceProfile"] = rb["DeviceProfile"]
+        except Exception:
+            pass
+    target = p0
+    if not auth and api_key:
+        target += "?api_key=" + urllib.parse.quote(str(api_key), safe="")
+    hdrs = {
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+        "User-Agent": ua or "Moonfin-probe",
+    }
+    if auth:
+        hdrs["Authorization"] = auth
+    payload = json.dumps(body).encode()
+    hdrs["Content-Length"] = str(len(payload))
+    t0 = time.monotonic()
+    conn = _loopback_conn("127.0.0.2", timeout_s)
+    try:
+        conn.request("POST", target, body=payload, headers=hdrs)
+        resp = conn.getresponse()
+        raw = resp.read()
+    except Exception:
+        return None, time.monotonic() - t0
+    finally:
+        conn.close()
+    dt = time.monotonic() - t0
+    if resp.status != 200:
+        return None, dt
+    try:
+        d = json.loads(raw)
+    except Exception:
+        return None, dt
+    mss = [m for m in (d.get("MediaSources") or []) if isinstance(m, dict)] if isinstance(d, dict) else []
+    if not mss:
+        return None, dt
+    sm = _norm_guid(msid)
+    for m in mss:
+        if _norm_guid(_ms_msid(m)) == sm or _norm_guid(m.get("Id")) == sm:
+            return m, dt
+    if len(mss) == 1 and mss[0].get("Type") != "Placeholder":
+        return mss[0], dt
+    return None, dt
+
+
+def _verify_unpinned_pick(j, path, ua, auth, req_body, caps):
+    """Unpinned PlaybackInfo: when top pick is only an English-audio HINT, loopback-probe up to
+    3 candidates (5/15s budget, single-flight, circuit-break on slow prober queue) until one is
+    confirmed to have playable English audio. Never blanks the source list."""
+    if not isinstance(j, dict) or _pinned_source_id(path, req_body):
+        return False
+    ms = j.get("MediaSources")
+    if not isinstance(ms, list) or not ms or not all(isinstance(x, dict) for x in ms):
+        return False
+    real_ms = [m for m in ms if m.get("Type") != "Placeholder"]
+    if not real_ms:
+        return False
+    cls = _client_class(ua, auth)
+    br_cap = _bitrate_cap(ua, auth)
+    im = _RE_ITEM_HINT.search(path or "")
+    orig = _orig_lang(j, im.group(1) if im else None)
+    info0 = _inspect_source(real_ms[0])
+    if _lang_band_info(info0, cls, orig, caps)[0] == 4:
+        return False
+
+    def _rank(m, subs_cap=True):
+        return _src_rank_info(_inspect_source(m), cls, orig, False, caps, subs_cap=subs_cap,
+                              trusted=_trusted_groups(), bitrate_cap=br_cap)
+
+    foreign_auds = ("fr", "de", "es", "it", "pt", "tr", "pl", "ru", "nl", "hi", "ar")
+    cands = []
+    for pos, m in enumerate(real_ms):
+        info = _inspect_source(m)
+        if info["en_audio"] or info.get("is_placeholder"):
+            continue
+        msid = _ms_msid(m)
+        if not msid:
+            continue
+        if _cache_get(_PROBE_TRIED, msid, _PROBE_TRIED_LOCK) or _cache_get(_PROBE_COOL, msid, _PROBE_COOL_LOCK):
+            continue
+        _pc = _cache_get(_PROBED_TRACKS, msid, _PROBED_TRACKS_LOCK)
+        if _pc and any(isinstance(s, dict) and s.get("Language") for s in (_pc.get("streams") or []) if s.get("Type") == "Audio"):
+            continue
+        r = _rank(m, subs_cap=True)
+        if r is None:
+            continue
+        is_hint = (info.get("en_audio_hint") or 0) > 0
+        clean_unknown = (not info.get("aud_known_lang") and info.get("dflt_lang") not in foreign_auds
+                         and not info.get("vostfr_fn"))
+        if not (is_hint or clean_unknown):
+            continue
+        if info["en_audio_hint"] >= 2:
+            p_pri = 0
+        elif info.get("dual_only") and info["en_audio_hint"] == 1:
+            p_pri = 1
+        elif info.get("en_audio_hint") == 1:
+            p_pri = 2
+        elif orig == "en" and clean_unknown:
+            p_pri = 2   # English-original movie/show with unlabelled audio: very likely English
+        elif info.get("jpn_only_fn"):
+            p_pri = 4
+        else:
+            p_pri = 3
+        cands.append((p_pri, pos, m, msid))
+
+    def _probe_one(m, msid):
+        """Probe one candidate at most once if budget/inflight allows -> (ok_en, probed_ok, dt, executed)."""
+        with _PROBE_INFLIGHT_LOCK:
+            if msid in _PROBE_INFLIGHT:
+                return False, False, 0.0, False
+            if not _probe_budget_take():
+                return False, False, 0.0, False
+            _PROBE_INFLIGHT.add(msid)
+        try:
+            pms, dt = _upstream_probe_pi(path, msid, auth, ua, _query_api_key(path), req_body)
+        finally:
+            with _PROBE_INFLIGHT_LOCK:
+                _PROBE_INFLIGHT.discard(msid)
+        if not isinstance(pms, dict):
+            _cache_put(_PROBE_COOL, msid, True, 90, 2000, _PROBE_COOL_LOCK)
+            return False, False, dt, True
+        mq = ((pms.get("aiostreams") or {}).get("mediaInfoQuality") if isinstance(pms.get("aiostreams"), dict) else None)
+        streams = pms.get("MediaStreams") or []
+        has_real_lang = any(isinstance(s, dict) and s.get("Type") == "Audio" and _norm_lang(s.get("Language")) for s in streams)
+        if mq == "probe" or has_real_lang:
+            _cache_put(_PROBED_TRACKS, msid, _probed_payload(pms), 21600, _PROBED_TRACKS_MAX, _PROBED_TRACKS_LOCK)
+            _hydrate_ms_inplace(m)
+            info_m = _inspect_source(m)
+            r_m = _rank(m, subs_cap=True)
+            if r_m is not None and _lang_band_info(info_m, cls, orig, caps)[0] == 4:
+                return True, True, dt, True
+            return False, True, dt, True
+        # Inconclusive: AIOStreams returned placeholder audio rows (no codec, no language) without
+        # running ffprobe. Brief cooldown only — do NOT demote English hints as "probed non-English".
+        _cache_put(_PROBE_COOL, msid, True, 90, 2000, _PROBE_COOL_LOCK)
+        return False, False, dt, True
+
+    changed = False
+    tried_this_req = 0
+    if cands:
+        cands.sort(key=lambda x: (x[0], x[1]))
+        for _p, _pos, m, msid in cands[:8]:
+            if tried_this_req >= 3:
+                break
+            ok_en, probed_ok, dt, executed = _probe_one(m, msid)
+            if not executed:
+                continue
+            tried_this_req += 1
             changed = True
+            if ok_en:
+                break
+            if not probed_ok and dt > 3.0:
+                # Prober busy / slow: circuit-break probing further candidates.
+                break
+
+    # Re-sort surviving sources with the newly learned tracks applied so a probed
+    # non-English candidate drops below English-sub-only candidates.
+    orig_order = {id(m): i for i, m in enumerate(real_ms)}
+
+    def _sort_key(m):
+        r = _rank(m, subs_cap=False)
+        return (-r if r is not None else float("inf"), _tie_key(_inspect_source(m), m), orig_order.get(id(m), 0))
+
+    if cls == "tizen":
+        in_cap = [m for m in real_ms if _rank(m, subs_cap=True) is not None]
+        if in_cap:
+            base_sorted = sorted(in_cap, key=_sort_key)
+            best_band = (_lang_band_info(_inspect_source(base_sorted[0]), cls, orig, caps)[0]) if base_sorted else 1
+            in_ids = {id(m) for m in in_cap}
+            extra = ([m for m in real_ms if id(m) not in in_ids and _lang_band_info(_inspect_source(m), cls, orig, caps)[0] == 4]
+                     if best_band < 4 else [])
+            ordered_real = sorted(base_sorted + extra, key=_sort_key)
+        else:
+            ordered_real = sorted(real_ms, key=_sort_key)
+    else:
+        ordered_real = sorted(real_ms, key=_sort_key)
+
+    # Subtitle fallback discovery: if our best remaining pick lacks English audio and lacks
+    # known English sub language on its rows, one probe can reveal real subtitle languages.
+    top_now = ordered_real[0]
+    if top_now.get("Type") != "Placeholder":
+        ti = _inspect_source(top_now)
+        msid_t = _ms_msid(top_now)
+        if (not ti["en_audio"] and not ti["en_subs"] and tried_this_req < 3
+                and msid_t and not _cache_get(_PROBE_TRIED, msid_t, _PROBE_TRIED_LOCK)
+                and not _cache_get(_PROBE_COOL, msid_t, _PROBE_COOL_LOCK)
+                and not _cache_get(_PROBED_TRACKS, msid_t, _PROBED_TRACKS_LOCK)):
+            _ok_en2, _pok2, _dt2, ex2 = _probe_one(top_now, msid_t)
+            if ex2:
+                tried_this_req += 1
+                changed = True
+                # re-check if this fallback actually had English audio after all
+                if _lang_band_info(_inspect_source(top_now), cls, orig, caps)[0] == 4:
+                    ordered_real = sorted(ordered_real, key=_sort_key)
+
+    ph_tail = [m for m in j.get("MediaSources") or [] if isinstance(m, dict) and m.get("Type") == "Placeholder"]
+    new_list = ordered_real + ph_tail
+    if new_list != j.get("MediaSources"):
+        j["MediaSources"] = new_list
+        changed = True
     return changed
 
 
@@ -1887,9 +2713,12 @@ def _trim_unpinned_playbackinfo(j, path, req_body=None):
         return False
     if _pinned_source_id(path, req_body):
         return False
-    changed = False
-    if len(ms) > 1:
-        j["MediaSources"] = ms = ms[:1]
+    nonph = [m for m in ms if isinstance(m, dict) and m.get("Type") != "Placeholder"]
+    if not nonph:
+        return False
+    changed = nonph[0] is not ms[0] or len(ms) > 1
+    if changed:
+        j["MediaSources"] = ms = [nonph[0]]
         if isinstance(j.get("MediaSourceCount"), int):
             j["MediaSourceCount"] = 1
         changed = True
@@ -2086,6 +2915,24 @@ def _search_id(item):
     return ("movie", "tmdb:%s" % tm.group(1)) if tm else None
 
 
+class _SearchTransient(Exception):
+    pass
+
+
+_SEARCH_CALLS = []
+
+
+def _search_budget_take():
+    now = time.monotonic()
+    with _PROBE_BUDGET_LOCK:
+        while _SEARCH_CALLS and now - _SEARCH_CALLS[0] >= 10.0:
+            _SEARCH_CALLS.pop(0)
+        if len(_SEARCH_CALLS) >= 4:  # upstream limit is 5 per 10s; keep margin
+            return False
+        _SEARCH_CALLS.append(now)
+        return True
+
+
 def _search_streams(kind, sid):
     key = "%s|%s" % (kind, sid)
     auth = _admin_basic()
@@ -2093,25 +2940,30 @@ def _search_streams(kind, sid):
         return None
 
     def _load():
+        if not _search_budget_take():
+            raise _SearchTransient()
         q = urllib.parse.urlencode({"type": kind, "id": sid})
-        conn = http.client.HTTPConnection(*UPSTREAM, timeout=25)
+        conn = _loopback_conn("127.0.0.3", 25)
         try:
             conn.request("GET", "/api/v1/search?" + q,
                          headers={"Authorization": auth, "Accept": "application/json"})
             resp = conn.getresponse()
             raw = resp.read()
         except Exception:
-            return None
+            raise _SearchTransient()
         finally:
             conn.close()
         if resp.status != 200:
-            return None
+            raise _SearchTransient()
         try:
             return (json.loads(raw).get("data") or {}).get("results") or []
         except Exception:
-            return None
+            raise _SearchTransient()
 
-    return _SEARCH.get_or_load(key, _load, _SEARCH_TTL, miss_ttl=_SEARCH_MISS_TTL)
+    try:
+        return _SEARCH.get_or_load(key, _load, _SEARCH_TTL, miss_ttl=_SEARCH_MISS_TTL)
+    except _SearchTransient:
+        return None
 
 
 _RE_DV_TAG = re.compile(r"\bDV\d*\b")
@@ -2336,12 +3188,13 @@ def _search_pick(item, caps, cls, max_br=0):
         return out
 
     ranked = _rank_all(subs_cap=True)
-    if (cls == "tizen" and orig and orig != "en"
-            and not any(_compliance_class(info, orig, prefer_eng) == 4 for _, _, _, info in ranked)):
+    if cls == "tizen" and ranked:
+        best_band = max(t[0] // 1_000_000 for t in ranked)
         seen = {i for _, i, _, _ in ranked}
-        for entry in _rank_all(subs_cap=False):
-            if entry[1] not in seen and _compliance_class(entry[3], orig, prefer_eng) == 4:
-                ranked.append(entry)
+        if best_band < 4:
+            for entry in _rank_all(subs_cap=False):
+                if entry[1] not in seen and entry[0] // 1_000_000 == 4:
+                    ranked.append(entry)
     if not ranked and cls == "tizen":
         ranked = _rank_all(subs_cap=False)
     if not ranked:
@@ -2358,7 +3211,85 @@ def _search_pick(item, caps, cls, max_br=0):
     return ranked[0][2]
 
 
-def _profile_fix_playbackinfo(j, path, ua, auth, caps, primed_item=None):
+def _probe_codec_playable(cands, cls, caps, path, auth, ua, api_key, req_body, max_br=0, max_probe=4):
+    """Probe up to max_probe video-playable sources with unknown/uncertain audio codecs
+    (indexer entries often carry Codec=None even when the file has AAC) and return the
+    first one that proves fully direct-playable on this device, else None."""
+    if not cls or not isinstance(cands, list):
+        return None
+    ordered = []
+    for idx, m in enumerate(cands):
+        if not isinstance(m, dict) or m.get("Type") == "Placeholder":
+            continue
+        info = _inspect_source(m)
+        if not _video_ok(info, cls, caps):
+            continue
+        if _fully_playable(m, cls, caps, subs_cap=False) is True:
+            continue
+        # Never spend probes on audio codecs already known incompatible.
+        if info["acodec"] and not _audio_playable_for_rank(info, cls, caps):
+            continue
+        br = info["bitrate"]
+        if max_br and br and br > max_br:
+            continue
+        hint = info.get("en_audio_hint") or 0
+        # Prefer English hints, then higher resolution tier, preserving ranked pool order
+        # (never drop to tiny SD rips just to chase an unverified codec guess).
+        w_tier = 2 if info["width"] >= 1900 else (1 if info["width"] >= 1260 else 0)
+        ordered.append((0 if hint >= 1 else 1, -w_tier, idx, m))
+    ordered.sort(key=lambda t: (t[0], t[1], t[2]))
+    tried = 0
+    for _pri, _wt, _idx, m in ordered:
+        if tried >= max_probe:
+            break
+        msid = _ms_msid(m)
+        if not msid:
+            continue
+        if _cache_get(_PROBE_TRIED, msid, _PROBE_TRIED_LOCK) or _cache_get(_PROBE_COOL, msid, _PROBE_COOL_LOCK):
+            continue
+        if not _cache_get(_PROBED_TRACKS, msid, _PROBED_TRACKS_LOCK):
+            with _PROBE_INFLIGHT_LOCK:
+                if msid in _PROBE_INFLIGHT:
+                    continue
+                if not _probe_budget_take():
+                    tried = max_probe  # budget exhausted -> stop probing, run last-resort fallback
+                    break
+                _PROBE_INFLIGHT.add(msid)
+            try:
+                pms, dt = _upstream_probe_pi(path, msid, auth, ua, api_key, req_body)
+            finally:
+                with _PROBE_INFLIGHT_LOCK:
+                    _PROBE_INFLIGHT.discard(msid)
+            tried += 1
+            if not isinstance(pms, dict):
+                _cache_put(_PROBE_COOL, msid, True, 90, 2000, _PROBE_COOL_LOCK)
+                continue
+            streams = pms.get("MediaStreams") or []
+            mq = (pms.get("aiostreams") or {}).get("mediaInfoQuality") if isinstance(pms.get("aiostreams"), dict) else None
+            has_real_lang = any(isinstance(s, dict) and s.get("Type") == "Audio" and _norm_lang(s.get("Language")) for s in streams)
+            if mq != "probe" and not has_real_lang:
+                _cache_put(_PROBE_COOL, msid, True, 90, 2000, _PROBE_COOL_LOCK)
+                continue
+            _cache_put(_PROBED_TRACKS, msid, _probed_payload(pms), 21600, _PROBED_TRACKS_MAX, _PROBED_TRACKS_LOCK)
+        _hydrate_ms_inplace(m)
+        if _fully_playable(m, cls, caps, subs_cap=False) is True:
+            return m
+    # Last resort: a video-playable source with UNKNOWN audio codec (often AAC) beats a
+    # source whose audio codec is KNOWN to be undecodable on this device (guaranteed silent).
+    for _pri, _wt, _idx, m in ordered:
+        inf2 = _inspect_source(m)
+        if inf2["acodec"]:
+            continue
+        if inf2.get("aud_known_lang") and not inf2.get("en_audio"):
+            continue
+        if _cache_get(_PROBE_TRIED, _ms_msid(m), _PROBE_TRIED_LOCK):
+            continue
+        if _video_ok(inf2, cls, caps):
+            return m
+    return None
+
+
+def _profile_fix_playbackinfo(j, path, ua, auth, caps, primed_item=None, req_body=None):
     """Swap a pinned/top source this device cannot direct-play for one it can."""
     if not isinstance(j, dict):
         return False
@@ -2404,6 +3335,10 @@ def _profile_fix_playbackinfo(j, path, ua, auth, caps, primed_item=None):
             via = " via search"
     if picked is None and cands and _fully_playable(cands[0], cls, caps, subs_cap=False) is True:
         picked = cands[0]
+    if picked is None:
+        picked = _probe_codec_playable(cands, cls, caps, path, auth, ua, api_key, req_body, max_br=max_br)
+        if picked is not None:
+            via = " via codec probe"
     if picked is None:
         return False
 
@@ -2484,12 +3419,15 @@ def _filter(data, ua, path, auth, req_body=None):
             if _fix_view_ar(_it):
                 changed = True
 
+    cls = _client_class(ua, auth)
     caps = _caps_from_body(req_body)
     if caps:
         if caps.get("containers"):
-            _caps_store(auth, caps)
+            _caps_store(auth, caps, cls=cls)
+    elif cls != "browser":
+        caps = _caps_get(auth, cls=cls)
     else:
-        caps = _caps_get(auth)
+        caps = None
 
     hint_m = _RE_ITEM_HINT.search(p0)
     item_hint = hint_m.group(1) if hint_m else None
@@ -2509,7 +3447,6 @@ def _filter(data, ua, path, auth, req_body=None):
     if aios_enrich.apply_trailer_fix(j):
         changed = True
 
-    cls = _client_class(ua, auth)
     require_h264 = _limited(ua, auth) and caps is None
     max_br = _bitrate_cap(ua, auth)
     if require_h264 or max_br:
@@ -2524,13 +3461,15 @@ def _filter(data, ua, path, auth, req_body=None):
                 if _filt_obj(it, require_h264, max_br):
                     changed = True
 
-    if _profile_fix_playbackinfo(j, path, ua, auth, caps, primed_item=primed_item):
+    if _profile_fix_playbackinfo(j, path, ua, auth, caps, primed_item=primed_item, req_body=req_body):
+        changed = True
+    if is_playbackinfo and _verify_unpinned_pick(j, path, ua, auth, req_body, caps):
         changed = True
     if _trim_unpinned_playbackinfo(j, path, req_body):
         changed = True
-    # Run Tizen subtitle selection AFTER swap & trim so swapped sources are
+    # Run track-default selection AFTER swap & trim so swapped sources are
     # fixed too and only the surviving source(s) are scanned.
-    if _fix_tv_subtitles(j, path, ua):
+    if is_playbackinfo and _fix_tv_subtitles(j, path, ua, cls=_client_class(ua, auth), caps=caps):
         changed = True
 
     _msid_note(j, item_hint)
@@ -2607,7 +3546,7 @@ def _source_playable(ms, caps, cls=None):
 
 def _eng_tracks(ms):
     info = _inspect_source(ms)
-    return info["en_audio"], info["en_subs"]
+    return info["en_audio"], info.get("en_text_subs", info["en_subs"])
 
 
 def _dual_audio_only(ms):
@@ -2623,26 +3562,37 @@ _NON_PIN_VALUES = frozenset({"", "null", "none", "undefined"})
 
 
 def _pinned_source_id(path, req_body):
-    """True when the request explicitly asks for one MediaSource."""
+    """True when the request explicitly asks for a MediaSource other than the item itself
+    (AIOStreams locate() treats MediaSourceId == itemId as unpinned)."""
+    m_iid = _RE_ITEM_HINT.search(path or "")
+    iid = _norm_guid(m_iid.group(1)) if m_iid else None
+
+    def _is_real_pin(v):
+        vs = str(v or "").strip().lower()
+        if vs in _NON_PIN_VALUES:
+            return False
+        if iid and _norm_guid(vs) == iid:
+            return False
+        return True
+
     _, _, q = (path or "").partition("?")
     if q:
         for k, v in urllib.parse.parse_qsl(q, keep_blank_values=True):
-            if k.lower() == "mediasourceid" and v.strip().lower() not in _NON_PIN_VALUES:
+            if k.lower() == "mediasourceid" and _is_real_pin(v):
                 return True
     if req_body:
         try:
             b = json.loads(req_body)
         except Exception:
-            txt = req_body.decode("utf-8", "ignore")
+            txt = req_body.decode("utf-8", "ignore") if isinstance(req_body, (bytes, bytearray)) else str(req_body)
             for k, v in urllib.parse.parse_qsl(txt, keep_blank_values=True):
-                if k.lower() == "mediasourceid" and v.strip().lower() not in _NON_PIN_VALUES:
+                if k.lower() == "mediasourceid" and _is_real_pin(v):
                     return True
             return False
         if isinstance(b, dict):
             for k, v in b.items():
-                if str(k).lower() == "mediasourceid" and v is not None:
-                    if str(v).strip().lower() not in _NON_PIN_VALUES:
-                        return True
+                if str(k).lower() == "mediasourceid" and v is not None and _is_real_pin(v):
+                    return True
     return False
 
 
@@ -3142,6 +4092,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def _selftest():
+    globals()["_MI_DISABLE"] = True
     # _fix_series only rewrites Series dicts; everything else passes through.
     assert _fix_series({"Type": "Movie", "ChildCount": 3}, "/x", "") is False
     assert _fix_series_batch({"Items": []}, "/x", "") is False
@@ -3368,9 +4319,15 @@ def _selftest():
     _so = _orig_lang
     globals()["_orig_lang"] = lambda item, hint=None: "ja"
     try:
-        waive = {"MediaSources": [_src_subs("in3", 15), _dual_src("capped4", 31)]}
+        _sub_in = _src_lang("in_sub", "jpn")
+        _sub_in["MediaStreams"] += [{"Type": "Subtitle", "Index": 2 + i, "Codec": "subrip",
+                                     "Language": "eng", "IsTextSubtitleStream": True} for i in range(15)]
+        waive = {"MediaSources": [_sub_in, _dual_src("capped4", 31)]}
         assert _fix_media_sources(waive, tizen) is True
         assert waive["MediaSources"][0]["Id"] == "capped4", [s["Id"] for s in waive["MediaSources"]]
+        waive2 = {"MediaSources": [_src_subs("in_eng15", 15), _dual_src("capped_en", 31)]}
+        assert _fix_media_sources(waive2, tizen) is True
+        assert waive2["MediaSources"][0]["Id"] == "in_eng15", [s["Id"] for s in waive2["MediaSources"]]
         keepcap = {"MediaSources": [_dual_src("capped4b", 31),
                                      _dual_src("incap4", 15, br=20_000_000)]}
         assert _fix_media_sources(keepcap, tizen) is True
@@ -3488,20 +4445,25 @@ def _selftest():
     assert _dual_audio_only(_anime_src("probed", ["jpn", "eng"], [], br=0)) is False
     assert _ecls(_udual) == 0
     _esub = _anime_src("es", ["jpn"], [("eng", "subrip")], w=1920, br=4_300_000)
-    assert (_src_rank(_udual, "tizen", "ja", False)
-            < _src_rank(_esub, "tizen", "ja", False))
-    assert (_src_rank(_anime_src("d", ["jpn", "eng"], [("eng", "subrip")]), "tizen", "ja", True)
-            > _src_rank(_anime_src("s", ["jpn"], [("eng", "subrip")]), "tizen", "ja", True)
-            > _src_rank(_anime_src("ds", ["eng"], [("eng", "subrip")]), "tizen", "ja", True)
-            > _src_rank(_anime_src("dn", ["eng"], []), "tizen", "ja", True)
-            > _src_rank(_anime_src("n", ["jpn"], []), "tizen", "ja", True))
-    # resolution still beats the dual-audio bonus inside the compliant band
-    assert (_src_rank(_anime_src("s1080", ["jpn"], [("eng", "subrip")], w=1920), "tizen", "ja", True)
-            > _src_rank(_anime_src("d720", ["jpn", "eng"], [("eng", "subrip")], w=1280), "tizen", "ja", True))
-    # TMDB miss: a subbed original is not a foreign dub — the 1080p sub must
-    # beat a 540p English dub instead of being demoted under it
-    assert (_src_rank(_anime_src("sub1080", ["jpn"], [("eng", "subrip")], w=1920), "tizen", None, True)
-            > _src_rank(_anime_src("dub540", ["eng"], [("eng", "subrip")], w=960), "tizen", None, True))
+    # English-first ladder: verified English subs beat an unprobed bare Dual tag;
+    # unprobed Dual tags beat mere filename-only hints and unsubbed foreign rips.
+    assert (_src_rank(_esub, "tizen", "ja", False)
+            > _src_rank(_udual, "tizen", "ja", False))
+    _udonly = _anime_src("udonly", [None], [], w=1920, br=8_600_000)
+    _udonly["aiostreams"]["languages"] = ["Dual Audio"]
+    _udual_esub_only = _anime_src("esonly", [None], [], w=1920, br=4_000_000)
+    _udual_esub_only["aiostreams"] = {"languages": ["Unknown"], "filename": "Show.S01E01.1080p.ESub-WEB.mkv"}
+    assert (_src_rank(_udonly, "tizen", "ja", False)
+            > _src_rank(_udual_esub_only, "tizen", "ja", False))
+    _r = lambda s: _src_rank(s, "tizen", "ja", True)
+    assert _r(_anime_src("ds", ["eng"], [("eng", "subrip")])) > _r(_anime_src("s", ["jpn"], [("eng", "subrip")]))
+    assert _r(_anime_src("d", ["jpn", "eng"], [("eng", "subrip")])) > _r(_anime_src("s", ["jpn"], [("eng", "subrip")]))
+    assert _r(_anime_src("dn", ["eng"], [])) > _r(_anime_src("s", ["jpn"], [("eng", "subrip")]))
+    assert _r(_anime_src("s", ["jpn"], [("eng", "subrip")])) > _r(_anime_src("n", ["jpn"], []))
+    assert (_src_rank(_anime_src("d720", ["jpn", "eng"], [("eng", "subrip")], w=1280), "tizen", "ja", True)
+            > _src_rank(_anime_src("s1080", ["jpn"], [("eng", "subrip")], w=1920), "tizen", "ja", True))
+    assert (_src_rank(_anime_src("dub540", ["eng"], [("eng", "subrip")], w=960), "tizen", None, True)
+            > _src_rank(_anime_src("sub1080", ["jpn"], [("eng", "subrip")], w=1920), "tizen", None, True))
     assert _lang_tier(_default_audio(_anime_src("no", ["jpn"], [])), None, True, False) == 0
     # orig is asked for even when every default is eng/unknown (anime dub list)
     _called2 = []
@@ -3549,7 +4511,7 @@ def _selftest():
             _anime_src("d", ["jpn", "eng"], [("eng", "subrip")], w=1920),
         ]}
         assert _fix_media_sources(an, tizen) is True
-        assert [s["Id"] for s in an["MediaSources"]] == ["d", "s", "dn", "n"], [s["Id"] for s in an["MediaSources"]]
+        assert [s["Id"] for s in an["MediaSources"]] == ["d", "dn", "s", "n"], [s["Id"] for s in an["MediaSources"]]
         dk = {"MediaSources": [_anime_src("n", ["jpn"], [], w=1920), _anime_src("dn", ["eng"], [], w=1280)]}
         assert _fix_media_sources(dk, "Lavf/62.12.100") is True
         assert [s["Id"] for s in dk["MediaSources"]] == ["dn", "n"], [s["Id"] for s in dk["MediaSources"]]
@@ -3599,12 +4561,12 @@ def _selftest():
     _fb3 = {"MediaSources": [_silent, _loud]}
     assert _fix_media_sources(_fb3, tizen) is True
     assert _fb3["MediaSources"][0]["Id"] == "loud", [s["Id"] for s in _fb3["MediaSources"]]
-    # 4. Non-English compliance: an unsubbed original-default rip must sit below
-    #    both a 720p subbed rip and a 1080p English-dub-with-subs rip on Tizen.
+    # 4. English-first: a dual rip with English audio sits above a sub-only rip
+    #    and below an English-default dub at the same resolution.
     _unsubbed = _anime_src("c1", ["jpn", "eng"], [], w=1920)
     _sub720 = _anime_src("c3", ["jpn"], [("eng", "subrip")], w=1280)
     _dub1080 = _anime_src("c2", ["eng"], [("eng", "subrip")], w=1920)
-    assert _src_rank(_unsubbed, "tizen", "ja", True) < _src_rank(_sub720, "tizen", "ja", True)
+    assert _src_rank(_unsubbed, "tizen", "ja", True) > _src_rank(_sub720, "tizen", "ja", True)
     assert _src_rank(_unsubbed, "tizen", "ja", True) < _src_rank(_dub1080, "tizen", "ja", True)
     # 5. Native desktop: TrueHD / DTS lossless outrank EAC3 at the same resolution.
     def _dsrc(sid, acodec):

@@ -4,6 +4,8 @@
 Run:  python3 -m unittest test_ranking_fixtures.py
 """
 import importlib.util
+import copy
+import json
 import pathlib
 import unittest
 
@@ -48,12 +50,15 @@ class RankingFixtures(unittest.TestCase):
     def setUp(self):
         self._orig_trusted = pi._trusted_groups
         self._orig_orig = pi._orig_lang
+        self._orig_mi_dis = getattr(pi, "_MI_DISABLE", True)
+        pi._MI_DISABLE = True
         pi._trusted_groups = lambda: frozenset()
         pi._orig_lang = lambda j, hint=None: "ja"
 
     def tearDown(self):
         pi._trusted_groups = self._orig_trusted
         pi._orig_lang = self._orig_orig
+        pi._MI_DISABLE = self._orig_mi_dis
 
     def fix(self, sources, ua=TIZEN_UA, caps=None):
         payload = {"MediaSources": sources}
@@ -61,13 +66,454 @@ class RankingFixtures(unittest.TestCase):
         return [s["Id"] for s in payload["MediaSources"]]
 
     def test_non_english_compliance_order(self):
+        # English-first rule: English-audio versions (dub or dual) above sub-only above no-English.
         sources = [
             source("unsubbed"),
             source("eng_dub_subs", lang="eng", eng_subs=True),
             source("orig_subs", eng_subs=True),
             source("orig_dual", eng_subs=True, eng_audio=True),
         ]
-        self.assertEqual(self.fix(sources), ["orig_dual", "orig_subs", "eng_dub_subs", "unsubbed"])
+        self.assertEqual(self.fix(sources), ["eng_dub_subs", "orig_dual", "orig_subs", "unsubbed"])
+
+    def test_maid_sama_unprobed_576p_dual_beats_1080p_japanese_only(self):
+        vostfr = source("vostfr", width=1920, acodec="eac3", lang="jpn",
+                        meta={"filename": "Maid.Sama.2010.S01E12.VOSTFR.1080p.WEB-DL.H264-2B1C.mkv",
+                              "languages": ["Japanese"]})
+        amb3r = source("amb3r", width=1920, acodec="eac3", lang="fra",
+                       meta={"filename": "Kaichou.wa.Maid-sama.E12.SUBFRENCH.1080p.WEB.x264-AMB3R.mkv",
+                             "languages": ["French"]})
+        # Unprobed dual: placeholder audio rows have no Language/Codec; metadata carries English + Dual/AAC.
+        dual576 = source("dual576", width=1024, acodec=None, lang=None, channels=2,
+                         meta={"filename": "[tlacatlc6] Kaichou wa Maid-sama! S01E12 (BD 1024x576 x264 Dual AAC PGS).mkv",
+                               "languages": ["English", "Japanese"], "audioTags": ["AAC"]})
+        dual576["MediaStreams"][1]["Codec"] = None
+        order = self.fix([vostfr, amb3r, dual576])
+        self.assertEqual(order[0], "dual576", order)
+
+        # Once probed (jpn default, eng 2nd audio track) it stays above 1080p Japanese-only and sub-only.
+        probed_dual = source("probed_dual", width=1024, acodec="aac", lang="jpn", eng_audio=True, channels=2)
+        probed_dual["MediaStreams"][1]["Height"] = 576
+        probed_dual["MediaStreams"][2]["Height"] = 576
+        sub1080 = source("sub1080", width=1920, acodec="eac3", lang="jpn", eng_subs=True)
+        self.assertEqual(self.fix([vostfr, sub1080, probed_dual])[0], "probed_dual")
+
+    def test_english_audio_track_codec_must_be_decodable(self):
+        # Default AAC Japanese plays, English 2nd track is DTS (undecodable on Tizen) -> not Band 4.
+        ms = source("bad_en_codec", lang="jpn", acodec="aac", eng_subs=True)
+        ms["MediaStreams"].append({"Type": "Audio", "Index": 3, "Codec": "dts", "Channels": 6, "Language": "eng"})
+        good_sub = source("good_sub", lang="jpn", acodec="eac3", eng_subs=True)
+        self.assertEqual(self.fix([ms, good_sub]), ["good_sub", "bad_en_codec"])
+
+    def test_simulcast_no_dub_and_no_sub_edge_cases(self):
+        raw_ja = source("raw_ja", lang="jpn", acodec="eac3")
+        sub_ja = source("sub_ja", lang="jpn", acodec="eac3", eng_subs=True)
+        fr_dub = source("fr_dub", lang="fra", acodec="eac3")
+        self.assertEqual(self.fix([fr_dub, raw_ja, sub_ja]), ["sub_ja", "raw_ja", "fr_dub"])
+
+        vostfr = source("vostfr", lang="jpn", acodec="eac3",
+                        meta={"filename": "Show.S01E01.VOSTFR.1080p.WEB.x264-FR.mkv"})
+        pt_dub = source("pt_dub", lang="por", acodec="eac3")
+        self.assertEqual(self.fix([pt_dub, vostfr, raw_ja])[0], "raw_ja")
+
+        payload = {"MediaSources": [dict(raw_ja)]}
+        pi._fix_media_sources(payload, TIZEN_UA)
+        self.assertEqual(len(payload["MediaSources"]), 1)
+
+    def test_pgs_only_english_subs_counts_as_sub_fallback(self):
+        pgs_sub = source("pgs_sub", lang="jpn", acodec="eac3")
+        pgs_sub["MediaStreams"].append({"Type": "Subtitle", "Index": 4, "Codec": "hdmv_pgs_subtitle",
+                                        "Language": "eng", "IsTextSubtitleStream": False, "IsForced": False})
+        raw_ja = source("raw_ja2", lang="jpn", acodec="eac3")
+        self.assertEqual(self.fix([raw_ja, pgs_sub])[0], "pgs_sub")
+
+    def test_placeholder_sources_never_outrank_real_and_all_placeholder_untouched(self):
+        ph1 = {"Id": "p1", "Type": "Placeholder", "Name": "Streams resolve on play", "MediaStreams": []}
+        ph2 = {"Id": "p2", "Type": "Placeholder", "Name": "Load versions", "MediaStreams": []}
+        real_en = source("real_en", lang="eng")
+        real_jp = source("real_jp", lang="jpn")
+        payload = {"MediaSources": [ph2, real_jp, ph1, real_en]}
+        pi._fix_media_sources(payload, TIZEN_UA)
+        ids = [s["Id"] for s in payload["MediaSources"]]
+        self.assertEqual(ids[:2], ["real_en", "real_jp"])
+        self.assertEqual(sorted(ids[2:]), ["p1", "p2"])
+
+        only_ph = {"MediaSources": [ph1, ph2]}
+        self.assertFalse(pi._fix_media_sources(only_ph, TIZEN_UA))
+        self.assertEqual([s["Id"] for s in only_ph["MediaSources"]], ["p1", "p2"])
+
+    def test_tizen_10bit_h264_and_profile_bitdepth_cap(self):
+        hi10 = source("hi10", acodec="aac", lang="eng")
+        hi10["MediaStreams"][0]["BitDepth"] = 10
+        ok8 = source("ok8", acodec="aac", lang="eng")
+        ok8["MediaStreams"][0]["BitDepth"] = 8
+        self.assertEqual(self.fix([hi10, ok8]), ["ok8"])
+
+        caps = pi._profile_caps({
+            "DirectPlayProfiles": [{"Type": "Video", "Container": "mkv",
+                                    "VideoCodec": "h264", "AudioCodec": "aac,eac3"}],
+            "CodecProfiles": [{"Type": "Video", "Codec": "h264",
+                               "Conditions": [{"Condition": "LessThanEqual",
+                                               "Property": "VideoBitDepth", "Value": "8"}]}],
+        })
+        self.assertEqual(caps["max_bitdepth"].get("h264"), 8)
+        self.assertFalse(pi._video_ok(pi._inspect_source(hi10), "tizen", caps))
+
+    def test_pinned_alias_item_id_is_unpinned(self):
+        iid = "a" * 32
+        self.assertFalse(pi._pinned_source_id(f"/jellyfin/u/t/Items/{iid}/PlaybackInfo",
+                                             json.dumps({"MediaSourceId": iid})))
+        self.assertTrue(pi._pinned_source_id(f"/jellyfin/u/t/Items/{iid}/PlaybackInfo",
+                                            json.dumps({"MediaSourceId": "b" * 32})))
+
+    def test_track_defaults_english_audio_dub_subs_off_and_pgs_sub_fallback(self):
+        path = "/jellyfin/u/t/Items/" + "a" * 32 + "/PlaybackInfo"
+        dub_ms = {"Id": "dub", "DefaultAudioStreamIndex": 1, "DefaultSubtitleStreamIndex": 3, "MediaStreams": [
+            {"Type": "Audio", "Index": 1, "Codec": "eac3", "Channels": 6, "Language": "spa", "IsDefault": True},
+            {"Type": "Audio", "Index": 2, "Codec": "eac3", "Channels": 6, "Language": "eng", "IsDefault": False},
+            {"Type": "Subtitle", "Index": 3, "Codec": "subrip", "Language": "eng", "IsTextSubtitleStream": True, "IsDefault": True},
+        ]}
+        payload = {"MediaSources": [dub_ms]}
+        pi._fix_tv_subtitles(payload, path, TIZEN_UA, cls="tizen")
+        self.assertEqual(dub_ms["DefaultAudioStreamIndex"], 2)
+        self.assertTrue(dub_ms["MediaStreams"][1]["IsDefault"])
+        self.assertFalse(dub_ms["MediaStreams"][0]["IsDefault"])
+        self.assertEqual(dub_ms["DefaultSubtitleStreamIndex"], -1)
+
+        pgs_only = {"Id": "p", "DefaultAudioStreamIndex": 1, "DefaultSubtitleStreamIndex": -1, "MediaStreams": [
+            {"Type": "Audio", "Index": 1, "Codec": "aac", "Channels": 2, "Language": "jpn", "IsDefault": True},
+            {"Type": "Subtitle", "Index": 2, "Codec": "pgssub", "Language": "eng", "IsTextSubtitleStream": False, "IsDefault": False},
+        ]}
+        payload2 = {"MediaSources": [pgs_only]}
+        pi._fix_tv_subtitles(payload2, path, TIZEN_UA, cls="tizen")
+        self.assertEqual(pgs_only["DefaultSubtitleStreamIndex"], 2)
+        self.assertTrue(pgs_only["MediaStreams"][1]["IsDefault"])
+
+    def test_verify_unpinned_pick_rejects_wrong_hint_via_probe(self):
+        iid = "b" * 32
+        path = f"/jellyfin/u/t/Items/{iid}/PlaybackInfo"
+        bad = source("a_bad_msid", width=1920, acodec=None, lang=None,
+                     meta={"filename": "Bad.Dual.mkv", "languages": ["English", "Japanese"], "audioTags": ["EAC3"]})
+        bad["ETag"] = "a" * 32
+        bad["MediaStreams"][1]["Codec"] = None
+        good = source("b_good_msid", width=1280, acodec=None, lang=None,
+                      meta={"filename": "Good.Dual.mkv", "languages": ["English", "Japanese"], "audioTags": ["AAC"]})
+        good["ETag"] = "c" * 32
+        good["MediaStreams"][1]["Codec"] = None
+
+        fake_probed = {
+            "a" * 32: {"ETag": "a" * 32, "Container": "mkv", "DefaultAudioStreamIndex": 1,
+                       "aiostreams": {"mediaInfoQuality": "probe"},
+                       "MediaStreams": [
+                           {"Type": "Video", "Index": 0, "Codec": "h264", "Width": 1920, "Height": 1080},
+                           {"Type": "Audio", "Index": 1, "Codec": "aac", "Channels": 2, "Language": "jpn", "IsDefault": True},
+                           {"Type": "Audio", "Index": 2, "Codec": "aac", "Channels": 2, "Language": "por"},
+                       ]},
+            "c" * 32: {"ETag": "c" * 32, "Container": "mkv", "DefaultAudioStreamIndex": 1,
+                       "aiostreams": {"mediaInfoQuality": "probe"},
+                       "MediaStreams": [
+                           {"Type": "Video", "Index": 0, "Codec": "h264", "Width": 1280, "Height": 720},
+                           {"Type": "Audio", "Index": 1, "Codec": "aac", "Channels": 2, "Language": "jpn"},
+                           {"Type": "Audio", "Index": 2, "Codec": "aac", "Channels": 2, "Language": "eng", "IsDefault": True},
+                       ]},
+        }
+
+        orig_probe = pi._upstream_probe_pi
+        orig_budget = pi._probe_budget_take
+        pi._upstream_probe_pi = lambda path, msid, *a, **k: (fake_probed.get(msid), 1.0)
+        pi._probe_budget_take = lambda: True
+        pi._PROBED_TRACKS.clear()
+        pi._PROBE_TRIED.clear()
+        try:
+            payload = {"MediaSources": [bad, good], "MediaSourceCount": 2}
+            pi._fix_media_sources(payload, TIZEN_UA, item_hint=iid)
+            self.assertTrue(pi._verify_unpinned_pick(payload, path, TIZEN_UA, "tok", b"{}", None))
+            pi._trim_unpinned_playbackinfo(payload, path, b"{}")
+            pi._fix_tv_subtitles(payload, path, TIZEN_UA, cls="tizen")
+            self.assertEqual(len(payload["MediaSources"]), 1)
+            out = payload["MediaSources"][0]
+            self.assertEqual(out["ETag"], "c" * 32)
+            self.assertEqual(out["DefaultAudioStreamIndex"], 2)
+            eng_rows = [s for s in out["MediaStreams"] if s.get("Type") == "Audio" and s.get("Language") == "eng"]
+            self.assertEqual(len(eng_rows), 1)
+            self.assertTrue(eng_rows[0]["IsDefault"])
+        finally:
+            pi._upstream_probe_pi = orig_probe
+            pi._probe_budget_take = orig_budget
+            pi._PROBED_TRACKS.clear()
+            pi._PROBE_TRIED.clear()
+
+
+    def test_media_info_store_hydration_decodes_real_zdict_format(self):
+        fname = "[tlacatlc6] Example Show S01E01 (BD 576p x264 Dual AAC) [ABCD1234]"
+        rec = {
+            "container": "matroska,webm", "duration": 1400.0, "size": 417475065, "chapters": True,
+            "bitrate": 2165186,
+            "tracks": [
+                {"index": 0, "type": "video", "codec": "h264", "width": 1024, "height": 576, "default": True},
+                {"index": 1, "type": "audio", "codec": "aac", "language": "eng", "title": "English Audio", "channels": "2.0", "default": True},
+                {"index": 2, "type": "audio", "codec": "aac", "language": "jpn", "title": "Japanese Audio", "channels": "5.1"},
+                {"index": 3, "type": "subtitle", "codec": "hdmv_pgs_subtitle", "language": "eng", "title": "English Signs", "default": True, "forced": True},
+                {"index": 4, "type": "subtitle", "codec": "hdmv_pgs_subtitle", "language": "eng", "title": "English Subtitles"},
+            ],
+        }
+        raw = json.dumps(rec).encode()
+        co = pi.zlib.compressobj(6, pi.zlib.DEFLATED, -15, zdict=pi._mi_zdict())
+        packed = b"\x01" + co.compress(raw) + co.flush()
+
+        stem = pi._mi_stem(fname)
+        saved_idx = pi._MI_INDEX
+        saved_ts = pi._MI_INDEX_TS
+        saved_dis = pi._MI_DISABLE
+        pi._MI_DISABLE = False
+        pi._MI_INDEX = {stem: [("local", 417475065, "nh1:testpack", packed)]}
+        pi._MI_INDEX_TS = pi.time.monotonic()
+        pi._MI_DECODED.clear()
+        pi._PROBED_TRACKS.clear()
+        try:
+            ms = source("unprobed_tlaca", width=1024, acodec=None, lang=None,
+                        meta={"filename": fname, "languages": ["English", "Japanese"], "mediaInfoQuality": "indexer"})
+            ms["ETag"] = "e" * 32
+            ms["MediaStreams"][1]["Codec"] = None
+            self.assertFalse(pi._inspect_source(ms)["en_audio"])  # _inspect_source is pure (no side effects)
+            self.assertTrue(pi._hydrate_ms_inplace(ms))
+            info_after = pi._inspect_source(ms)
+            self.assertTrue(info_after["en_audio"])
+            self.assertTrue(info_after["en_subs"])
+            dflt = pi._default_audio(ms)
+            self.assertEqual(dflt.get("Language"), "eng")
+            self.assertTrue(dflt.get("IsDefault"))
+            self.assertEqual(dflt.get("Channels"), 2)
+            ja_row = [a for a in ms["MediaStreams"] if a.get("Type") == "Audio" and a.get("Language") == "jpn"][0]
+            self.assertEqual(ja_row.get("Channels"), 6)
+            payload = {"MediaSources": [ms]}
+            pi._fix_tv_subtitles(payload, "/Items/" + "f" * 32 + "/PlaybackInfo", TIZEN_UA, cls="tizen")
+            self.assertEqual(ms["DefaultAudioStreamIndex"], dflt["Index"])
+            # Re-hydrating must not clobber track-default flags chosen later.
+            pi._hydrate_ms_inplace(ms)
+            self.assertEqual(ms["DefaultAudioStreamIndex"], dflt["Index"])
+        finally:
+            pi._MI_INDEX = saved_idx
+            pi._MI_INDEX_TS = saved_ts
+            pi._MI_DISABLE = saved_dis
+            pi._MI_DECODED.clear()
+            pi._PROBED_TRACKS.clear()
+
+
+    def test_jpn_dts_default_eng_aac_secondary_still_selected_for_english(self):
+        # Default audio track is Japanese DTS (undecodable on browser/phone/Roku), but track 2 is
+        # English AAC which IS decodable. Ranking + audio-default fix must pick and start English AAC.
+        ms = {
+            "Id": "dual1", "ETag": "a" * 32, "Type": "Default", "Container": "mkv",
+            "Name": "Show.S01E01.DUAL.BluRay.DTS.AAC.mkv", "DefaultAudioStreamIndex": 1,
+            "aiostreams": {"filename": "Show.S01E01.DUAL.BluRay.DTS.AAC.mkv", "releaseGroup": "G1"},
+            "MediaStreams": [
+                {"Type": "Video", "Index": 0, "Codec": "h264", "Width": 1920},
+                {"Type": "Audio", "Index": 1, "Language": "jpn", "Codec": "dts", "Channels": 6, "IsDefault": True},
+                {"Type": "Audio", "Index": 2, "Language": "eng", "Codec": "aac", "Channels": 2, "IsDefault": False},
+                {"Type": "Subtitle", "Index": 3, "Language": "eng", "Codec": "subrip", "IsTextSubtitleStream": True},
+            ],
+        }
+        for ua, cls in (("Mozilla/5.0 Firefox/140.0", "browser"),
+                        ('MediaBrowser Client="Moonfin for iOS"', "phone"),
+                        ("Roku/DVP-16.0", "roku")):
+            pi._PROBED_TRACKS.clear()
+            ids = self.fix([ms], ua=ua)
+            self.assertEqual(ids[0], "dual1")
+            info = pi._inspect_source(ms)
+            self.assertTrue(pi._best_en_track_in_info(info, cls, None))
+            pi._fix_tv_subtitles({"MediaSources": [ms]}, "/Items/" + "1" * 32 + "/PlaybackInfo", ua, cls=cls)
+            dflt = pi._default_audio(ms)
+            self.assertEqual(dflt.get("Language"), "eng")
+            self.assertTrue(dflt.get("IsDefault"))
+            self.assertEqual(dflt.get("Channels"), 2)
+            ja_row = [a for a in ms["MediaStreams"] if a.get("Type") == "Audio" and a.get("Language") == "jpn"][0]
+            self.assertEqual(ja_row.get("Channels"), 6)
+            self.assertEqual(ms["DefaultAudioStreamIndex"], dflt["Index"])
+
+
+    def test_known_japanese_audio_not_scored_as_dual_hint(self):
+        jpn_known = source("dual_named_jpn", meta={"languages": ["Dual Audio"]})
+        en_hint = source("clean_hint", meta={"languages": ["English"]})
+        for st in jpn_known["MediaStreams"]:
+            if st["Type"] == "Audio":
+                st["Language"] = "jpn"
+                st["Codec"] = "aac"
+        pi._PROBED_TRACKS.clear()
+        ids = self.fix([jpn_known, en_hint], ua=TIZEN_UA)
+        self.assertEqual(ids[0], "clean_hint")
+
+
+    def test_unprobed_dual_tag_below_verified_subs_but_probed_dual_wins(self):
+        dual_tag = source("dual_tag", width=1920, lang=None, meta={"languages": ["Dual Audio"]})
+        subbed = source("subbed", width=1080, eng_subs=True)
+        dual_tag["ETag"] = "b" * 32
+        subbed["ETag"] = "a" * 32
+        # bare Dual tag unprobed: verified English-subs source sits above it in static detail order
+        pi._PROBED_TRACKS.clear()
+        ids = self.fix([dual_tag, subbed], ua=TIZEN_UA)
+        self.assertEqual(ids[0], "subbed")
+        # on PlaybackInfo loopback probe confirms dual_tag has eng audio -> promoted to band 4 (top)
+        probed_ms = copy.deepcopy(dual_tag)
+        auds = [st for st in probed_ms["MediaStreams"] if st["Type"] == "Audio"]
+        auds[0]["Language"] = "jpn"
+        auds[0]["Codec"] = "aac"
+        probed_ms["MediaStreams"].append({"Type": "Audio", "Index": 2, "Language": "eng", "Codec": "aac", "Channels": 2, "IsDefault": False})
+        orig_up = pi._upstream_probe_pi
+        try:
+            pi._PROBE_TRIED.clear()
+            with pi._PROBE_BUDGET_LOCK:
+                pi._PROBE_CALLS.clear()
+            pi._upstream_probe_pi = lambda *a, **k: (probed_ms, 1.0)
+            pi._orig_lang = lambda j, hint=None: "ja"
+            payload = {"MediaSources": [dual_tag, subbed]}
+            ch = pi._verify_unpinned_pick(payload, "/Items/" + "2" * 32 + "/PlaybackInfo",
+                                          TIZEN_UA, 'MediaBrowser Token="t"', b'{"EnableDirectPlay":true}', None)
+            self.assertTrue(ch)
+            self.assertEqual(payload["MediaSources"][0]["Id"], "dual_tag")
+        finally:
+            pi._upstream_probe_pi = orig_up
+            pi._PROBED_TRACKS.clear()
+            pi._PROBE_TRIED.clear()
+
+
+    def test_commentary_flag_excluded_and_lossless_english_default_kept(self):
+        ms = source("comm", lang="eng", eng_audio=True, acodec="truehd")
+        # Make first English track flagged commentary without 'commentary' in title, second English TrueHD default
+        auds = [a for a in ms["MediaStreams"] if a["Type"] == "Audio"]
+        auds[0]["Language"] = "eng"
+        auds[0]["IsCommentary"] = True
+        auds[0]["Title"] = "Track 1"
+        auds[1]["Codec"] = "truehd"
+        ms["DefaultAudioStreamIndex"] = auds[1]["Index"]
+        pi._PROBED_TRACKS.clear()
+        pi._fix_tv_subtitles({"MediaSources": [ms]}, "/Items/" + "3" * 32 + "/PlaybackInfo",
+                             "Lavf/62.12.100", cls=None)
+        da = pi._default_audio(ms)
+        self.assertEqual(da.get("Codec"), "truehd")
+        self.assertFalse(da.get("IsCommentary"))
+        # Sole commentary English track must not count as English audio
+        solo = source("solo_comm", lang="eng", acodec="aac")
+        for a in solo["MediaStreams"]:
+            if a["Type"] == "Audio":
+                a["IsCommentary"] = True
+                a["Title"] = ""
+        self.assertFalse(pi._inspect_source(solo)["en_audio"])
+
+
+    def test_duplicate_addon_copies_of_same_release_deduped(self):
+        a = source("copyA", lang="eng", acodec="aac")
+        b = copy.deepcopy(a)
+        a["ETag"] = "1" * 32
+        b["Id"] = "copyB"
+        b["ETag"] = "2" * 32
+        a["Size"] = b["Size"] = 500_000_000
+        a["aiostreams"] = {"filename": "Show.S01E01.DUAL.1080p-WEB.mkv"}
+        b["aiostreams"] = {"filename": "Show.S01E01.DUAL.1080p-WEB.mkv"}
+        c = copy.deepcopy(a)
+        c["Id"] = "copyC"
+        c["ETag"] = "3" * 32
+        c["Size"] = 650_000_000
+        pi._PROBED_TRACKS.clear()
+        ids = self.fix([a, b, c], ua=TIZEN_UA)
+        self.assertEqual(len(ids), 2)
+        self.assertEqual(ids[0], "copyA")
+
+
+    def test_device_profile_caps_isolated_by_client_class(self):
+        auth = 'MediaBrowser Token="sharedtok123", Client="Moonfin"'
+        caps_r = pi._profile_caps({"Name": "Roku", "DirectPlayProfiles": [
+            {"Container": "mkv", "Type": "Video", "VideoCodec": "h264", "AudioCodec": "aac"}]})
+        caps_t = pi._profile_caps({"Name": "TV", "DirectPlayProfiles": [
+            {"Container": "mkv", "Type": "Video", "VideoCodec": "h264,hevc", "AudioCodec": "aac,ac3,eac3"}]})
+        pi._caps_store(auth, caps_r, cls="roku")
+        pi._caps_store(auth, caps_t, cls="tizen")
+        self.assertEqual(pi._caps_get(auth, cls="roku"), caps_r)
+        self.assertEqual(pi._caps_get(auth, cls="tizen"), caps_t)
+        self.assertIsNone(pi._caps_get(auth, cls="browser"))
+
+    def test_codec_probe_swaps_ac3_for_unprobed_aac_on_roku(self):
+        ac3 = source("ac3src", lang="eng", acodec="ac3", width=1920)
+        unk = source("unkaac", lang="eng", acodec=None)
+        for st in unk["MediaStreams"]:
+            if st["Type"] == "Audio":
+                st.pop("Codec", None)
+                st["Language"] = None
+        ac3["Container"] = unk["Container"] = probed_c = "mkv"
+        ac3["ETag"] = "c" * 32
+        unk["ETag"] = "d" * 32
+        caps_r = pi._profile_caps({"Name": "Roku", "DirectPlayProfiles": [
+            {"Container": "mkv", "Type": "Video", "VideoCodec": "h264", "AudioCodec": "aac,mp3,flac,opus"}]})
+        probed = copy.deepcopy(unk)
+        probed["Container"] = "mkv"
+        for st in probed["MediaStreams"]:
+            if st["Type"] == "Audio":
+                st["Codec"] = "aac"
+                st["Language"] = "eng"
+                st["Channels"] = 2
+        orig_up = pi._upstream_probe_pi
+        try:
+            pi._PROBED_TRACKS.clear()
+            pi._PROBE_COOL.clear()
+            pi._PROBE_TRIED.clear()
+            with pi._PROBE_BUDGET_LOCK:
+                pi._PROBE_CALLS.clear()
+            pi._upstream_probe_pi = lambda *a, **k: (probed, 1.0)
+            orig_sp = pi._search_pick
+            pi._search_pick = lambda *a, **k: None
+            j = {"MediaSources": [copy.deepcopy(ac3), copy.deepcopy(unk)]}
+            ch = pi._profile_fix_playbackinfo(j, "/Items/" + "4" * 32 + "/PlaybackInfo",
+                                              ROKU_UA, 'MediaBrowser Token="rtok", Client="Moonfin for Roku"', caps_r,
+                                              primed_item={"Id": "4" * 32, "MediaSources": [ac3, unk]})
+            pi._search_pick = orig_sp
+            self.assertTrue(ch)
+            self.assertEqual(j["MediaSources"][0]["Id"], "unkaac")
+        finally:
+            pi._search_pick = orig_sp
+            pi._upstream_probe_pi = orig_up
+            pi._PROBED_TRACKS.clear()
+
+
+    def test_inconclusive_stub_probe_does_not_demote_english_hint(self):
+        ud = source("unprobed_stub", lang=None, meta={"languages": ["Dual Audio"]})
+        ud["ETag"] = "d" * 32
+        stub = copy.deepcopy(ud)
+        stub["MediaStreams"] = [
+            {"Type": "Video", "Index": 0, "Codec": "h264", "Width": 1920},
+            {"Type": "Audio", "Index": 1, "Language": None, "Codec": None, "IsDefault": True},
+        ]
+        orig_up = pi._upstream_probe_pi
+        try:
+            pi._PROBED_TRACKS.clear()
+            pi._PROBE_TRIED.clear()
+            pi._PROBE_COOL.clear()
+            with pi._PROBE_BUDGET_LOCK:
+                pi._PROBE_CALLS.clear()
+            pi._upstream_probe_pi = lambda *a, **k: (stub, 1.0)
+            pi._orig_lang = lambda j, hint=None: "ja"
+            j = {"MediaSources": [copy.deepcopy(ud)]}
+            pi._verify_unpinned_pick(j, "/Items/" + "5" * 32 + "/PlaybackInfo",
+                                     TIZEN_UA, 'MediaBrowser Token="t"', b'{"EnableDirectPlay":true}', None)
+            self.assertFalse(pi._cache_get(pi._PROBE_TRIED, "d" * 32, pi._PROBE_TRIED_LOCK))
+            self.assertIsNone(pi._cache_get(pi._PROBED_TRACKS, "d" * 32, pi._PROBED_TRACKS_LOCK))
+            # static rank must not drop hint for "probed non-English"
+            r_after = pi._src_rank(ud, "tizen", "ja", False)
+            self.assertIsNotNone(r_after)
+        finally:
+            pi._upstream_probe_pi = orig_up
+            pi._PROBED_TRACKS.clear()
+            pi._PROBE_TRIED.clear()
+            pi._PROBE_COOL.clear()
+
+    def test_probe_budget_limit_stops_probing_gracefully(self):
+        now = pi.time.monotonic()
+        with pi._PROBE_BUDGET_LOCK:
+            saved = list(pi._PROBE_CALLS)
+            pi._PROBE_CALLS[:] = [now] * pi._PROBE_RATE_MAX
+        try:
+            self.assertFalse(pi._probe_budget_take())
+        finally:
+            with pi._PROBE_BUDGET_LOCK:
+                pi._PROBE_CALLS[:] = saved
 
     def test_desktop_resolution_wins_within_same_compliance(self):
         sources = [

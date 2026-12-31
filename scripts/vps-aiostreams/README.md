@@ -1349,3 +1349,43 @@ higher-bitrate tie, meta + name resolution fallback, single vs multi-language
 fallback. Live check: Tamons S01E05 Tizen detail = 26 h264 sources (VARYG top),
 desktop = 4K WEBRip top (comp 3 + 2160p beats comp 4 1080p dual by 2 pts — the
 documented score design, not a tie).
+
+## English-first version selection, stored-track hydration & codec-aware probing (2026-12-31)
+
+Live on `/usr/local/bin/aiostreams-pi-filter.py` (sha256 `883a8e7eb490ea60a11d890943b5e1fdc48eebe182feb27951f0de4f8e3a4020`). Rollback target preserved at `/usr/local/bin/aiostreams-pi-filter.py.bak-20261231-english-first` (exact pre-change `HEAD` build) and `/root/bak-20261231-english-first/`.
+
+Root cause of "Komal's TV opens the Japanese-only version on *Maid Sama*":
+- Most Newznab/indexer streams arrive with `aiostreams.languages` empty or filename-only hints and `MediaStreams` carrying `Codec=None` / `Language=None` placeholder rows. The old ranker scored **resolution first** (or gave bare `Dual` tags priority over real English subtitle tracks) and had no way to know what audio track a release actually carries — so 1080p `VOSTFR`/`SUBFRENCH` rips (`2B1C`, `AMB3R`) outranked the only English-audio copy (`[tlacatlc6]` 576p Dual AAC).
+- AIOStreams `applyStoredMediaInfo` skips `probeBeforePlay` whenever `hasTrackLists` is true — which is true for every release whose indexer supplied `subtitleTracks` (e.g. `ESub` tags). Those releases never gain probed `MediaStreams` from loopback `PlaybackInfo` calls; probes return stub audio rows (`Codec=None, Language=None`) in ~0.6s.
+
+What pi-filter now does (all in `aiostreams-pi-filter.py`):
+1. **Stored-track hydration (tier 1, zero loopback calls)** — reads `media_info` directly from `/opt/aiostreams/data/db.sqlite` (`mode=ro`, 60s index TTL), keyed by release filename stem (`media_info` packed `info` uses byte `0x01` + raw deflate (`zlib`, windowBits `-15`) with AIOStreams' built-in zdict). Hydrates `MediaStreams` (`Index` numbered by position after container-track sort, matching AIOStreams `embeddedStreams`), `DefaultAudioStreamIndex`, `Bitrate`, `Size`, `RunTimeTicks` and `aiostreams.mediaInfoQuality='probe'`, into `_PROBED_TRACKS` (6h TTL). Skips `Placeholder` sources.
+2. **Language-band ladder (`_lang_band_info`)** shared by `_src_rank`, `_fix_media_sources` (detail/PlaybackInfo order + dedupe of identical `(filename, Size)` addon copies) and `PlaybackInfo` selection:
+   - **Band 4**: playable English audio track verified on `MediaStreams` (honors `IsDefault` flags, channel/codec checks, ignores `IsCommentary`/commentary titles).
+   - **Band 3**: unprobed strong English hint only — `DUBBED` or meta English-only (`hint >= 2`).
+   - **Band 2**: verified full English subtitle track on a real `MediaStreams` row (text preferred over PGS).
+   - **Band 1**: remaining fallbacks — unprobed bare `Dual`/`Multi` tags (`sb=4`) first (so they still get probed first), then `ESub` filename hint / original-language audio (`sb=3`). Known non-English audio languages never receive an English hint band.
+   - Tizen 30-text-track cap is only waived for **verified Band-4 English audio** when no in-cap Band-4 source exists — never for hints or subs-only (Dec 18 AVPlay >30-track pixelation).
+3. **Loopback verification on unpinned `PlaybackInfo` (`_verify_unpinned_pick`)** — probes up to 3 hint/unknown candidates (budget-capped at **5 loopback probes / 15s** globally, in-flight dedupe per msid, 3s circuit breaker). Confirmed English audio -> promoted to Band 4; real English-subs -> repointed by `_fix_tv_subtitles` to English audio default + English text sub default (never forced signs-only). Explicit user picks (`MediaSourceId` != item id) are never overridden; `Id` stamped to real `ETag` msid so subsequent `/Videos/.../stream` seeks hit the exact source.
+   - **Inconclusive stub probes** (`mq != 'probe'`, no audio language) get a 90s `_PROBE_COOL` cooldown ONLY — they never set `_PROBE_TRIED` or cache `_PROBED_TRACKS` (previously a stub response wrongly demoted hints for 15 min).
+4. **Per-device codec safety**:
+   - `_profile_caps` cache is scoped by `(token_key, client_class)` and browsers never inherit cached TV/Roku profiles — a shared token can no longer leak Roku caps into a browser's ranking.
+   - `_profile_fix_playbackinfo` falls back to `_probe_codec_playable` (up to 4 candidates, hint then resolution tier then ranked order) and, when no verified-playable candidate exists, prefers a video-playable source with **unknown** audio codec over a source whose audio codec is **known undecodable** on that device (e.g. AC3 on a Roku with no Dolby decoder).
+5. **Rate-limit bucket isolation** — `_loopback_conn(src_ip, timeout_s)` binds internal loopback sockets to dedicated loopback IPs so internal calls never consume client or shared `127.0.0.1` quotas:
+   - `127.0.0.2` for loopback probes (`stremioStream` limit = 10/15s; self-budget 5/15s).
+   - `127.0.0.3` for Search API (`_search_streams`; `streamApi` limit = 5/10s; self-budget 4/10s; non-200/429 raise `_SearchTransient` and are NEVER negative-cached).
+   Real member `PlaybackInfo` traffic keeps its nginx-forwarded client IP (`X-Forwarded-For` is preserved through pi-filter; AIOStreams `trustedIps` defaults to loopback).
+
+Measured results (real AIOStreams 2.39 pools, real loopback probes, Komal Tizen profile/UA, 103 items = Maid Sama S01E12+E13 + 101-title mix of anime episodes, movies, non-English films and brand-new sub-only episodes):
+- Items returning real streams: old **91/103** -> new **96/103** (7 unreleased episodes have no non-placeholder streams at all).
+- **English audio playing by default**: old **11/91 (12.1%)** -> new cold **86/96 (89.6%)** / warm **86/96 (89.6%)** (83.5% of all 103 including no-stream items).
+- **English audio OR English subtitles defaulted**: old **30/91 (33.0%)** -> new cold **93/96 (96.9%)** / warm **94/96 (97.9%)**.
+- Direct-playable on Tizen: **96/96 (100%)** vs old 91/91. Loopback probes needed cold: **31 total across 103 items** (21 items probed; the rest hydrated from `media_info`).
+- Latency (`_filter` end-to-end): warm median **0.01s**; cold median **0.40s** (mean 1.26s; only items needing fresh loopback probing take seconds, max 13.17s outlier).
+- Live HTTP checks through `:3001` and nginx (`Host: aiostreams.mysweetpea.cc`): *Maid Sama* E12 detail order = `[tlacatlc6]` Dual (eng/aac default) > `2B1C` VOSTFR > `AMB3R` SUBFRENCH (3 distinct entries); unpinned Tizen PlaybackInfo returns 1 real source, `eng` `IsDefault` audio, `Id == ETag`, stream `302 -> 206` bytes; manual pinned VOSTFR choice respected; no-dub *Bleach* S17E50 auto-defaults Japanese audio + `eng` subrip subtitles; cross-platform 8-title spot checks: iPhone **8/8** EN default & playable, desktop **8/8**, browser **8/8** codec-playable (5/8 EN audio default), non-AC3 Roku 5/8 codec-playable / 5/8 EN default (known residual below).
+
+Known residual (honest physics limit):
+- Non-AC3 Roku (`roku` class with AC3/EAC3 absent from DeviceProfile) on DD/DTS-heavy episodes (e.g. *Brooklyn Nine-Nine* S01E01/E06, *The Office* S01E06): when all h264 candidates are either DD/DTS/HEVC-only or unprobed stub rows that AIOStreams refuses to ffprobe (`hasTrackLists` true from indexer subtitles), PlaybackInfo can still land on an AC3/EAC3 source. Fixing those last cases needs either an upstream AIOStreams change (don't treat subtitle-only track lists as full `hasTrackLists` in `applyStoredMediaInfo`) or server-side audio transcoding. Left documented rather than risk wrong-codec swaps elsewhere.
+- AIOStreams `userData` was left untouched (`playWait` remains 8, verified byte-identical to pre-session backup).
+
+Tests: `--selftest` green; `scripts/vps-aiostreams/test_ranking_fixtures.py` 37 tests green (Maid Sama regression, `media_info` packed decoding + string channel counts, class-scoped caps, codec-probe swap, inconclusive-stub probe non-demotion, cap waivers, probe budget/inflight, alias pinning); `check_sidecars.py` OK; 5 OpenCodeReview passes on final hunks clean. Re-run fixture suite against `/usr/local/bin` by copying both files into a temp dir (`PYTHONPATH=/usr/local/bin python3 -m unittest test_ranking_fixtures.py`).
