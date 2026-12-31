@@ -3456,7 +3456,6 @@
         992
       ],
       "typeVersion": 4.2,
-      "method": null,
       "parameters": {
         "url": "https://dashboard.mysweetpea.cc/api/bot/temp-password",
         "options": {
