@@ -26,7 +26,7 @@ spec:
         fsGroup: 65532
       containers:
         - name: mas
-          image: ghcr.io/element-hq/matrix-authentication-service@sha256:52c18ffcc940220a3b6aa5985b7e09d24ac27f5ed10a4d660c312e48f73ff105 # v1.24.0
+          image: ghcr.io/element-hq/matrix-authentication-service@sha256:35d46757d2f2848c648c497ad0ad1a3bbb34e21034d6fd49a8e75046e63c6255 # v1.31.1
           imagePullPolicy: IfNotPresent
           args: ["server"]
           ports:
