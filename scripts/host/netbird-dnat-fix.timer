@@ -1,0 +1,11 @@
+[Unit]
+Description=Keep Netbird DNAT ACCEPT rules above NetBird DROP rules (NetBird rebuilds chains)
+
+[Timer]
+OnBootSec=10s
+OnUnitActiveSec=15s
+AccuracySec=2s
+Unit=netbird-dnat-fix.service
+
+[Install]
+WantedBy=timers.target

@@ -125,8 +125,9 @@ sudo netbird up --setup-key <SETUP-KEY from app.netbird.io>
 
 ```bash
 sudo install -m755 scripts/host/netbird-dnat-fix.sh /usr/local/sbin/
-sudo install -m644 scripts/host/netbird-dnat-fix.service /etc/systemd/system/
-sudo systemctl daemon-reload && sudo systemctl enable --now netbird-dnat-fix
+sudo install -m644 scripts/host/netbird-dnat-fix.service scripts/host/netbird-dnat-fix.timer /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl enable --now netbird-dnat-fix.timer
+# repeat on worker-a and worker-b (install `iptables` apt package on workers first so iptables-legacy exists)
 sudo install -m755 scripts/host/netbird-forward-setup.sh /usr/local/bin/
 sudo /usr/local/bin/netbird-forward-setup.sh
 sudo install -m755 scripts/host/guard-lb-ips.sh /root/       # cron: */10 * * * *

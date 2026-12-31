@@ -1,11 +1,8 @@
 [Unit]
-Description=Insert Netbird DNAT ACCEPT rule (kube-proxy mark conflict fix)
-After=netbird.service
+Description=Insert Netbird DNAT ACCEPT rules (kube-proxy mark conflict fix)
+After=netbird.service network-online.target
 Wants=netbird.service
 
 [Service]
 Type=oneshot
 ExecStart=/usr/local/sbin/netbird-dnat-fix.sh
-
-[Install]
-WantedBy=multi-user.target
