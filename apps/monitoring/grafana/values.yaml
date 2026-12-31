@@ -219,7 +219,7 @@ service:
   loadBalancerIP: 192.168.20.226
   port: 3000
 image:
-  tag: 13.2.1
+  tag: 13.4.1
   repository: grafana/grafana
 deploymentStrategy:
   type: RollingUpdate
