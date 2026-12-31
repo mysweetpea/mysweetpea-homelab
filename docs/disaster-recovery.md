@@ -175,18 +175,18 @@ helm repo add longhorn https://charts.longhorn.io
 helm repo update
 
 helm install cert-manager jetstack/cert-manager -n cert-manager --create-namespace \
-  --version v1.20.2 --set crds.enabled=true
+  --version v1.22.0 --set crds.enabled=true
 helm install longhorn longhorn/longhorn -n longhorn-system --create-namespace \
-  --version 1.12.1
+  --version 1.13.1
 ```
 
 ### 5.2 sealed-secrets controller + key
 
 The controller runs as a plain Deployment (no helm release), image
-`docker.io/bitnami/sealed-secrets-controller:0.38.4`:
+`docker.io/bitnami/sealed-secrets-controller:0.41.2`:
 
 ```bash
-kubectl apply -f https://github.com/bitnami-labs/sealed-secrets/releases/download/v0.38.4/controller.yaml
+kubectl apply -f https://github.com/bitnami-labs/sealed-secrets/releases/download/v0.41.2/controller.yaml
 ```
 
 Restore the keys from restic (any stage snapshot), then restart the controller:
@@ -206,13 +206,13 @@ kubectl -n kube-system rollout restart deploy/sealed-secrets-controller
 
 ```bash
 helm install argocd argo/argo-cd -n argocd --create-namespace \
-  --version 10.4.1 -f apps/infra/argocd/values.yaml
+  --version 10.21.2 -f apps/infra/argocd/values.yaml
 kubectl apply -f bootstrap/root-application.yaml
 ```
 
 `apps/infra/argocd/values.yaml` carries the Argocd custom health checks and resource
 limits (never `helm upgrade` without it). argocd-image-updater is an ArgoCD app
-(chart 1.2.2), not a manual install.
+(chart 1.5.4), not a manual install.
 
 ### 5.4 Traefik + DNS + issuers + Longhorn config
 
@@ -421,10 +421,10 @@ Helm releases on the cluster (`helm list -A`):
 
 | Release | Namespace | Chart | App |
 |---|---|---|---|
-| argocd | argocd | argo-cd 10.4.1 | v3.5.2 |
-| argocd-image-updater | argocd | argocd-image-updater 1.2.2 | 1.2.1 |
-| cert-manager | cert-manager | cert-manager v1.20.2 | v1.20.2 |
-| longhorn | longhorn-system | longhorn 1.12.1 | v1.12.1 |
+| argocd | argocd | argo-cd 10.21.2 | v3.6.7 |
+| argocd-image-updater | argocd | argocd-image-updater 1.5.4 | 1.5.1 |
+| cert-manager | cert-manager | cert-manager v1.22.0 | v1.22.0 |
+| longhorn | longhorn-system | longhorn 1.13.1 | v1.13.1 |
 | traefik / traefik-crd | kube-system | k3s bundled 40.1.8 | v3.7.1 |
 
 Everything else is an ArgoCD application (52 of them under the root app) — including

@@ -179,10 +179,10 @@ gen_placeholder_secret() { # $1=ns $2=name  stdin: keys (one per line)
 # Format: name|release|namespace|chart|repo-name|repo-url|version|values-file
 # Keep versions in step with what the live cluster runs.
 HELM_COMPONENTS="
-argocd|argocd|argocd|argo-cd|argo|https://argoproj.github.io/argo-helm|10.4.1|apps/infra/argocd/values.yaml
-argocd-image-updater|argocd-image-updater|argocd|argocd-image-updater|argo|https://argoproj.github.io/argo-helm|1.2.2|
-cert-manager|cert-manager|cert-manager|cert-manager|jetstack|https://charts.jetstack.io|v1.20.2|
-longhorn|longhorn|longhorn-system|longhorn|longhorn|https://charts.longhorn.io|1.12.1|
+argocd|argocd|argocd|argo-cd|argo|https://argoproj.github.io/argo-helm|10.21.2|apps/infra/argocd/values.yaml
+argocd-image-updater|argocd-image-updater|argocd|argocd-image-updater|argo|https://argoproj.github.io/argo-helm|1.5.4|
+cert-manager|cert-manager|cert-manager|cert-manager|jetstack|https://charts.jetstack.io|v1.22.0|
+longhorn|longhorn|longhorn-system|longhorn|longhorn|https://charts.longhorn.io|1.13.1|
 "
 
 # Echo the helm spec line for a component name, or nothing.

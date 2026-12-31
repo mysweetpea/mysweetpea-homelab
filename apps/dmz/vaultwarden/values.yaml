@@ -22,7 +22,7 @@ additionalVolumeMounts:
   readOnly: true
 initContainers:
 - name: patch-web-vault
-  image: vaultwarden/server:1.37.5
+  image: vaultwarden/server:1.38.0
   command:
   - /bin/sh
   - -c

@@ -73,7 +73,7 @@ if [ -n "$METALLB_RANGE" ]; then
     log "MetalLB already present"
   else
     log "installing MetalLB (pool $METALLB_RANGE)..."
-    kubectl apply -f https://raw.githubusercontent.com/metallb/metallb/v0.14.9/config/manifests/metallb-native.yaml || die "metallb apply failed"
+    kubectl apply -f https://raw.githubusercontent.com/metallb/metallb/v0.16.2/config/manifests/metallb-native.yaml || die "metallb apply failed"
     for _ in $(seq 1 24); do
       kubectl -n metallb-system wait --for=condition=Available deploy/controller --timeout=5s >/dev/null 2>&1 && break
       sleep 5
