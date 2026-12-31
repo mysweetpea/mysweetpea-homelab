@@ -254,7 +254,7 @@ controllers:
       main:
         image:
           repository: manticoresearch/manticore
-          tag: "10.1.0"
+          tag: "32.1.3"
           pullPolicy: IfNotPresent
         resources:
           requests:
