@@ -121,6 +121,8 @@ blueprints:
 
 postgresql:
   enabled: true
+  image:
+    tag: "17.12-bookworm"
   auth:
     username: authentik
     database: authentik
