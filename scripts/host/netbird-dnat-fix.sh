@@ -9,7 +9,8 @@
 # NetBird rebuilds mangle chains on route/connect updates — timer re-applies every 15s.
 set -u
 
-exec 9>/run/netbird-dnat-fix.lock 2>/dev/null || exit 0
+LOCK="${MSP_DNAT_LOCK:-/run/netbird-dnat-fix.lock}"
+exec 9>"$LOCK" 2>/dev/null || exit 0
 command -v flock >/dev/null 2>&1 && { flock -n 9 || exit 0; }
 
 if command -v iptables-legacy >/dev/null 2>&1 && \
@@ -29,15 +30,18 @@ while $IPT -C FORWARD $SPEC 2>/dev/null; do
   $IPT -D FORWARD $SPEC 2>/dev/null || break
 done
 
-mangle_lines=$($IPT -t mangle -S FORWARD 2>/dev/null)
-mangle_drop_idx=$(printf '%s\n' "$mangle_lines" | grep -n -- '-A FORWARD -i wt0 .*ctstate DNAT .* -j DROP' | head -1 | cut -d: -f1 || true)
-if [ -n "$mangle_drop_idx" ]; then
-  while $IPT -t mangle -C FORWARD $SPEC 2>/dev/null; do
-    $IPT -t mangle -D FORWARD $SPEC 2>/dev/null || break
-  done
-  # line 1 is '-P FORWARD' header -> insert position is line number - 1 (immediately above DROP)
-  pos=$((mangle_drop_idx - 1))
-  if [ "$pos" -ge 1 ]; then
-    $IPT -t mangle -I FORWARD "$pos" $SPEC
-  fi
+# Delete our rule FIRST, then count current DROP position so reruns are a true fixed point.
+while $IPT -t mangle -C FORWARD $SPEC 2>/dev/null; do
+  $IPT -t mangle -D FORWARD $SPEC 2>/dev/null || break
+done
+
+pos=$($IPT -t mangle -S FORWARD 2>/dev/null | awk '
+  /^-A FORWARD / { n++ }
+  /-A FORWARD -i wt0 .*ctstate DNAT .* -j DROP/ { print n; exit }
+')
+case "${pos:-}" in
+  ''|*[!0-9]*) exit 0 ;;
+esac
+if [ "$pos" -ge 1 ]; then
+  $IPT -t mangle -I FORWARD "$pos" $SPEC
 fi
