@@ -14,12 +14,13 @@
     },
     {
       "parameters": {
-        "message": "={{ (($json.workflow || {}).name || 'Workflow') + ' failed at ' + (($json.execution || {}).lastNodeExecuted || '?') + ': ' + (($json.execution || {}).error ? $json.execution.error.message : '') + '\\n' + (($json.execution || {}).url || '')) }}",
+        "message": "={{ $json.gotify_message }}",
         "additionalFields": {
           "priority": 8,
           "title": "Workflow Error"
         },
-        "options": {}
+        "options": {},
+        "title": "Workflow Error"
       },
       "type": "n8n-nodes-base.gotify",
       "typeVersion": 1,
@@ -38,7 +39,7 @@
     },
     {
       "parameters": {
-        "jsCode": "const error = $input.first().json;\nconst msg = (error.execution && error.execution.error && error.execution.error.message) || '';\nif (msg.includes('firstEvent')) { return []; }\nreturn [{ json: error }];"
+        "jsCode": "const error = $input.first().json || {};\nconst ex = error.execution || {};\nconst msg = (ex.error && ex.error.message) || '';\nif (msg.indexOf('firstEvent') !== -1) { return []; }\nconst wf = (error.workflow && error.workflow.name) || 'Workflow';\nconst node = ex.lastNodeExecuted || '?';\nconst detail = msg || 'unknown error';\nconst url = ex.url || '';\nconst gotify_message = wf + ' failed at ' + node + ': ' + detail + (url ? '\\n' + url : '');\nreturn [{ json: { gotify_message } }];"
       },
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
