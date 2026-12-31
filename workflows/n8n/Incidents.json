@@ -107,7 +107,8 @@
   "settings": {
     "executionOrder": "v1",
     "binaryMode": "separate",
-    "availableInMCP": false
+    "availableInMCP": false,
+    "errorWorkflow": "YmNLHxwFisdS4lqA"
   },
   "versionId": "63cfd1e1-3df0-409c-8c93-51d1e9af9b34",
   "meta": {

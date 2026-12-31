@@ -126,7 +126,8 @@
           "name": "Gotify"
         }
       },
-      "typeVersion": 1
+      "typeVersion": 1,
+      "onError": "continueRegularOutput"
     },
     {
       "id": "b958de95-9eff-4dc1-8047-02afa863f3ab-success",
@@ -709,7 +710,7 @@
     "binaryMode": "separate",
     "availableInMCP": false,
     "timeSavedMode": "fixed",
-    "errorWorkflow": "gLkoZII7mE0R3CBY",
+    "errorWorkflow": "YmNLHxwFisdS4lqA",
     "callerPolicy": "workflowsFromSameOwner"
   },
   "versionId": "0c25b2be-5020-4f46-a38e-a953ef9aa9ee",

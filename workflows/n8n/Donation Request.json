@@ -126,7 +126,8 @@
           "id": "rEX2d2uzpCBEdrn4",
           "name": "Gotify"
         }
-      }
+      },
+      "onError": "continueRegularOutput"
     },
     {
       "id": "59af6f78-191d-41b6-b3ba-93993fdd0f9d",
@@ -417,7 +418,7 @@
     "binaryMode": "separate",
     "availableInMCP": false,
     "timeSavedMode": "fixed",
-    "errorWorkflow": "gLkoZII7mE0R3CBY",
+    "errorWorkflow": "YmNLHxwFisdS4lqA",
     "callerPolicy": "workflowsFromSameOwner"
   },
   "versionId": "c4b3d974-174e-4ea6-8160-74ea5bf67d7c",

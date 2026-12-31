@@ -76,7 +76,7 @@
         192
       ],
       "parameters": {
-        "jsCode": "const st = (($('Execute a SQL query').first().json || {}).status);\nconst un = String((($('Extract Code').first().json || {}).username) || '').trim();\nconst r = ($input.first().json || {});\n\nlet taken = null;\nif (un && Array.isArray(r.results)) {\n  taken = r.results.some((u) => String(u.username || '').toLowerCase() === un.toLowerCase());\n}\n\nconst out = {\n  ok: st === 'valid',\n  msg: st === 'invalid' ? 'That invite code is not in the garden. Double-check it, or email support@mysweetpea.cc.' :\n       st === 'used' ? 'This invite has already been redeemed \\u2014 each one opens the gate only once.' : undefined\n};\nif (taken !== null) out.username_taken = taken;\nreturn [{ json: out }];"
+        "jsCode": "const st = (($('Execute a SQL query').first().json || {}).status);\nconst un = String((($('Extract Code').first().json || {}).username) || '').trim();\nconst r = ($input.first().json || {});\n\nlet taken = null;\nif (st === 'valid' && un && /^[a-zA-Z0-9][a-zA-Z0-9_]{2,29}$/.test(un) && Array.isArray(r.results)) {\n  taken = r.results.some((u) => String(u.username || '').toLowerCase() === un.toLowerCase());\n}\n\nconst out = {\n  ok: st === 'valid',\n  msg: st === 'invalid' ? 'That invite code is not in the garden. Double-check it, or email support@mysweetpea.cc.' :\n       st === 'used' ? 'This invite has already been redeemed \\u2014 each one opens the gate only once.' : undefined\n};\nif (taken !== null) out.username_taken = taken;\nreturn [{ json: out }];"
       }
     },
     {
@@ -118,6 +118,39 @@
         }
       },
       "onError": "continueRegularOutput"
+    },
+    {
+      "id": "fc8e4dd7-ea01-4cd5-aeff-03169c11fa4c",
+      "name": "Code Valid Gate?",
+      "type": "n8n-nodes-base.if",
+      "position": [
+        420,
+        300
+      ],
+      "parameters": {
+        "options": {},
+        "conditions": {
+          "options": {
+            "version": 1,
+            "leftValue": "",
+            "caseSensitive": true,
+            "typeValidation": "strict"
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "c-code-valid-gate",
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              },
+              "leftValue": "={{ $json.status === 'valid' }}",
+              "rightValue": true
+            }
+          ]
+        }
+      },
+      "typeVersion": 2
     }
   ],
   "pinData": {},
@@ -148,7 +181,7 @@
       "main": [
         [
           {
-            "node": "Check Username",
+            "node": "Code Valid Gate?",
             "type": "main",
             "index": 0
           }
@@ -176,13 +209,32 @@
           }
         ]
       ]
+    },
+    "Code Valid Gate?": {
+      "main": [
+        [
+          {
+            "node": "Check Username",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Code in JavaScript",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
     }
   },
   "active": true,
   "settings": {
     "executionOrder": "v1",
     "binaryMode": "separate",
-    "availableInMCP": false
+    "availableInMCP": false,
+    "errorWorkflow": "YmNLHxwFisdS4lqA"
   },
   "versionId": "437dae51-716c-461c-9151-95d1ed2be1f5",
   "meta": {

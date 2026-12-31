@@ -540,7 +540,7 @@
         1072
       ],
       "parameters": {
-        "query": "SELECT id, authentik_user_id, username, name, email, true as found FROM donors WHERE username ILIKE $1 OR email ILIKE $1 UNION ALL SELECT NULL, NULL, NULL, NULL, NULL, false WHERE NOT EXISTS (SELECT 1 FROM donors WHERE username ILIKE $1 OR email ILIKE $1)",
+        "query": "SELECT id, authentik_user_id, username, name, email, true as found FROM donors WHERE (username ILIKE $1 OR email ILIKE $1) AND authentik_user_id IS NOT NULL ORDER BY CASE WHEN username ILIKE $1 THEN 0 ELSE 1 END, id DESC LIMIT 1",
         "options": {
           "queryReplacement": "={{ [ String($json.args[0] || '') ] }}"
         },
@@ -609,10 +609,10 @@
         992
       ],
       "parameters": {
-        "url": "=http://authentik-server.dmz.svc.cluster.local/api/v3/core/users/{{ $json.authentik_user_id }}/set_password/",
+        "url": "=http://authentik-server.dmz.svc.cluster.local/api/v3/core/users/{{ $('Find Resend').first().json.authentik_user_id }}/set_password/",
         "method": "POST",
         "options": {},
-        "jsonBody": "={\"password\": \"{{ $json.temp_password }}\"}",
+        "jsonBody": "={{ JSON.stringify({ password: $('Generate Password').first().json.temp_password }) }}",
         "sendBody": true,
         "sendHeaders": true,
         "specifyBody": "json",
@@ -633,7 +633,8 @@
           "name": "Authentik API"
         }
       },
-      "typeVersion": 4.1
+      "typeVersion": 4.1,
+      "onError": "continueErrorOutput"
     },
     {
       "id": "65de0f3f-6bcd-4718-bf1e-9e6acfb83860",
@@ -645,11 +646,11 @@
       ],
       "webhookId": "em-em-resen",
       "parameters": {
-        "html": "=      <!-- Preheader: hidden preview text shown in the inbox list -->\n  <div style=\"display:none;font-size:1px;line-height:1px;max-height:0;max-width:0;opacity:0;overflow:hidden;mso-hide:all;\">\n    Your MySweetPea credentials were reset — here are your new login details.&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;\n  </div>\n  <table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\" bgcolor=\"#08120F\" style=\"width:100%;background-color:#08120F;\">\n    <tr>\n      <td align=\"center\" style=\"padding:40px 20px;\">\n        <table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\" style=\"width:100%;max-width:560px;background-color:#121320;border:1px solid #24273A;border-radius:16px;\">\n          <!-- Header -->\n          <tr>\n            <td align=\"center\" bgcolor=\"#121320\" style=\"background-color:#121320;background:linear-gradient(135deg,#121320,#08120F);padding:40px 32px 24px;border-bottom:1px solid #16282B;\">\n              <div style=\"font-size:28px;font-weight:700;color:#45D6C8;letter-spacing:-0.5px;\">MySweetPea</div>\n              <div style=\"font-size:13px;color:#A9AFC9;margin-top:4px;\">Self-hosted with care</div>\n            </td>\n          </tr>\n          <!-- Body -->\n          <tr>\n            <td style=\"padding:32px;\">\n              <h1 style=\"margin:0 0 16px;font-size:20px;font-weight:600;color:#EEF0FB;\">Your password was reset</h1><p style=\"margin:0 0 24px;font-size:15px;line-height:1.7;color:#A9AFC9;\">Hi {{ $json.name }},</p><p style=\"margin:0 0 24px;font-size:15px;line-height:1.7;color:#A9AFC9;\">I reset your sign-in password, so the old one will not work anymore. Here is the new one.</p><table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\" bgcolor=\"#08120F\" style=\"background-color:#08120F;border:1px solid #24273A;border-radius:10px;margin-bottom:24px;\">\n      <tr>\n        <td style=\"padding:20px 24px;\">\n          <table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\">\n            <tr><td style=\"font-size:13px;color:#9BA1C7;padding-bottom:12px;border-bottom:1px solid #16282B;\">SIGN IN</td></tr>\n            <tr><td style=\"padding:12px 0;font-size:15px;color:#EEF0FB;\"><a href=\"https://dashboard.mysweetpea.cc\" style=\"color:#45D6C8;text-decoration:none;font-weight:600;\">https://dashboard.mysweetpea.cc</a></td></tr>\n            <tr><td style=\"font-size:13px;color:#9BA1C7;padding-top:0px;padding-bottom:4px;\">USERNAME</td></tr><tr><td style=\"padding:4px 0;font-size:15px;color:#EEF0FB;font-family:Consolas,'Courier New',monospace;\">{{ $json.username }}</td></tr><tr><td style=\"font-size:13px;color:#9BA1C7;padding-top:8px;padding-bottom:4px;\">NEW TEMPORARY PASSWORD</td></tr><tr><td style=\"padding:4px 0;font-size:15px;color:#5ED39E;font-family:Consolas,'Courier New',monospace;font-weight:600;\">{{ $('Generate Password').item.json.temp_password }}</td></tr>\n          </table>\n        </td>\n      </tr>\n    </table><table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\">\n      <tr>\n        <td align=\"center\" style=\"padding:8px 0 24px;\">\n          <!--[if mso]>\n          <v:roundrect xmlns:v=\"urn:schemas-microsoft-com:vml\" xmlns:w=\"urn:schemas-microsoft-com:office:word\" href=\"https://dashboard.mysweetpea.cc\" style=\"height:48px;v-text-anchor:middle;width:240px;\" arcsize=\"12%\" stroke=\"f\" fillcolor=\"#45D6C8\">\n            <w:anchorlock/>\n            <center style=\"color:#08120F;font-family:Arial,Helvetica,sans-serif;font-size:15px;font-weight:600;\">Sign in</center>\n          </v:roundrect>\n          <![endif]-->\n          <!--[if !mso]><!-->\n          <a href=\"https://dashboard.mysweetpea.cc\" style=\"display:inline-block;padding:14px 40px;background-color:#45D6C8;color:#08120F;font-size:15px;font-weight:600;text-decoration:none;border-radius:10px;\">Sign in</a>\n          <!--<![endif]-->\n        </td>\n      </tr>\n    </table><table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\" bgcolor=\"#1C1416\" style=\"background-color:#1C1416;border:1px solid #3A1E20;border-radius:8px;margin-bottom:24px;\">\n      <tr><td style=\"padding:14px 18px;font-size:13px;color:#E85E5E;line-height:1.6;\">Set your own once you are in: open Account, then Change password.</td></tr>\n    </table><p style=\"margin:0;font-size:15px;line-height:1.7;color:#A9AFC9;\">If you did not ask for this, reply straight away and I will lock the account down.<br>— Sweet Pea</p>\n            </td>\n          </tr>\n          <!-- Footer -->\n          <tr>\n            <td style=\"padding:24px 32px;border-top:1px solid #16282B;text-align:center;\">\n              <p style=\"margin:0;font-size:12px;color:#9BA1C7;line-height:18px;\">© 2026 MySweetPea. Self-hosted with care.</p>\n              \n            </td>\n          </tr>\n        </table>\n        <p style=\"margin:16px 0 0;font-family:Arial,Helvetica,sans-serif;font-size:12px;line-height:18px;color:#9BA1C7;text-align:center;\">Made at home, kept for the people who use it.</p>\n      </td>\n    </tr>\n  </table>",
-        "text": "=Your MySweetPea password was reset.\n\nHi {{ $json.name }},\n\nI reset your sign-in password, so the old one will not work anymore. Here is the new one.\n\nSign in: https://dashboard.mysweetpea.cc\nUsername: {{ $json.username }}\nNew temporary password: {{ $('Generate Password').item.json.temp_password }}\n\nSet your own once you are in: open Account, then Change password.\n\nIf you did not ask for this, reply straight away and I will lock the account down.\n\n— Sweet Pea\nMySweetPea · https://mysweetpea.cc",
+        "html": "=      <!-- Preheader: hidden preview text shown in the inbox list -->\n  <div style=\"display:none;font-size:1px;line-height:1px;max-height:0;max-width:0;opacity:0;overflow:hidden;mso-hide:all;\">\n    Your MySweetPea credentials were reset — here are your new login details.&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;\n  </div>\n  <table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\" bgcolor=\"#08120F\" style=\"width:100%;background-color:#08120F;\">\n    <tr>\n      <td align=\"center\" style=\"padding:40px 20px;\">\n        <table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\" style=\"width:100%;max-width:560px;background-color:#121320;border:1px solid #24273A;border-radius:16px;\">\n          <!-- Header -->\n          <tr>\n            <td align=\"center\" bgcolor=\"#121320\" style=\"background-color:#121320;background:linear-gradient(135deg,#121320,#08120F);padding:40px 32px 24px;border-bottom:1px solid #16282B;\">\n              <div style=\"font-size:28px;font-weight:700;color:#45D6C8;letter-spacing:-0.5px;\">MySweetPea</div>\n              <div style=\"font-size:13px;color:#A9AFC9;margin-top:4px;\">Self-hosted with care</div>\n            </td>\n          </tr>\n          <!-- Body -->\n          <tr>\n            <td style=\"padding:32px;\">\n              <h1 style=\"margin:0 0 16px;font-size:20px;font-weight:600;color:#EEF0FB;\">Your password was reset</h1><p style=\"margin:0 0 24px;font-size:15px;line-height:1.7;color:#A9AFC9;\">Hi {{ $('Find Resend').first().json.name }},</p><p style=\"margin:0 0 24px;font-size:15px;line-height:1.7;color:#A9AFC9;\">I reset your sign-in password, so the old one will not work anymore. Here is the new one.</p><table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\" bgcolor=\"#08120F\" style=\"background-color:#08120F;border:1px solid #24273A;border-radius:10px;margin-bottom:24px;\">\n      <tr>\n        <td style=\"padding:20px 24px;\">\n          <table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\">\n            <tr><td style=\"font-size:13px;color:#9BA1C7;padding-bottom:12px;border-bottom:1px solid #16282B;\">SIGN IN</td></tr>\n            <tr><td style=\"padding:12px 0;font-size:15px;color:#EEF0FB;\"><a href=\"https://dashboard.mysweetpea.cc\" style=\"color:#45D6C8;text-decoration:none;font-weight:600;\">https://dashboard.mysweetpea.cc</a></td></tr>\n            <tr><td style=\"font-size:13px;color:#9BA1C7;padding-top:0px;padding-bottom:4px;\">USERNAME</td></tr><tr><td style=\"padding:4px 0;font-size:15px;color:#EEF0FB;font-family:Consolas,'Courier New',monospace;\">{{ $('Find Resend').first().json.username }}</td></tr><tr><td style=\"font-size:13px;color:#9BA1C7;padding-top:8px;padding-bottom:4px;\">NEW TEMPORARY PASSWORD</td></tr><tr><td style=\"padding:4px 0;font-size:15px;color:#5ED39E;font-family:Consolas,'Courier New',monospace;font-weight:600;\">{{ $('Generate Password').item.json.temp_password }}</td></tr>\n          </table>\n        </td>\n      </tr>\n    </table><table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\">\n      <tr>\n        <td align=\"center\" style=\"padding:8px 0 24px;\">\n          <!--[if mso]>\n          <v:roundrect xmlns:v=\"urn:schemas-microsoft-com:vml\" xmlns:w=\"urn:schemas-microsoft-com:office:word\" href=\"https://dashboard.mysweetpea.cc\" style=\"height:48px;v-text-anchor:middle;width:240px;\" arcsize=\"12%\" stroke=\"f\" fillcolor=\"#45D6C8\">\n            <w:anchorlock/>\n            <center style=\"color:#08120F;font-family:Arial,Helvetica,sans-serif;font-size:15px;font-weight:600;\">Sign in</center>\n          </v:roundrect>\n          <![endif]-->\n          <!--[if !mso]><!-->\n          <a href=\"https://dashboard.mysweetpea.cc\" style=\"display:inline-block;padding:14px 40px;background-color:#45D6C8;color:#08120F;font-size:15px;font-weight:600;text-decoration:none;border-radius:10px;\">Sign in</a>\n          <!--<![endif]-->\n        </td>\n      </tr>\n    </table><table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\" bgcolor=\"#1C1416\" style=\"background-color:#1C1416;border:1px solid #3A1E20;border-radius:8px;margin-bottom:24px;\">\n      <tr><td style=\"padding:14px 18px;font-size:13px;color:#E85E5E;line-height:1.6;\">Set your own once you are in: open Account, then Change password.</td></tr>\n    </table><p style=\"margin:0;font-size:15px;line-height:1.7;color:#A9AFC9;\">If you did not ask for this, reply straight away and I will lock the account down.<br>— Sweet Pea</p>\n            </td>\n          </tr>\n          <!-- Footer -->\n          <tr>\n            <td style=\"padding:24px 32px;border-top:1px solid #16282B;text-align:center;\">\n              <p style=\"margin:0;font-size:12px;color:#9BA1C7;line-height:18px;\">© 2026 MySweetPea. Self-hosted with care.</p>\n              \n            </td>\n          </tr>\n        </table>\n        <p style=\"margin:16px 0 0;font-family:Arial,Helvetica,sans-serif;font-size:12px;line-height:18px;color:#9BA1C7;text-align:center;\">Made at home, kept for the people who use it.</p>\n      </td>\n    </tr>\n  </table>",
+        "text": "=Your MySweetPea password was reset.\n\nHi {{ $('Find Resend').first().json.name }},\n\nI reset your sign-in password, so the old one will not work anymore. Here is the new one.\n\nSign in: https://dashboard.mysweetpea.cc\nUsername: {{ $('Find Resend').first().json.username }}\nNew temporary password: {{ $('Generate Password').item.json.temp_password }}\n\nSet your own once you are in: open Account, then Change password.\n\nIf you did not ask for this, reply straight away and I will lock the account down.\n\n— Sweet Pea\nMySweetPea · https://mysweetpea.cc",
         "options": {},
         "subject": "Your MySweetPea password was reset",
-        "toEmail": "={{ $json.email }}",
+        "toEmail": "={{ $('Find Resend').first().json.email }}",
         "fromEmail": "MySweetPea <support@mysweetpea.cc>",
         "emailFormat": "both"
       },
@@ -659,7 +660,8 @@
           "name": "Resend"
         }
       },
-      "typeVersion": 2
+      "typeVersion": 2,
+      "onError": "continueErrorOutput"
     },
     {
       "id": "f8f328a8-1545-4d66-8811-fb59c5612223",
@@ -671,7 +673,7 @@
       ],
       "webhookId": "tg-tg-resen",
       "parameters": {
-        "text": "={{ \"📧 CREDENTIALS RESET══════════════════════════\\n\\n👤 Recipient: \" + ($(\"Find Resend\").item.json.name || '').replace(/[<>&]/g, '') + \" (@\" + ($(\"Find Resend\").item.json.username || '').replace(/[<>&]/g, '') + \")\\n📨 Email:     \" + ($(\"Find Resend\").item.json.email || '').replace(/[<>&]/g, '') + \"\\n🔑 Temp Pass: \" + ($(\"Generate Password\").item.json.temp_password || '').replace(/[<>&]/g, '') + \"\\n\\n_User has been notified._\" }}",
+        "text": "={{ \"📧 <b>Credentials reset</b>\\n────────────────\\n\\n👤 Recipient: \" + ($(\"Find Resend\").item.json.name || '').replace(/[<>&]/g, '') + \" (@\" + ($(\"Find Resend\").item.json.username || '').replace(/[<>&]/g, '') + \")\\n📨 Email:     \" + ($(\"Find Resend\").item.json.email || '').replace(/[<>&]/g, '') + \"\\n🔑 Temp Pass: \" + ($(\"Generate Password\").item.json.temp_password || '').replace(/[<>&]/g, '') + \"\\n\\n<i>User has been notified.</i>\" }}",
         "chatId": "={{ $('Parse Command').item.json.chatId }}",
         "additionalFields": {
           "parse_mode": "HTML",
@@ -2409,7 +2411,8 @@
           "name": "Gotify"
         }
       },
-      "typeVersion": 1
+      "typeVersion": 1,
+      "onError": "continueRegularOutput"
     },
     {
       "id": "99c11868-fd57-4eee-b943-746c8c9de89f",
@@ -2446,7 +2449,7 @@
       ],
       "webhookId": "tg-tg-verif",
       "parameters": {
-        "text": "=⚠️ <b>Verify Command</b> ──────────────────────────  Usage: <code>/verify &lt;id&gt;</code> — uses the donor's tier  ·  <code>/verify &lt;id&gt; sweetpea</code> or <code>/verify &lt;id&gt; seedling</code> to pick one  Use <code>/pending</code> to see donor IDs.",
+        "text": "=⚠️ <b>Verify Command</b>\n────────────────\n\nUsage: <code>/verify &lt;id&gt;</code> — uses the donor's tier\nOptional tier: <code>/verify &lt;id&gt; sweetpea</code> or <code>/verify &lt;id&gt; seedling</code>\nUse <code>/pending</code> to see donor IDs.",
         "chatId": "={{ $('Parse Command').item.json.chatId }}",
         "additionalFields": {
           "parse_mode": "HTML",
@@ -2608,11 +2611,11 @@
       ],
       "webhookId": "em-em-rejec",
       "parameters": {
-        "html": "=      <!-- Preheader: hidden preview text shown in the inbox list -->\n  <div style=\"display:none;font-size:1px;line-height:1px;max-height:0;max-width:0;opacity:0;overflow:hidden;mso-hide:all;\">\n    We couldn't verify your donation — here's what to check.&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;\n  </div>\n  <table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\" bgcolor=\"#08120F\" style=\"width:100%;background-color:#08120F;\">\n    <tr>\n      <td align=\"center\" style=\"padding:40px 20px;\">\n        <table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\" style=\"width:100%;max-width:560px;background-color:#121320;border:1px solid #24273A;border-radius:16px;\">\n          <!-- Header -->\n          <tr>\n            <td align=\"center\" bgcolor=\"#121320\" style=\"background-color:#121320;background:linear-gradient(135deg,#121320,#08120F);padding:40px 32px 24px;border-bottom:1px solid #16282B;\">\n              <div style=\"font-size:28px;font-weight:700;color:#45D6C8;letter-spacing:-0.5px;\">MySweetPea</div>\n              <div style=\"font-size:13px;color:#A9AFC9;margin-top:4px;\">Self-hosted with care</div>\n            </td>\n          </tr>\n          <!-- Body -->\n          <tr>\n            <td style=\"padding:32px;\">\n              <h1 style=\"margin:0 0 16px;font-size:20px;font-weight:600;color:#EEF0FB;\">I couldn't match your donation</h1><p style=\"margin:0 0 24px;font-size:15px;line-height:1.7;color:#A9AFC9;\">Hi {{ $json.name }},</p><p style=\"margin:0 0 24px;font-size:15px;line-height:1.7;color:#A9AFC9;\">I went looking for your donation and could not find it, so I have not sent an invite yet. It is usually one of these:</p><table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\" bgcolor=\"#12201F\" style=\"background-color:#12201F;border:1px solid #24273A;border-radius:8px;margin-bottom:24px;\">\n      <tr><td style=\"padding:18px 20px;\"><p style=\"margin:0 0 8px;font-size:14px;color:#E85E5E;line-height:1.6;\">• the transaction hash does not show up on chain yet</p><p style=\"margin:0 0 8px;font-size:14px;color:#E85E5E;line-height:1.6;\">• it came in under the $5 minimum</p><p style=\"margin:0;font-size:14px;color:#E85E5E;line-height:1.6;\">• it went to a different address than the one on the page</p></td></tr>\n    </table><p style=\"margin:0 0 24px;font-size:15px;line-height:1.7;color:#A9AFC9;\">If you think I have got it wrong, reply with the hash or a screenshot and I will look again.</p><table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\">\n      <tr>\n        <td align=\"center\" style=\"padding:8px 0 24px;\">\n          <!--[if mso]>\n          <v:roundrect xmlns:v=\"urn:schemas-microsoft-com:vml\" xmlns:w=\"urn:schemas-microsoft-com:office:word\" href=\"mailto:support@mysweetpea.cc\" style=\"height:48px;v-text-anchor:middle;width:240px;\" arcsize=\"12%\" stroke=\"f\" fillcolor=\"#45D6C8\">\n            <w:anchorlock/>\n            <center style=\"color:#08120F;font-family:Arial,Helvetica,sans-serif;font-size:15px;font-weight:600;\">Email me</center>\n          </v:roundrect>\n          <![endif]-->\n          <!--[if !mso]><!-->\n          <a href=\"mailto:support@mysweetpea.cc\" style=\"display:inline-block;padding:14px 40px;background-color:#45D6C8;color:#08120F;font-size:15px;font-weight:600;text-decoration:none;border-radius:10px;\">Email me</a>\n          <!--<![endif]-->\n        </td>\n      </tr>\n    </table><p style=\"margin:0;font-size:15px;line-height:1.7;color:#A9AFC9;\">support@mysweetpea.cc<br>— Sweet Pea</p>\n            </td>\n          </tr>\n          <!-- Footer -->\n          <tr>\n            <td style=\"padding:24px 32px;border-top:1px solid #16282B;text-align:center;\">\n              <p style=\"margin:0;font-size:12px;color:#9BA1C7;line-height:18px;\">© 2026 MySweetPea. Self-hosted with care.</p>\n              \n            </td>\n          </tr>\n        </table>\n        <p style=\"margin:16px 0 0;font-family:Arial,Helvetica,sans-serif;font-size:12px;line-height:18px;color:#9BA1C7;text-align:center;\">Made at home, kept for the people who use it.</p>\n      </td>\n    </tr>\n  </table>",
-        "text": "=About your MySweetPea donation.\n\nHi {{ $json.name }},\n\nI went looking for your donation and could not find it, so I have not sent an invite yet. It is usually one of these:\n\n- the transaction hash does not show up on chain yet\n- it came in under the $5 minimum\n- it went to a different address than the one on the page\n\nIf you think I have got it wrong, reply with the hash or a screenshot and I will look again.\n\nSorry about the back and forth. I would rather check than guess.\n\n— Sweet Pea\nsupport@mysweetpea.cc",
+        "html": "=      <!-- Preheader: hidden preview text shown in the inbox list -->\n  <div style=\"display:none;font-size:1px;line-height:1px;max-height:0;max-width:0;opacity:0;overflow:hidden;mso-hide:all;\">\n    An update on your MySweetPea request.&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;\n  </div>\n  <table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\" bgcolor=\"#08120F\" style=\"width:100%;background-color:#08120F;\">\n    <tr>\n      <td align=\"center\" style=\"padding:40px 20px;\">\n        <table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\" style=\"width:100%;max-width:560px;background-color:#121320;border:1px solid #24273A;border-radius:16px;\">\n          <!-- Header -->\n          <tr>\n            <td align=\"center\" bgcolor=\"#121320\" style=\"background-color:#121320;background:linear-gradient(135deg,#121320,#08120F);padding:40px 32px 24px;border-bottom:1px solid #16282B;\">\n              <div style=\"font-size:28px;font-weight:700;color:#45D6C8;letter-spacing:-0.5px;\">MySweetPea</div>\n              <div style=\"font-size:13px;color:#A9AFC9;margin-top:4px;\">Self-hosted with care</div>\n            </td>\n          </tr>\n          <!-- Body -->\n          <tr>\n            <td style=\"padding:32px;\">\n              <h1 style=\"margin:0 0 16px;font-size:20px;font-weight:600;color:#EEF0FB;\">An update on your request</h1><p style=\"margin:0 0 24px;font-size:15px;line-height:1.7;color:#A9AFC9;\">Hi {{ $('Find Reject Donor').first().json.name }},</p><p style=\"margin:0 0 24px;font-size:15px;line-height:1.7;color:#A9AFC9;\">Thank you for reaching out to MySweetPea. I am not able to approve an invite for this request right now, so I have not sent an invite code.</p><p style=\"margin:0 0 24px;font-size:15px;line-height:1.7;color:#A9AFC9;\">If you think I have got it wrong, or your situation has changed, reply and tell me a little more — I read every one myself.</p><table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\">\n      <tr>\n        <td align=\"center\" style=\"padding:8px 0 24px;\">\n          <!--[if mso]>\n          <v:roundrect xmlns:v=\"urn:schemas-microsoft-com:vml\" xmlns:w=\"urn:schemas-microsoft-com:office:word\" href=\"mailto:support@mysweetpea.cc\" style=\"height:48px;v-text-anchor:middle;width:240px;\" arcsize=\"12%\" stroke=\"f\" fillcolor=\"#45D6C8\">\n            <w:anchorlock/>\n            <center style=\"color:#08120F;font-family:Arial,Helvetica,sans-serif;font-size:15px;font-weight:600;\">Email me</center>\n          </v:roundrect>\n          <![endif]-->\n          <!--[if !mso]><!-->\n          <a href=\"mailto:support@mysweetpea.cc\" style=\"display:inline-block;padding:14px 40px;background-color:#45D6C8;color:#08120F;font-size:15px;font-weight:600;text-decoration:none;border-radius:10px;\">Email me</a>\n          <!--<![endif]-->\n        </td>\n      </tr>\n    </table><p style=\"margin:0;font-size:15px;line-height:1.7;color:#A9AFC9;\">support@mysweetpea.cc<br>— Sweet Pea</p>\n            </td>\n          </tr>\n          <!-- Footer -->\n          <tr>\n            <td style=\"padding:24px 32px;border-top:1px solid #16282B;text-align:center;\">\n              <p style=\"margin:0;font-size:12px;color:#9BA1C7;line-height:18px;\">© 2026 MySweetPea. Self-hosted with care.</p>\n              \n            </td>\n          </tr>\n        </table>\n        <p style=\"margin:16px 0 0;font-family:Arial,Helvetica,sans-serif;font-size:12px;line-height:18px;color:#9BA1C7;text-align:center;\">Made at home, kept for the people who use it.</p>\n      </td>\n    </tr>\n  </table>",
+        "text": "=Update on your MySweetPea request.\n\nHi {{ $('Find Reject Donor').first().json.name }},\n\nThank you for reaching out to MySweetPea. I am not able to approve an invite for this request right now, so I have not sent an invite code.\n\nIf you think I have got it wrong, or your situation has changed, reply and tell me a little more — I read every one myself.\n\n— Sweet Pea\nsupport@mysweetpea.cc\nhttps://mysweetpea.cc",
         "options": {},
-        "subject": "About your MySweetPea donation",
-        "toEmail": "={{ $json.email }}",
+        "subject": "Update on your MySweetPea request",
+        "toEmail": "={{ $('Find Reject Donor').first().json.email }}",
         "fromEmail": "MySweetPea <support@mysweetpea.cc>",
         "emailFormat": "both"
       },
@@ -2622,7 +2625,8 @@
           "name": "Resend"
         }
       },
-      "typeVersion": 2
+      "typeVersion": 2,
+      "onError": "continueErrorOutput"
     },
     {
       "id": "a7588a06-d35c-4a49-8ada-89d0abfdcb2f",
@@ -2800,7 +2804,7 @@
       ],
       "webhookId": "tg-tg-rejec",
       "parameters": {
-        "text": "==⚠️ <b>Resolve Command</b>\n──────────────────────────\n\nUsage: <code>/resolve &lt;id&gt;</code>\n\nUse <code>/incident</code> to see active incidents and their IDs.",
+        "text": "=⚠️ <b>Resolve Command</b>\n──────────────────────────\n\nUsage: <code>/resolve &lt;id&gt;</code>\n\nUse <code>/incident</code> to see active incidents and their IDs.",
         "chatId": "={{ $('Parse Command').item.json.chatId }}",
         "additionalFields": {
           "parse_mode": "HTML",
@@ -3225,7 +3229,7 @@
         7296
       ],
       "parameters": {
-        "text": "={{ \"✅ REFERRAL APPROVED — invite sent\\n──────────────────────────\\n\\n👤 \" + String($(\"Generate Refer Code\").item.json.name || \"\").replace(/[<>&]/g, \"\") + \"\\n🏷 \" + ($(\"Generate Refer Code\").item.json.tier === \"sweetpea\" ? \"Sweet Pea (family)\" : \"Seedling\") + \"\\n🎟 \" + ($json.code || \"collision, rerun /refer\") + \"\\n📧 \" + String($(\"Generate Refer Code\").item.json.email || \"\").replace(/[<>&]/g, \"\") + \"\\n\\n_Single use. They pick their own username on the redeem page._\" }}",
+        "text": "={{ \"✅ REFERRAL APPROVED — invite sent\\n──────────────────────────\\n\\n👤 \" + String($(\"Generate Refer Code\").item.json.name || \"\").replace(/[<>&]/g, \"\") + \"\\n🏷 \" + ($(\"Generate Refer Code\").item.json.tier === \"sweetpea\" ? \"Sweet Pea (family)\" : \"Seedling\") + \"\\n🎟 \" + ($json.code || \"collision, rerun /refer\") + \"\\n📧 \" + String($(\"Generate Refer Code\").item.json.email || \"\").replace(/[<>&]/g, \"\") + \"\\n\\n<i>Single use. They pick their own username on the redeem page.</i>\" }}",
         "chatId": "={{ $('Parse Command').item.json.chatId }}",
         "additionalFields": {
           "parse_mode": "HTML",
@@ -3257,7 +3261,7 @@
           "parameters": [
             {
               "name": "x-msp-internal",
-              "value": "7e9eb6ff34b0212b33710ab5c380de82"
+              "value": "={{ $env.MSP_REFERRAL_FEED_TOKEN }}"
             }
           ]
         }
@@ -3273,7 +3277,7 @@
         7464
       ],
       "parameters": {
-        "jsCode": "const esc = (v) => String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');\nconst j = ($input.first() || {}).json || {};\nconst rows = Array.isArray(j.referrals) ? j.referrals : (j.body && Array.isArray(j.body.referrals) ? j.body.referrals : []);\nlet text = '🌿 <b>REFERRALS</b>\\n──────────────────────────\\n\\n';\nif (!rows.length) { text += 'No pending referrals.\\n'; }\nelse {\n  rows.slice(0, 10).forEach((r) => {\n    let d = '';\n    try { d = ' · ' + new Date(r.at).toLocaleDateString('en-US', { month: 'short', day: 'numeric' }); } catch (e) {}\n    text += `• <b>${esc(r.name)}</b> — ${esc(r.service)}\\n   by ${esc(r.byName || '?')}${d}\\n`;\n  });\n  if (rows.length > 10) text += `\\n<i>${rows.length - 10} more pending.</i>\\n`;\n}\ntext += '\\nUsage: <code>/refer [fam|pea] &lt;name&gt; &lt;email&gt;</code>\\nMints a code for one of the above.';\nreturn [{ json: { text } }];"
+        "jsCode": "const esc = (v) => String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');\nconst j = ($input.first() || {}).json || {};\nconst raw = Array.isArray(j.referrals) ? j.referrals : (j.body && Array.isArray(j.body.referrals) ? j.body.referrals : null);\nconst usage = '\\nUsage: <code>/refer [fam|pea] &lt;name&gt; &lt;email&gt;</code>';\nif (raw === null) {\n  return [{ json: { text: '⚠️ Could not fetch the referral queue right now — try again in a minute.' + usage } }];\n}\nlet text = '🌿 <b>REFERRALS</b>\\n────────────────\\n\\n';\nif (!raw.length) { text += 'No pending referrals.\\n'; }\nelse {\n  raw.slice(0, 10).forEach((r) => {\n    let d = '';\n    try { d = ' · ' + new Date(r.at).toLocaleDateString('en-US', { month: 'short', day: 'numeric' }); } catch (e) {}\n    text += `• <b>${esc(r.name)}</b> — ${esc(r.service)}\\n   by ${esc(r.byName || '?')}${d}\\n`;\n  });\n  if (raw.length > 10) text += `\\n<i>${raw.length - 10} more pending.</i>\\n`;\n}\ntext += '\\nUsage: <code>/refer [fam|pea] &lt;name&gt; &lt;email&gt;</code>\\nMints a code for one of the above.';\nreturn [{ json: { text } }];"
       },
       "typeVersion": 2
     },
@@ -3383,6 +3387,179 @@
         }
       },
       "typeVersion": 1
+    },
+    {
+      "id": "31e5c0bc-91bb-4385-8b0f-0bd4bc433ac3",
+      "name": "Refer Args Empty?",
+      "type": "n8n-nodes-base.if",
+      "position": [
+        -1300,
+        1350
+      ],
+      "parameters": {
+        "options": {},
+        "conditions": {
+          "options": {
+            "version": 1,
+            "leftValue": "",
+            "caseSensitive": true,
+            "typeValidation": "strict"
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "c-refer-empty",
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              },
+              "leftValue": "={{ ($('Parse Command').first().json.args || []).length === 0 }}",
+              "rightValue": true
+            }
+          ]
+        }
+      },
+      "typeVersion": 2
+    },
+    {
+      "id": "62984555-6aef-4b3c-8a5a-189c44290766",
+      "name": "Reply Refer Usage",
+      "type": "n8n-nodes-base.telegram",
+      "position": [
+        -1300,
+        1480
+      ],
+      "webhookId": "tg-tg-resen",
+      "parameters": {
+        "text": "=⚠️ <b>Refer Command</b>\n────────────────\n\nUsage: <code>/refer [fam|pea] &lt;name&gt; &lt;email&gt;</code>\nTier defaults to sweetpea. Bare <code>/refer</code> shows the pending queue.",
+        "chatId": "={{ $('Parse Command').first().json.chatId }}",
+        "additionalFields": {
+          "parse_mode": "HTML",
+          "appendAttribution": false
+        }
+      },
+      "credentials": {
+        "telegramApi": {
+          "id": "FUUsFBCeIMGrp3Pz",
+          "name": "Telegram"
+        }
+      },
+      "typeVersion": 1
+    },
+    {
+      "id": "9abd6d9e-d106-4958-89b1-00ad77892cd8",
+      "name": "Flag Temp Password",
+      "type": "n8n-nodes-base.httpRequest",
+      "onError": "continueRegularOutput",
+      "position": [
+        1058,
+        992
+      ],
+      "typeVersion": 4.2,
+      "method": null,
+      "parameters": {
+        "url": "https://dashboard.mysweetpea.cc/api/bot/temp-password",
+        "options": {
+          "timeout": 8000
+        },
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "content-type",
+              "value": "application/json"
+            },
+            {
+              "name": "user-agent",
+              "value": "Mozilla/5.0 (compatible; MySweetPeaBot/1.0)"
+            },
+            {
+              "name": "x-msp-internal",
+              "value": "={{ $env.MSP_BOT_ADMIN_TOKEN }}"
+            }
+          ]
+        },
+        "method": "POST",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ username: $('Find Resend').first().json.username, temp: true }) }}"
+      },
+      "credentials": {}
+    },
+    {
+      "id": "ea892bf8-b8f3-4847-a288-d94784c9ca98",
+      "name": "Reply Resend Email Fail",
+      "type": "n8n-nodes-base.telegram",
+      "position": [
+        1498,
+        1152
+      ],
+      "webhookId": "tg-tg-resen",
+      "parameters": {
+        "text": "={{ \"⚠️ PASSWORD RESET, EMAIL FAILED\\n\\nPassword was changed for \" + ($('Find Resend').first().json.name || '').replace(/[<>&]/g, '') + \" (@\" + ($('Find Resend').first().json.username || '').replace(/[<>&]/g, '') + \"), but the email could not be sent.\\n\\nGive them this temporary password directly:\\n<code>\" + ($('Generate Password').first().json.temp_password || '').replace(/[<>&]/g, '') + \"</code>\" }}",
+        "chatId": "={{ $('Parse Command').first().json.chatId }}",
+        "additionalFields": {
+          "parse_mode": "HTML",
+          "appendAttribution": false
+        }
+      },
+      "credentials": {
+        "telegramApi": {
+          "id": "FUUsFBCeIMGrp3Pz",
+          "name": "Telegram"
+        }
+      },
+      "typeVersion": 1
+    },
+    {
+      "id": "a16a98f4-ae08-43ad-bd67-16f3361818bf",
+      "name": "Reply Resend Reset Fail",
+      "type": "n8n-nodes-base.telegram",
+      "position": [
+        1058,
+        832
+      ],
+      "webhookId": "tg-tg-resen",
+      "parameters": {
+        "text": "={{ \"⚠️ Could not reset the password on Authentik for \" + ($('Find Resend').first().json.username || '').replace(/[<>&]/g, '') + \" — nothing was changed. Try again in a minute.\" }}",
+        "chatId": "={{ $('Parse Command').first().json.chatId }}",
+        "additionalFields": {
+          "parse_mode": "HTML",
+          "appendAttribution": false
+        }
+      },
+      "credentials": {
+        "telegramApi": {
+          "id": "FUUsFBCeIMGrp3Pz",
+          "name": "Telegram"
+        }
+      },
+      "typeVersion": 1
+    },
+    {
+      "id": "1238d31d-b751-44b5-8032-6dd31378f296",
+      "name": "Reply Reject Mail Fail",
+      "type": "n8n-nodes-base.telegram",
+      "position": [
+        920,
+        5722
+      ],
+      "webhookId": "tg-tg-resen",
+      "parameters": {
+        "text": "={{ \"⚠️ Rejected \" + ($('Find Reject Donor').first().json.name || '').replace(/[<>&]/g, '') + \" in the list, but the email could not be sent to \" + ($('Find Reject Donor').first().json.email || '').replace(/[<>&]/g, '') + \". Status is saved as rejected.\" }}",
+        "chatId": "={{ $('Parse Command').first().json.chatId }}",
+        "additionalFields": {
+          "parse_mode": "HTML",
+          "appendAttribution": false
+        }
+      },
+      "credentials": {
+        "telegramApi": {
+          "id": "FUUsFBCeIMGrp3Pz",
+          "name": "Telegram"
+        }
+      },
+      "typeVersion": 1
     }
   ],
   "pinData": {},
@@ -3461,6 +3638,13 @@
         [
           {
             "node": "Reply Resend OK",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Reply Resend Email Fail",
             "type": "main",
             "index": 0
           }
@@ -3621,7 +3805,7 @@
         ],
         [
           {
-            "node": "Fetch Pending Referrals",
+            "node": "Refer Args Empty?",
             "type": "main",
             "index": 0
           }
@@ -3633,6 +3817,13 @@
         [
           {
             "node": "Reply Reject OK",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Reply Reject Mail Fail",
             "type": "main",
             "index": 0
           }
@@ -3654,7 +3845,14 @@
       "main": [
         [
           {
-            "node": "Send Email",
+            "node": "Flag Temp Password",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Reply Resend Reset Fail",
             "type": "main",
             "index": 0
           }
@@ -4716,13 +4914,43 @@
           }
         ]
       ]
+    },
+    "Refer Args Empty?": {
+      "main": [
+        [
+          {
+            "node": "Fetch Pending Referrals",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Reply Refer Usage",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Flag Temp Password": {
+      "main": [
+        [
+          {
+            "node": "Send Email",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
     }
   },
   "active": true,
   "settings": {
     "executionOrder": "v1",
     "binaryMode": "separate",
-    "availableInMCP": false
+    "availableInMCP": false,
+    "errorWorkflow": "YmNLHxwFisdS4lqA"
   },
   "versionId": "b999ddd7-9512-4495-96ac-771cc2f5c8fd",
   "meta": {

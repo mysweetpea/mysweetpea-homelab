@@ -2,36 +2,44 @@
   "name": "Service Suggestion",
   "nodes": [
     {
-      "parameters": {
-        "httpMethod": "POST",
-        "path": "suggest",
-        "responseMode": "responseNode",
-        "options": {}
-      },
+      "id": "36cdd35e-bb0d-4b1a-85b6-97971eab230f",
+      "name": "Webhook",
+      "webhookId": "sg-001",
       "type": "n8n-nodes-base.webhook",
       "typeVersion": 2.1,
       "position": [
         0,
         0
       ],
-      "id": "36cdd35e-bb0d-4b1a-85b6-97971eab230f",
-      "name": "Webhook",
-      "webhookId": "sg-001"
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "suggest",
+        "responseMode": "responseNode",
+        "options": {}
+      }
     },
     {
-      "parameters": {
-        "jsCode": "const d = $input.first().json.body || {};\nlet err = null;\nif (!d.service_name || d.service_name.length < 2) err = 'Service name is required (min 2 characters)';\nelse if (!d.category) err = 'Category is required';\nelse if (!d.reason || d.reason.length < 10) err = 'Please provide a reason (min 10 characters)';\nreturn [{json: {...d, validation_error: err}}];"
-      },
+      "id": "9c69432c-5893-4f7d-a682-b12e469677e3",
+      "name": "Validate Input",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [
         224,
         0
       ],
-      "id": "9c69432c-5893-4f7d-a682-b12e469677e3",
-      "name": "Validate Input"
+      "parameters": {
+        "jsCode": "const d = $input.first().json.body || {};\nconst serviceName = typeof d.service_name === 'string' ? d.service_name.trim().slice(0, 120) : '';\nconst category = typeof d.category === 'string' ? d.category.trim().slice(0, 60) : '';\nconst reason = typeof d.reason === 'string' ? d.reason.trim().slice(0, 2000) : '';\nconst projectUrl = typeof d.project_url === 'string' ? d.project_url.trim().slice(0, 300) : '';\nlet err = null;\nif (serviceName.length < 2) err = 'What is the service called? (2+ characters)';\nelse if (!category) err = 'Pick a category so it lands in the right corner of the garden.';\nelse if (reason.length < 10) err = 'Tell us why it would be good for members — a sentence is plenty.';\nelse if (projectUrl && !/^https?:\\/\\/[^\\s]+\\.[^\\s]+$/i.test(projectUrl)) err = 'Project link must start with http:// or https://';\nreturn [{ json: {\n  service_name: serviceName, category, reason, project_url: projectUrl,\n  your_name: String(typeof d.your_name === 'string' ? d.your_name : '').slice(0, 120),\n  your_email: String(typeof d.your_email === 'string' ? d.your_email : '').slice(0, 200),\n  validation_error: err,\n} }];"
+      }
     },
     {
+      "id": "7abeaea6-89df-432c-809d-c893612d6f1a",
+      "name": "Input Valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        448,
+        0
+      ],
       "parameters": {
         "conditions": {
           "options": {
@@ -54,34 +62,34 @@
           "combinator": "and"
         },
         "options": {}
-      },
-      "type": "n8n-nodes-base.if",
-      "typeVersion": 2,
-      "position": [
-        448,
-        0
-      ],
-      "id": "7abeaea6-89df-432c-809d-c893612d6f1a",
-      "name": "Input Valid?"
+      }
     },
     {
-      "parameters": {
-        "respondWith": "json",
-        "responseBody": "={{ JSON.stringify({ok: false, msg: $json.validation_error}) }}",
-        "options": {
-          "responseCode": 400
-        }
-      },
+      "id": "bbd8a84c-4c0b-446a-b3a0-3417ac52c355",
+      "name": "Error Response",
       "type": "n8n-nodes-base.respondToWebhook",
       "typeVersion": 1.1,
       "position": [
         672,
         208
       ],
-      "id": "bbd8a84c-4c0b-446a-b3a0-3417ac52c355",
-      "name": "Error Response"
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ok: false, msg: $json.validation_error}) }}",
+        "options": {
+          "responseCode": 400
+        }
+      }
     },
     {
+      "id": "432d44fe-94d2-4b9c-aa86-708a35a405d2",
+      "name": "Gotify Notify",
+      "type": "n8n-nodes-base.gotify",
+      "typeVersion": 1,
+      "position": [
+        672,
+        0
+      ],
       "parameters": {
         "message": "={{ 'New service suggestion!\\n\\nService: ' + $json.service_name + '\\nCategory: ' + $json.category + '\\nURL: ' + ($json.project_url || 'not provided') + '\\nReason: ' + $json.reason + '\\nFrom: ' + ($json.your_name || 'anonymous') + (($json.your_email) ? ' (' + $json.your_email + ')' : '') }}",
         "additionalFields": {
@@ -90,35 +98,95 @@
         },
         "options": {}
       },
-      "type": "n8n-nodes-base.gotify",
-      "typeVersion": 1,
-      "position": [
-        672,
-        0
-      ],
-      "id": "432d44fe-94d2-4b9c-aa86-708a35a405d2",
-      "name": "Gotify Notify",
       "credentials": {
         "gotifyApi": {
           "id": "rEX2d2uzpCBEdrn4",
-          "name": "Gotify account"
+          "name": "Gotify"
         }
-      }
+      },
+      "onError": "continueErrorOutput"
     },
     {
-      "parameters": {
-        "respondWith": "json",
-        "responseBody": "={{ JSON.stringify({ok: true, msg: 'Thank you! Your suggestion has been submitted.'}) }}",
-        "options": {}
-      },
+      "id": "a05a73ef-1bdc-4b13-b224-4657fe598e90",
+      "name": "Success Response",
       "type": "n8n-nodes-base.respondToWebhook",
       "typeVersion": 1.1,
       "position": [
         880,
         0
       ],
-      "id": "a05a73ef-1bdc-4b13-b224-4657fe598e90",
-      "name": "Success Response"
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ok: true, msg: 'Thank you — your suggestion is planted. We review every one and will email you if it takes root.'}) }}",
+        "options": {}
+      }
+    },
+    {
+      "id": "78bec7c9-9da5-42e3-ab48-9741d0dc7e03",
+      "name": "Caller Allowed?",
+      "type": "n8n-nodes-base.if",
+      "position": [
+        180,
+        300
+      ],
+      "parameters": {
+        "options": {},
+        "conditions": {
+          "options": {
+            "version": 1,
+            "leftValue": "",
+            "caseSensitive": true,
+            "typeValidation": "strict"
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "c-sug-auth",
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              },
+              "leftValue": "={{ !!$env.MSP_SUGGEST_TOKEN && ($('Webhook').first().json.headers || {})['x-msp-suggest-token'] === $env.MSP_SUGGEST_TOKEN }}",
+              "rightValue": true
+            }
+          ]
+        }
+      },
+      "typeVersion": 2
+    },
+    {
+      "id": "d1b96c4f-77f2-4dab-b4b8-50c5b5b22491",
+      "name": "Forbidden Response",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        180,
+        520
+      ],
+      "parameters": {
+        "options": {
+          "responseCode": 403
+        },
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ok: false, msg: 'Forbidden'}) }}"
+      }
+    },
+    {
+      "id": "7fe083ff-efb7-4caa-a878-0ffd61c53fda",
+      "name": "Suggest Failed Response",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        872,
+        170
+      ],
+      "parameters": {
+        "options": {
+          "responseCode": 502
+        },
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ok: false, msg: 'Could not send your suggestion right now — try again in a minute.'}) }}"
+      }
     }
   ],
   "pinData": {},
@@ -127,7 +195,7 @@
       "main": [
         [
           {
-            "node": "Validate Input",
+            "node": "Caller Allowed?",
             "type": "main",
             "index": 0
           }
@@ -171,6 +239,31 @@
             "type": "main",
             "index": 0
           }
+        ],
+        [
+          {
+            "node": "Suggest Failed Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Caller Allowed?": {
+      "main": [
+        [
+          {
+            "node": "Validate Input",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Forbidden Response",
+            "type": "main",
+            "index": 0
+          }
         ]
       ]
     }
@@ -181,7 +274,7 @@
     "binaryMode": "separate",
     "availableInMCP": false,
     "timeSavedMode": "fixed",
-    "errorWorkflow": "gLkoZII7mE0R3CBY",
+    "errorWorkflow": "YmNLHxwFisdS4lqA",
     "callerPolicy": "workflowsFromSameOwner"
   },
   "versionId": "f151331d-d2ed-44e0-a5d6-abe8b8dd9d02",

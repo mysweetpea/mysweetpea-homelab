@@ -27,7 +27,7 @@
         0
       ],
       "parameters": {
-        "jsCode": "const d = $input.first().json.body || {};\n\nconst inviteCode = String(d.invite_code || '').trim().toUpperCase();\nconst username = String(d.username || '').trim();\nconst password = typeof d.password === 'string' ? d.password : '';\n\nlet err = null;\n\nif (!/^(PEA|FAM)-[A-Z0-9]{8}$/.test(inviteCode)) {\n  err = 'That does not match an invite code format \\u2014 they look like PEA-7KJXU2YK or FAM-9YG7JQ5T.';\n} else if (!/^[a-zA-Z0-9_]{3,30}$/.test(username)) {\n  err = 'Usernames need 3\\u201330 characters \\u2014 letters, numbers, or underscores only.';\n} else if (password.length < 7) {\n  err = 'Your password needs at least 7 characters.';\n} else if (password.length > 200) {\n  err = 'That password is too long \\u2014 keep it under 200 characters.';\n}\n\nreturn [{\n  json: {\n    invite_code: inviteCode,\n    username,\n    password,\n    validation_error: err,\n  },\n}];"
+        "jsCode": "function sha1Hex(msg) {\n  const bytes = new TextEncoder().encode(String(msg));\n  const ml = bytes.length * 8;\n  const withPadLen = (((bytes.length + 8) >> 6) + 1) * 64;\n  const b = new Uint8Array(withPadLen);\n  b.set(bytes);\n  b[bytes.length] = 0x80;\n  const dv = new DataView(b.buffer);\n  dv.setUint32(withPadLen - 8, Math.floor(ml / 4294967296), false);\n  dv.setUint32(withPadLen - 4, ml >>> 0, false);\n  let h0 = 0x67452301, h1 = 0xEFCDAB89, h2 = 0x98BADCFE, h3 = 0x10325476, h4 = 0xC3D2E1F0;\n  const w = new Int32Array(80);\n  const rol = (x, n) => (x << n) | (x >>> (32 - n));\n  for (let i = 0; i < withPadLen; i += 64) {\n    for (let t = 0; t < 16; t++) w[t] = dv.getInt32(i + t * 4, false);\n    for (let t = 16; t < 80; t++) w[t] = rol(w[t - 3] ^ w[t - 8] ^ w[t - 14] ^ w[t - 16], 1);\n    let a = h0, b2 = h1, c = h2, d = h3, e = h4;\n    for (let t = 0; t < 80; t++) {\n      let f, k;\n      if (t < 20) { f = (b2 & c) | ((~b2) & d); k = 0x5A827999; }\n      else if (t < 40) { f = b2 ^ c ^ d; k = 0x6ED9EBA1; }\n      else if (t < 60) { f = (b2 & c) | (b2 & d) | (c & d); k = 0x8F1BBCDC; }\n      else { f = b2 ^ c ^ d; k = 0xCA62C1D6; }\n      const temp = (rol(a, 5) + f + e + k + w[t]) | 0;\n      e = d; d = c; c = rol(b2, 30); b2 = a; a = temp;\n    }\n    h0 = (h0 + a) | 0; h1 = (h1 + b2) | 0; h2 = (h2 + c) | 0; h3 = (h3 + d) | 0; h4 = (h4 + e) | 0;\n  }\n  const out = new Uint8Array(20);\n  const od = new DataView(out.buffer);\n  [h0, h1, h2, h3, h4].forEach((v, idx) => od.setInt32(idx * 4, v, false));\n  return Array.from(out).map((x) => x.toString(16).padStart(2, '0')).join('').toUpperCase();\n}\nconst d = $input.first().json.body || {};\n\nconst inviteCode = String(d.invite_code || '').trim().toUpperCase();\nconst username = String(d.username || '').trim();\nconst password = typeof d.password === 'string' ? d.password : '';\n\nlet err = null;\n\nif (!/^(PEA|FAM)-[A-Z0-9]{8}$/.test(inviteCode)) {\n  err = 'That does not match an invite code format — they look like PEA-7KJXU2YK or FAM-9YG7JQ5T.';\n} else if (!/^[a-zA-Z0-9][a-zA-Z0-9_]{2,29}$/.test(username)) {\n  err = 'Usernames need 3–30 characters — start with a letter or number; letters, numbers and underscores after that.';\n} else if (password.length < 7) {\n  err = 'Your password needs at least 7 characters.';\n} else if (password.length > 200) {\n  err = 'That password is too long — keep it under 200 characters.';\n}\n\nreturn [{\n  json: {\n    invite_code: inviteCode,\n    username,\n    password,\n    pw_sha1: password ? sha1Hex(password) : '',\n    validation_error: err,\n  },\n}];"
       },
       "typeVersion": 2
     },
@@ -167,7 +167,7 @@
         "url": "=http://authentik-server.dmz.svc.cluster.local/api/v3/core/users/",
         "method": "POST",
         "options": {},
-        "jsonBody": "={{ JSON.stringify({ username: $('Validate Input').item.json.username, name: $('Check Code').item.json.name, email: $('Check Code').item.json.email, type: 'internal', is_active: true, path: 'users', groups: [$json.tier === 'sweetpea' ? '3c7c79ff-3a62-419f-b89f-e7a82363ae51' : '919a95fc-b081-434d-9459-3d659858c933'] }) }}",
+        "jsonBody": "={{ JSON.stringify({ username: $('Validate Input').item.json.username, name: $('Check Code').item.json.name, email: $('Check Code').item.json.email, type: 'internal', is_active: true, path: 'users', groups: [$('Check Code').first().json.tier === 'sweetpea' ? '3c7c79ff-3a62-419f-b89f-e7a82363ae51' : '919a95fc-b081-434d-9459-3d659858c933'] }) }}",
         "sendBody": true,
         "sendHeaders": true,
         "specifyBody": "json",
@@ -199,10 +199,10 @@
         0
       ],
       "parameters": {
-        "url": "=http://authentik-server.dmz.svc.cluster.local/api/v3/core/users/{{ $json.pk }}/set_password/",
+        "url": "=http://authentik-server.dmz.svc.cluster.local/api/v3/core/users/{{ $('Create Authentik User').first().json.pk }}/set_password/",
         "method": "POST",
         "options": {},
-        "jsonBody": "={{ JSON.stringify({ password: $('Validate Input').item.json.password }) }}",
+        "jsonBody": "={{ JSON.stringify({ password: $('Validate Input').first().json.password }) }}",
         "sendBody": true,
         "sendHeaders": true,
         "specifyBody": "json",
@@ -223,7 +223,8 @@
           "name": "Authentik API"
         }
       },
-      "typeVersion": 4.3
+      "typeVersion": 4.3,
+      "onError": "continueErrorOutput"
     },
     {
       "id": "7404dd44-b30c-4af0-a891-66ba671e6010",
@@ -236,7 +237,7 @@
       "parameters": {
         "query": "UPDATE invite_codes SET used = true, used_by = $1, used_at = NOW() WHERE id = $2;",
         "options": {
-          "queryReplacement": "={{ $('Validate Input').item.json.username }}, {{ $('Check Code').item.json.id }}"
+          "queryReplacement": "={{ [ $('Validate Input').first().json.username, $('Check Code').first().json.id ] }}"
         },
         "operation": "executeQuery"
       },
@@ -269,7 +270,8 @@
           "name": "Postgres"
         }
       },
-      "typeVersion": 2.3
+      "typeVersion": 2.3,
+      "onError": "continueRegularOutput"
     },
     {
       "id": "644b345f-306e-440f-a67b-aa24f6d1e064",
@@ -293,7 +295,8 @@
           "name": "Gotify"
         }
       },
-      "typeVersion": 1
+      "typeVersion": 1,
+      "onError": "continueRegularOutput"
     },
     {
       "id": "17f7edad-367f-4e58-b291-12d2e43e9251",
@@ -439,7 +442,7 @@
         320
       ],
       "parameters": {
-        "message": "={{ 'Media provisioning failed for ' + $('Check Code').first().json.name + ' (@' + $('Validate Input').first().json.username + '). The invite code was not consumed and account cleanup was attempted; ask them to retry.' }}",
+        "message": "={{ 'Redemption failed for ' + $('Check Code').first().json.name + ' (@' + $('Validate Input').first().json.username + '). Code left unused; account cleanup attempted (check Authentik if a retry says username taken).' }}",
         "options": {},
         "additionalFields": {
           "title": "Redemption Media Failed",
@@ -452,7 +455,8 @@
           "name": "Gotify"
         }
       },
-      "typeVersion": 1
+      "typeVersion": 1,
+      "onError": "continueRegularOutput"
     },
     {
       "id": "fc41a2d7-b0b6-4bc1-a94b-bbfa7e087695",
@@ -567,6 +571,74 @@
         "respondWith": "json",
         "responseBody": "={{ JSON.stringify({ok: false, msg: 'Human check failed \\u2014 refresh the page and try again.'}) }}"
       }
+    },
+    {
+      "id": "419054bd-d7fb-4a23-aee9-99ab4535583a",
+      "name": "Check Pwned",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        928,
+        -220
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "=https://api.pwnedpasswords.com/range/{{ $('Validate Input').first().json.pw_sha1.slice(0, 5) }}",
+        "options": {
+          "timeout": 5000
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "201c70f0-ee0a-46aa-bc82-17007dac0564",
+      "name": "Password Clean?",
+      "type": "n8n-nodes-base.if",
+      "position": [
+        1128,
+        -220
+      ],
+      "parameters": {
+        "options": {},
+        "conditions": {
+          "options": {
+            "version": 1,
+            "leftValue": "",
+            "caseSensitive": true,
+            "typeValidation": "strict"
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "c-pw-clean",
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              },
+              "leftValue": "={{ !(typeof $json.data === 'string' && $json.data.toUpperCase().includes($('Validate Input').first().json.pw_sha1.slice(5).toUpperCase() + ':')) }}",
+              "rightValue": true
+            }
+          ]
+        }
+      },
+      "typeVersion": 2
+    },
+    {
+      "id": "e99ec1d8-bf60-4a20-8687-d4b058caa49b",
+      "name": "Password Pwned Response",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "position": [
+        1128,
+        -40
+      ],
+      "parameters": {
+        "options": {
+          "responseCode": 400
+        },
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ok: false, msg: 'That password appears in known data breaches — please choose a different one.'}) }}"
+      },
+      "typeVersion": 1.1
     }
   ],
   "pinData": {},
@@ -615,7 +687,7 @@
       "main": [
         [
           {
-            "node": "Create Authentik User",
+            "node": "Check Pwned",
             "type": "main",
             "index": 0
           }
@@ -674,6 +746,13 @@
         [
           {
             "node": "Provision Media",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Delete Authentik User",
             "type": "main",
             "index": 0
           }
@@ -803,13 +882,43 @@
           }
         ]
       ]
+    },
+    "Check Pwned": {
+      "main": [
+        [
+          {
+            "node": "Password Clean?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Password Clean?": {
+      "main": [
+        [
+          {
+            "node": "Create Authentik User",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Password Pwned Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
     }
   },
   "active": true,
   "settings": {
     "executionOrder": "v1",
     "binaryMode": "separate",
-    "availableInMCP": false
+    "availableInMCP": false,
+    "errorWorkflow": "YmNLHxwFisdS4lqA"
   },
   "versionId": "09e494d7-f600-4fac-9c2b-34246e37ed5f",
   "meta": {

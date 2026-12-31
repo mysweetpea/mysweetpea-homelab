@@ -32,6 +32,10 @@ class NoSecretsTest(unittest.TestCase):
                 chunk = text[m.end():m.end() + 240]
                 if "$env." not in chunk:
                     found.append(f"{path.name}: X-Admin-Token literal")
+            for m in re.finditer(r'"name":\s*"x-msp-internal"', text, re.I):
+                chunk = text[m.end():m.end() + 260]
+                if "$env." not in chunk:
+                    found.append(f"{path.name}: x-msp-internal header literal")
         self.assertEqual([], found)
 
     def test_env_refs_present(self):
@@ -39,7 +43,8 @@ class NoSecretsTest(unittest.TestCase):
             "Request Sweet Pea Access.json": ["$env.MSP_TURNSTILE_SECRET"],
             "Donation Request.json": ["$env.MSP_TURNSTILE_SECRET"],
             "Invite Code Redemption.json": ["$env.MSP_TURNSTILE_SECRET", "$env.MSP_MOONBASE_ADMIN_TOKEN"],
-            "SweetPea Telegram Bot (Complete).json": ["$env.MSP_TG_WEBHOOK_SECRET"],
+            "SweetPea Telegram Bot (Complete).json": ["$env.MSP_TG_WEBHOOK_SECRET", "$env.MSP_REFERRAL_FEED_TOKEN", "$env.MSP_BOT_ADMIN_TOKEN"],
+            "Service Suggestion.json": ["$env.MSP_SUGGEST_TOKEN"],
         }
         for name, refs in expected.items():
             text = (DIR / name).read_text()

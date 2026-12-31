@@ -14,7 +14,7 @@
     },
     {
       "parameters": {
-        "message": "={{ $json.workflow.name }} failed: {{ $json.execution.error.message }}",
+        "message": "={{ (($json.workflow || {}).name || 'Workflow') + ' failed at ' + (($json.execution || {}).lastNodeExecuted || '?') + ': ' + (($json.execution || {}).error ? $json.execution.error.message : '') + '\\n' + (($json.execution || {}).url || '')) }}",
         "additionalFields": {
           "priority": 8,
           "title": "Workflow Error"
@@ -38,7 +38,7 @@
     },
     {
       "parameters": {
-        "jsCode": "const error = $input.first().json;\nif (error.error?.message?.includes('firstEvent') || error.error?.includes('firstEvent')) {\n  // Skip this error — known bug #34669\n  return [];\n}\nreturn [error];"
+        "jsCode": "const error = $input.first().json;\nconst msg = (error.execution && error.execution.error && error.execution.error.message) || '';\nif (msg.includes('firstEvent')) { return []; }\nreturn [{ json: error }];"
       },
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
