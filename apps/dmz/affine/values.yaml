@@ -4,7 +4,7 @@ controllers:
       migrate:
         image:
           repository: ghcr.io/toeverything/affine
-          tag: "stable-b4c8548"
+          tag: "0.27.5"
           pullPolicy: IfNotPresent
         command:
         - sh
@@ -135,7 +135,7 @@ controllers:
       patch-web-index:
         image:
           repository: ghcr.io/toeverything/affine
-          tag: "stable-b4c8548"
+          tag: "0.27.5"
           pullPolicy: IfNotPresent
         command:
         - node
@@ -162,7 +162,7 @@ controllers:
       main:
         image:
           repository: ghcr.io/toeverything/affine
-          tag: "stable-b4c8548"
+          tag: "0.27.5"
           pullPolicy: IfNotPresent
         env:
         - name: AFFINE_CONFIG_PATH
