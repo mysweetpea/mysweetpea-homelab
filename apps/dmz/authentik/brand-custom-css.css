@@ -1,0 +1,132 @@
+/* MySweetPea brand theme — sage green primary, dark background */
+:root {
+  --pf-global--primary-color--100: #5EB8A8;
+  --pf-global--primary-color--200: #7AC9BB;
+  --pf-global--primary-color--300: #4AA393;
+  --pf-global--link-color: #5EB8A8;
+  --pf-global--link-color--hover: #7AC9BB;
+  --pf-global--active-color--100: #5EB8A8;
+  --pf-global--active-color--200: #7AC9BB;
+  --ak-global--background-color: #0C1316;
+}
+.pf-c-button.pf-m-primary {
+  background-color: #5EB8A8;
+  color: #0C1316;
+  font-weight: 600;
+}
+.pf-c-button.pf-m-primary:hover {
+  background-color: #7AC9BB;
+}
+.pf-c-button.pf-m-primary:focus {
+  background-color: #4AA393;
+}
+a {
+  color: #5EB8A8;
+}
+a:hover {
+  color: #7AC9BB;
+}
+/* MySweetPea login disclaimer (injected Aug 2026) */
+.ak-flow-executor::before {
+  content: "Sign in with your MySweetPea account (Authentik SSO). Use the same username and password as Vaultwarden, AFFiNE, and the other services.";
+  display: block;
+  max-width: 420px;
+  margin: 0 auto 16px;
+  padding: 10px 14px;
+  background: rgba(0,0,0,0.35);
+  color: rgba(255,255,255,0.85);
+  text-align: center;
+  font-size: 13px;
+  line-height: 1.5;
+  border-radius: 8px;
+  border: 1px solid rgba(255,255,255,0.12);
+}
+/* ===== Application Library / Dashboard theming (Aug 2026) ===== */
+/* Page header */
+.pf-c-page__header.pf-c-content h1.pf-c-page__title {
+  font-family: "Fraunces", "Georgia", serif;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: #F2F6F4;
+}
+/* Group sections */
+.ak-c-fieldset[part="app-group"] {
+  border: none;
+  margin: 0 0 2.2rem;
+  padding: 0;
+}
+.ak-c-fieldset[part="app-group"] legend[part="app-group-header"] h2 {
+  font-family: "Fraunces", "Georgia", serif;
+  font-size: 1.15rem;
+  font-weight: 600;
+  color: #D9A86C;
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+  margin-bottom: 0.9rem;
+}
+.ak-c-fieldset[part="app-group"] hr[part="app-group-separator"] {
+  border: none;
+  height: 1px;
+  background: linear-gradient(90deg, rgba(217,168,108,0.45), rgba(217,168,108,0.05));
+  margin: 0.4rem 0 1.4rem;
+}
+/* App cards */
+.ak-c-fieldset[part="app-group"] [part="card-wrapper"] {
+  border-radius: 12px;
+  transition: transform 0.18s ease, box-shadow 0.18s ease;
+}
+.ak-c-fieldset[part="app-group"] [part="card-wrapper"]:hover {
+  transform: translateY(-3px);
+}
+.ak-c-fieldset[part="app-group"] [part="card"] {
+  background: #1B2B31;
+  border: 1px solid rgba(255,255,255,0.08);
+  border-radius: 12px;
+  box-shadow: 0 4px 18px rgba(0,0,0,0.35);
+  transition: border-color 0.18s ease, box-shadow 0.18s ease;
+}
+.ak-c-fieldset[part="app-group"] [part="card"]:hover {
+  border-color: rgba(217,168,108,0.55);
+  box-shadow: 0 8px 28px rgba(0,0,0,0.5), 0 0 0 1px rgba(217,168,108,0.25);
+}
+.ak-c-fieldset[part="app-group"] [part="card"] .pf-c-card__title {
+  color: #F2F6F4;
+  font-weight: 600;
+}
+.ak-c-fieldset[part="app-group"] [part="card"] .pf-c-card__body {
+  color: rgba(242,246,244,0.72);
+  font-size: 0.85rem;
+}
+/* Search input */
+[part="search-input"] {
+  background: #1B2B31;
+  border: 1px solid rgba(255,255,255,0.12);
+  color: #F2F6F4;
+  border-radius: 8px;
+}
+[part="search-input"]::placeholder { color: rgba(242,246,244,0.45); }
+/* View toggle */
+[part="view-toggle"] { color: #D9A86C; }
+[part="view-toggle"]:hover { color: #E8C48F; }
+/* Empty state */
+.pf-c-empty-state { color: rgba(242,246,244,0.6); }
+/* dark theme: black card so the seal reads as a clean stamp */
+:root[data-theme="dark"] {
+  --pf-v5-global--BackgroundColor--100: #000000;
+  --pf-v5-global--BackgroundColor--150: #000000;
+  --pf-v5-global--BackgroundColor--200: #000000;
+  --pf-v5-global--BackgroundColor--300: #000000;
+}
+/* 2026-12-31 audit: keep sign-in fields + Log in button above the fold on laptop screens */
+img.branding-logo, .pf-c-brand img.branding-logo {
+  max-height: 132px !important;
+  width: auto !important;
+  max-width: 132px !important;
+  margin-bottom: 4px !important;
+}
+@media (max-height: 860px) {
+  img.branding-logo, .pf-c-brand img.branding-logo {
+    max-height: 108px !important;
+    max-width: 108px !important;
+  }
+}
