@@ -29,7 +29,7 @@ modelList:
   deepseek:
     api_key: "{{ env.OPENAI_API_KEY }}"
     api_base: "{{ env.OPENAI_API_BASE }}"
-    model: openai/deepseek-v4.1-flash:1214
+    model: openai/kimi-k3.2-flash
     temperature: 0.2
 
 toolsets:
