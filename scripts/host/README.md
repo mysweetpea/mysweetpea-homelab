@@ -9,7 +9,7 @@ ArgoCD or Helm. `docs/disaster-recovery.md` wires them into the rebuild sequence
 | `netplan-k3s-worker-a.yaml` | `/etc/netplan/` on k3s-worker-a | static 192.168.20.43, VLAN 20 on enp1s0f0 |
 | `netplan-k3s-worker-b.yaml` | `/etc/netplan/` on k3s-worker-b | static 192.168.20.41, VLAN 20 on enp0s31f6 |
 | `registries.yaml` | `/etc/rancher/k3s/registries.yaml` on all nodes | docker.io → mirror.gcr.io |
-| `netbird-dnat-fix.sh` + `netbird-dnat-fix.service` + `netbird-dnat-fix.timer` | all 3 nodes: `/usr/local/sbin/` + `/etc/systemd/system/` (requires `iptables-legacy` pkg installed) | `systemctl enable --now netbird-dnat-fix.timer`; self-heals every 15s because NetBird rebuilds chains on connect/route updates; pins DNAT ACCEPT immediately above NetBird mangle & filter DROPs (keeps MSSCLAMP and kube-router netpol first) |
+| `netbird-dnat-fix.sh` + `netbird-dnat-fix.service` + `netbird-dnat-fix.timer` | all 3 nodes: `/usr/local/sbin/` + `/etc/systemd/system/` (requires `iptables-legacy` pkg installed) | `systemctl enable --now netbird-dnat-fix.timer`; self-heals mangle FORWARD every 15s (NetBird rebuilds chains); pins DNAT ACCEPT immediately above NetBird's `ctstate DNAT` DROP while keeping route mark `0x1bd21` (filter FORWARD netpol + `NETBIRD-RT-FWD-IN` + return MASQUERADE stay stock) |
 | `netbird-forward-setup.sh` | k3s-master: `/usr/local/bin/`, run once after NetBird connects | iptables ACCEPT/MASQUERADE for wt0 |
 | `fix-netbird-metallb.sh` | k3s-master: `/usr/local/sbin/` | earlier variant of the same DNAT fix, kept for reference |
 | `guard-lb-ips.sh` | k3s-master: `/root/`, cron `*/10 * * * *` | flushes MetalLB /32s that appear on ens18; reads `/root/.gotify-backup-token` |

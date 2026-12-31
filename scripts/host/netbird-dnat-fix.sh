@@ -1,11 +1,16 @@
 #!/usr/bin/env bash
-# NetBird + kube-proxy DNAT guard (legacy iptables netfilter view).
-# kube-proxy ORs 0x4000 into connmark, breaking NetBird's exact-mark 0x1bd20 match
-# so DNAT'd traffic arriving on wt0 hits NetBird's mangle DROP and filter FORWARD
-# `-i wt0 -j DROP`. NetBird rebuilds these chains on connect/route updates, which
-# wipes one-shot rules — netbird-dnat-fix.timer re-applies this script every 15s.
-# Idempotent; preserves MSSCLAMP and kube-router NetworkPolicy ordering.
+# NetBird + kube-proxy DNAT guard (mangle FORWARD only; legacy iptables view).
+# Traffic routed from VPS into LAN VIPs on wt0 gets NetBird route mark 0x1bd21 in
+# PREROUTING; kube-proxy then DNATs the VIP, and NetBird's mangle FORWARD rule
+# `-i wt0 ctstate DNAT ! --mark 0x1bd20 -j DROP` drops it (0x1bd21 != 0x1bd20).
+# Filter FORWARD needs no override: KUBE-ROUTER-FORWARD (netpol) then
+# NETBIRD-RT-FWD-IN already ACCEPTs 192.168.20/24, 10.42/16, 10.43/16, and keeping
+# mark 0x1bd21 preserves NetBird's own return-path MASQUERADE.
+# NetBird rebuilds mangle chains on route/connect updates — timer re-applies every 15s.
 set -u
+
+exec 9>/run/netbird-dnat-fix.lock 2>/dev/null || exit 0
+command -v flock >/dev/null 2>&1 && { flock -n 9 || exit 0; }
 
 if command -v iptables-legacy >/dev/null 2>&1 && \
    iptables-legacy -t mangle -S FORWARD 2>/dev/null | grep -q -- '-i wt0 '; then
@@ -19,32 +24,20 @@ fi
 
 SPEC="-i wt0 -m conntrack --ctstate DNAT -j ACCEPT"
 
+# Remove any earlier filter-FORWARD override so filter chain stays stock.
+while $IPT -C FORWARD $SPEC 2>/dev/null; do
+  $IPT -D FORWARD $SPEC 2>/dev/null || break
+done
+
 mangle_lines=$($IPT -t mangle -S FORWARD 2>/dev/null)
 mangle_drop_idx=$(printf '%s\n' "$mangle_lines" | grep -n -- '-A FORWARD -i wt0 .*ctstate DNAT .* -j DROP' | head -1 | cut -d: -f1 || true)
 if [ -n "$mangle_drop_idx" ]; then
   while $IPT -t mangle -C FORWARD $SPEC 2>/dev/null; do
     $IPT -t mangle -D FORWARD $SPEC 2>/dev/null || break
   done
-  # line 1 is '-P FORWARD' header, so header line N corresponds to insert position N-1
+  # line 1 is '-P FORWARD' header -> insert position is line number - 1 (immediately above DROP)
   pos=$((mangle_drop_idx - 1))
   if [ "$pos" -ge 1 ]; then
     $IPT -t mangle -I FORWARD "$pos" $SPEC
-  fi
-fi
-
-filter_lines=$($IPT -S FORWARD 2>/dev/null)
-f_drop_idx=$(printf '%s\n' "$filter_lines" | grep -n -- '-A FORWARD -i wt0 -j DROP' | head -1 | cut -d: -f1 || true)
-if [ -n "$f_drop_idx" ]; then
-  while $IPT -C FORWARD $SPEC 2>/dev/null; do
-    $IPT -D FORWARD $SPEC 2>/dev/null || break
-  done
-  pos=$((f_drop_idx - 1))
-  if [ "$pos" -ge 1 ]; then
-    $IPT -I FORWARD "$pos" $SPEC
-  fi
-  # Drop legacy misplaced bare ACCEPT sitting below DROP (unreachable).
-  f_bare_idx=$(printf '%s\n' "$filter_lines" | grep -n -- '^-A FORWARD -i wt0 -j ACCEPT$' | tail -1 | cut -d: -f1 || true)
-  if [ -n "$f_bare_idx" ] && [ "$f_bare_idx" -gt "$f_drop_idx" ]; then
-    $IPT -D FORWARD -i wt0 -j ACCEPT 2>/dev/null || true
   fi
 fi
