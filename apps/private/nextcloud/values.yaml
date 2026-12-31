@@ -1,3 +1,8 @@
+# RWO volume nextcloud-nextcloud-lh is also mounted read-only by immich-server,
+# which is pinned to k3s-master. The scheduler otherwise puts nextcloud on a
+# worker and the CSI attach deadlocks ("volume already used by ...").
+nodeSelector:
+  kubernetes.io/hostname: k3s-master
 image:
   tag: 35.0.4
   repository: library/nextcloud
