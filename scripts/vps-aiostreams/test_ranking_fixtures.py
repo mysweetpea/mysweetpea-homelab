@@ -1257,5 +1257,48 @@ class RankingFixtures(unittest.TestCase):
         self.assertLess(r_sub, r_dub, (r_sub, r_dub))  # hint>=2 still above unprobed sub-tag tier
 
 
+
+    def test_post_probe_ok_en_requires_real_en_track_not_band4_hint(self):
+        orig_fn, orig_up, orig_bud = pi._orig_lang, pi._upstream_probe_pi, pi._probe_budget_take
+        pi._orig_lang = lambda j, h=None: "en"
+        pi._probe_budget_take = lambda: True
+        calls = []
+        src1 = source("h1", width=1920, lang=None, acodec="aac",
+                      meta={"filename": "Show.GER-ENG.1080p.H264.AAC", "languages": ["English", "German"]})
+        src1["ETag"] = "msid_h1"
+        src1["aiostreams"]["id"] = "msid_h1"
+        src2 = source("h2", width=1280, lang=None, acodec="aac",
+                      meta={"filename": "Show.DUBBED.1080p.H264.AAC", "languages": ["English"]})
+        src2["ETag"] = "msid_h2"
+        src2["aiostreams"]["id"] = "msid_h2"
+        def fake_up(path, msid, *a, **k):
+            calls.append(msid)
+            pms = copy.deepcopy(src1 if msid == "msid_h1" else src2)
+            pms["aiostreams"]["mediaInfoQuality"] = "probe"
+            # Untagged probe tracks (Language=None): band 4 by hint alone, en_tracks empty
+            if msid == "msid_h1":
+                pms["MediaStreams"] = [
+                    {"Type": "Video", "Index": 0, "Codec": "h264", "Width": 1920, "Height": 1080},
+                    {"Type": "Audio", "Index": 1, "Codec": "aac", "Language": None, "Channels": 2, "IsDefault": True},
+                ]
+            else:
+                pms["MediaStreams"] = [
+                    {"Type": "Video", "Index": 0, "Codec": "h264", "Width": 1920, "Height": 1080},
+                    {"Type": "Audio", "Index": 1, "Codec": "aac", "Language": "eng", "Channels": 2, "IsDefault": True},
+                ]
+            return pms, 0.05
+        pi._upstream_probe_pi = fake_up
+        try:
+            j = {"Id": "e" * 32, "MediaSources": [src1, src2], "MediaSourceCount": 2}
+            pi._verify_unpinned_pick(j, f"/jellyfin/Items/{'e'*32}/PlaybackInfo",
+                                     "Mozilla/5.0 (iPhone) Moonfin/3.1.1",
+                                     'Client="Moonfin for iOS"', {}, None)
+            # h1 probed first (higher res -> rank higher) but had NO en_tracks -> must continue and probe h2
+            self.assertEqual(calls[:2], ["msid_h1", "msid_h2"], calls)
+            self.assertEqual(j["MediaSources"][0].get("Id"), "h2")
+        finally:
+            pi._orig_lang, pi._upstream_probe_pi, pi._probe_budget_take = orig_fn, orig_up, orig_bud
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

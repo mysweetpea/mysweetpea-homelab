@@ -1883,8 +1883,6 @@ def _inspect_source(ms):
             en_audio_hint = 1
         elif esub_tok and bilingual_fn and (dual_ok or dub_fn_ok):
             en_audio_hint = 2
-    elif dual_ok and en_audio_hint == 0 and not esub_tok and not in_subs_fn and not vostfr_fn and not strong_vf_only:
-        en_audio_hint = 1
     en_subs_hint = (not en_subs) and en_sub_fn_any and not vostfr_fn
 
     if not group:
@@ -2202,7 +2200,7 @@ def _tizen_hybrid_select(real_pool, cls, orig, caps, rank_fn):
                    if id(m) not in in_ids
                    and _inspect_source(m).get("nsub", 0) > TIZEN_MAX_TEXT_TRACKS
                    and rank_fn(m, False) is not None
-                   and _lang_band_info(_inspect_source(m), cls, orig, caps)[0] == 4]
+                   and _best_en_track_in_info(_inspect_source(m), cls, caps)]
         sel = (in_cap_ranked + over_en) if (in_cap_ranked or over_en) else nonph
     return sorted(sel, key=_skey) + phs
 
@@ -2949,7 +2947,7 @@ def _verify_unpinned_pick(j, path, ua, auth, req_body, caps):
             _hydrate_ms_inplace(m)
             info_m = _inspect_source(m)
             r_m = _rank(m, subs_cap=True)
-            if r_m is not None and _lang_band_info(info_m, cls, orig, caps)[0] == 4:
+            if r_m is not None and _best_en_track_in_info(info_m, cls, caps):
                 return True, True, dt, True
             return False, True, dt, True
         # Inconclusive: AIOStreams returned placeholder audio rows (no codec, no language) without
@@ -2983,7 +2981,7 @@ def _verify_unpinned_pick(j, path, ua, auth, req_body, caps):
                     changed = True
                     if res_f:
                         probed_ok = True
-                        ok_en = _lang_band_info(_inspect_source(m), cls, orig, caps)[0] == 4
+                        ok_en = _best_en_track_in_info(_inspect_source(m), cls, caps)
             if not executed and not probed_ok:
                 continue
             changed = True
@@ -3023,7 +3021,7 @@ def _verify_unpinned_pick(j, path, ua, auth, req_body, caps):
                 tried_this_req += 1
                 changed = True
                 # re-check if this fallback actually had English audio after all
-                if _lang_band_info(_inspect_source(top_now), cls, orig, caps)[0] == 4:
+                if _best_en_track_in_info(_inspect_source(top_now), cls, caps):
                     ordered_real = _ordered_cap(real_ms)
         # Direct ffprobe on top stub-audio source when still no codec known (bounded 1 per req here)
         ti2 = _inspect_source(top_now)
@@ -3557,7 +3555,7 @@ def _search_pick(item, caps, cls, max_br=0):
         if _tizen_has_incap_english(in_cap_infos, cls, caps):
             ranked = [x for x in ranked if x[3].get("nsub", 0) <= TIZEN_MAX_TEXT_TRACKS]
         else:
-            _over_ok = [x for x in ranked if x[3].get("nsub", 0) <= TIZEN_MAX_TEXT_TRACKS or x[0] // 1_000_000 == 4]
+            _over_ok = [x for x in ranked if x[3].get("nsub", 0) <= TIZEN_MAX_TEXT_TRACKS or _best_en_track_in_info(x[3], cls, caps)]
             ranked = _over_ok or ranked  # never blank _search_pick when >30 non-English pools are all that exist
     if not ranked:
         return None
