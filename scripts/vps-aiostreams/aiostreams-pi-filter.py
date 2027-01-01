@@ -197,7 +197,7 @@ def _is_ph_source(s):
     return isinstance(s, dict) and s.get("Type") == "Placeholder"
 
 
-def _filt_obj(obj, require_h264=False, max_bitrate=None):
+def _filt_obj(obj, require_h264=False, max_bitrate=None, cls=None, caps=None):
     if not isinstance(obj, dict):
         return False
     ms = obj.get("MediaSources")
@@ -213,6 +213,7 @@ def _filt_obj(obj, require_h264=False, max_bitrate=None):
         h264_keep = [s for s in keep if _is_h264(s)]
         if h264_keep:
             keep = h264_keep
+    pre_cap_keep = keep
     if max_bitrate:
         def _br(s):
             if not isinstance(s, dict):
@@ -232,7 +233,18 @@ def _filt_obj(obj, require_h264=False, max_bitrate=None):
                 pass
             return 0
         capped = [s for s in keep if _br(s) <= max_bitrate]
-        keep = capped or keep  # never blank real sources over a bitrate cap
+        # Keep verified playable English-audio releases in the (cap, ~2x cap] band too:
+        # dropping every verified English version before probe/ranking forces unlabeled
+        # rips to the top. Very high-bitrate remuxes above ~2x cap stay capped.
+        hi_cap = max_bitrate * 2
+        if cls is not None:
+            eng_mid = [s for s in keep if max_bitrate < _br(s) <= hi_cap
+                       and _best_en_track_in_info(_inspect_source(s), cls, caps)]
+            keep_set = {id(x) for x in capped} | {id(x) for x in eng_mid}
+            keep = [s for s in keep if id(s) in keep_set]
+        else:
+            keep = capped
+        keep = keep or pre_cap_keep
     new_ms = keep + phs
     if len(new_ms) < len(ms) or [id(x) for x in new_ms] != [id(x) for x in ms]:
         obj["MediaSources"] = new_ms
@@ -2960,11 +2972,13 @@ def _search_streams(kind, sid):
         finally:
             conn.close()
         if resp.status != 200:
-            raise _SearchTransient()
+            if resp.status == 429 or resp.status >= 500:
+                raise _SearchTransient()
+            return None
         try:
             return (json.loads(raw).get("data") or {}).get("results") or []
         except Exception:
-            raise _SearchTransient()
+            return None
 
     try:
         return _SEARCH.get_or_load(key, _load, _SEARCH_TTL, miss_ttl=_SEARCH_MISS_TTL)
@@ -3245,9 +3259,11 @@ def _probe_codec_playable(cands, cls, caps, path, auth, ua, api_key, req_body, m
         ordered.append((0 if hint >= 1 else 1, -w_tier, idx, m))
     ordered.sort(key=lambda t: (t[0], t[1], t[2]))
     tried = 0
+    attempted_ids = set()
     for _pri, _wt, _idx, m in ordered:
         if tried >= max_probe:
             break
+        attempted_ids.add(id(m))
         msid = _ms_msid(m)
         if not msid:
             continue
@@ -3283,13 +3299,18 @@ def _probe_codec_playable(cands, cls, caps, path, auth, ua, api_key, req_body, m
     # Last resort: a video-playable source with UNKNOWN audio codec (often AAC) beats a
     # source whose audio codec is KNOWN to be undecodable on this device (guaranteed silent).
     for _pri, _wt, _idx, m in ordered:
+        if id(m) in attempted_ids:
+            continue
         inf2 = _inspect_source(m)
         if inf2["acodec"]:
             continue
         if inf2.get("aud_known_lang") and not inf2.get("en_audio"):
             continue
-        if _cache_get(_PROBE_TRIED, _ms_msid(m), _PROBE_TRIED_LOCK):
+        msid_f = _ms_msid(m)
+        if _cache_get(_PROBE_TRIED, msid_f, _PROBE_TRIED_LOCK) or _cache_get(_PROBE_COOL, msid_f, _PROBE_COOL_LOCK):
             continue
+        if _cache_get(_PROBED_TRACKS, msid_f, _PROBED_TRACKS_LOCK):
+            continue  # already-known tracks that failed _fully_playable above
         if _video_ok(inf2, cls, caps):
             return m
     return None
@@ -3326,7 +3347,7 @@ def _profile_fix_playbackinfo(j, path, ua, auth, caps, primed_item=None, req_bod
         if len(item["MediaSources"]) >= 2:
             _fix_media_sources(item, ua, auth, raw_item_id, caps=caps)
         require_h264 = _limited(ua, auth) and caps is None
-        _filt_obj(item, require_h264, max_br)
+        _filt_obj(item, require_h264, max_br, cls=cls, caps=caps)
         cands = item.get("MediaSources") or []
 
     picked = None
@@ -3457,14 +3478,14 @@ def _filter(data, ua, path, auth, req_body=None):
     max_br = _bitrate_cap(ua, auth)
     if require_h264 or max_br:
         if isinstance(j, dict):
-            if _filt_obj(j, require_h264, max_br):
+            if _filt_obj(j, require_h264, max_br, cls=cls, caps=caps):
                 changed = True
             for it in j.get("Items") or []:
-                if _filt_obj(it, require_h264, max_br):
+                if _filt_obj(it, require_h264, max_br, cls=cls, caps=caps):
                     changed = True
         elif isinstance(j, list):
             for it in j:
-                if _filt_obj(it, require_h264, max_br):
+                if _filt_obj(it, require_h264, max_br, cls=cls, caps=caps):
                     changed = True
 
     if _profile_fix_playbackinfo(j, path, ua, auth, caps, primed_item=primed_item, req_body=req_body):

@@ -545,6 +545,34 @@ class RankingFixtures(unittest.TestCase):
             pi._PROBE_TRIED.clear()
             pi._PROBE_COOL.clear()
 
+
+    def test_filt_obj_keeps_mid_bitrate_verified_english_audio(self):
+        low_unlab = source("low_unlab", lang=None, acodec="aac")
+        mid_eng = source("mid_eng", lang="eng", acodec="aac")
+        huge_eng = source("huge_eng", lang="eng", acodec="aac")
+        low_unlab["Bitrate"] = 6_000_000
+        mid_eng["Bitrate"] = 18_000_000   # >12M Tizen cap but <=24M ceiling, verified eng
+        huge_eng["Bitrate"] = 45_000_000  # >24M -> still capped
+        pi._PROBED_TRACKS.clear()
+        j = {"MediaSources": [low_unlab, mid_eng, huge_eng]}
+        pi._filt_obj(j, False, 12_000_000, cls="tizen", caps=None)
+        ids = [m["Id"] for m in j["MediaSources"]]
+        self.assertIn("low_unlab", ids)
+        self.assertIn("mid_eng", ids)
+        self.assertNotIn("huge_eng", ids)
+
+
+    def test_filt_obj_bitrate_fallback_preserves_require_h264_pool(self):
+        hi_h264 = source("hi_h264", lang="eng", acodec="aac")
+        hi_h264["MediaStreams"][0]["Codec"] = "h264"
+        hi_h264["Bitrate"] = 50_000_000
+        hi_hevc = source("hi_hevc", lang="eng", acodec="aac")
+        hi_hevc["MediaStreams"][0]["Codec"] = "hevc"
+        hi_hevc["Bitrate"] = 50_000_000
+        j = {"MediaSources": [hi_h264, hi_hevc]}
+        pi._filt_obj(j, True, 12_000_000, cls=None, caps=None)
+        self.assertEqual([m["Id"] for m in j["MediaSources"]], ["hi_h264"])
+
     def test_probe_budget_limit_stops_probing_gracefully(self):
         now = pi.time.monotonic()
         with pi._PROBE_BUDGET_LOCK:
