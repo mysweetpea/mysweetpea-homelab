@@ -128,14 +128,17 @@ sudo install -m755 scripts/host/netbird-dnat-fix.sh /usr/local/sbin/
 sudo install -m644 scripts/host/netbird-dnat-fix.service scripts/host/netbird-dnat-fix.timer /etc/systemd/system/
 sudo systemctl daemon-reload && sudo systemctl enable --now netbird-dnat-fix.timer
 # repeat on worker-a and worker-b (install `iptables` apt package on workers first so iptables-legacy exists)
-sudo install -m755 scripts/host/netbird-forward-setup.sh /usr/local/bin/
-sudo /usr/local/bin/netbird-forward-setup.sh
 sudo install -m755 scripts/host/guard-lb-ips.sh /root/       # cron: */10 * * * *
 ```
 
-cron on master: `*/10 * * * * /root/guard-lb-ips.sh`,
-`10 6 * * * flock -n /tmp/moonfin-quickrows.lock /usr/bin/python3 /root/moonfin-quickrows.py`
-(`scripts/media/moonfin-quickrows.py`), plus the backup scripts:
+Do NOT run the retired `netbird-forward-setup.sh` (it bypassed kube-router NetworkPolicy with a
+FORWARD-1 ACCEPT; NetBird + `netbird-dnat-fix.timer` already handle routed traffic cleanly).
+Do NOT create a legacy `netbird-lan-route.service` on VPS nodes (NetBird manages routes itself in
+`table netbird`; the old main-table unit failed on every boot). `netbird-dnat-fix.timer` is REQUIRED
+so VPS→Traefik (192.168.20.210) traffic survives NetBird route-peer failover to `k3s-master` — without
+it, master hits NetBird's mangle DNAT DROP and `media.mysweetpea.cc` blackholes for hours (Dec 31 outage).
+
+cron on master: `*/10 * * * * /root/guard-lb-ips.sh`, plus the backup scripts:
 copy `scripts/backup/*.sh` to `/root/backup-scripts/`, set
 `VPS_REPO=sftp:ubuntu@129.213.11.104:/home/ubuntu/restic-repo`,
 `VPS_SSH=ubuntu@100.82.13.16` and `KUMA_PUSH_TOKEN` (monitor 56 push token, visible in
