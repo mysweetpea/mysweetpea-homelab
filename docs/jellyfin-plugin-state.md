@@ -22,3 +22,4 @@
   (PUT=405, POST=400 'apiKey is read-only').
 - TMDB v3 key (value intentionally omitted from this doc) added to SeerrFin
   (TmdbApiKey) + Jellyfin Enhanced (TMDB_API_KEY) Aug 20 2026.
+- Update (2027-01): Seerr and SeerrFin are retired. Live TMDB calls read the key on the VPS only; keys are never committed here.
