@@ -1389,3 +1389,84 @@ Known residual (honest physics limit):
 - AIOStreams `userData` was left untouched (`playWait` remains 8, verified byte-identical to pre-session backup).
 
 Tests: `--selftest` green; `scripts/vps-aiostreams/test_ranking_fixtures.py` 37 tests green (Maid Sama regression, `media_info` packed decoding + string channel counts, class-scoped caps, codec-probe swap, inconclusive-stub probe non-demotion, cap waivers, probe budget/inflight, alias pinning); `check_sidecars.py` OK; 5 OpenCodeReview passes on final hunks clean. Re-run fixture suite against `/usr/local/bin` by copying both files into a temp dir (`PYTHONPATH=/usr/local/bin python3 -m unittest test_ranking_fixtures.py`).
+
+
+## Robustness follow-up from fresh 100-title simulations (2026-12-31, commit `f21a045`)
+
+Three hardening fixes came directly out of running the algorithm on additional unseen 100-item sets
+and cross-platform HTTP checks:
+
+1. **Unprobed English hints now probed on Roku/browser/phone (`53d21e8`):** `_verify_unpinned_pick`
+   used to skip candidates where `_src_rank` returned `None` — on `RESTRICTED_VIDEO` classes
+   (`Codec=None` audio) that excluded every unprobed `DUBBED`/`Dual` source from loopback verification.
+   Candidate gating now uses `_video_ok` and skips only **known** undecodable audio (`info['acodec']`
+   and not `_audio_playable_for_rank`), never unknown `Codec=None` audio.
+2. **Bitrate cap no longer discards verified English versions (`f21a045`):** `_filt_obj` used to drop
+   every source above `max_bitrate` (12 Mbps on Tizen, 10 Mbps browser/phone) whenever any lower-bitrate
+   source existed — deleting verified English BluRay rips before probing/ranking ran. It now also
+   retains verified playable English-audio releases (`_best_en_track_in_info`) up to `2*max_bitrate`
+   (24 Mbps on Tizen, 20 Mbps on browser/phone), still rejecting extreme remuxes above that. The
+   bitrate fallback falls back to `pre_cap_keep` so `require_h264=True` pools never regain HEVC.
+3. **Search & probe fallback semantics (`f21a045`, OCR-clean):**
+   - `_search_streams` raises `_SearchTransient` (uncached) only on `429`/`5xx`/timeouts; `4xx` and
+     malformed JSON return `None` so `_TTLCache.get_or_load` caches the 20s miss backoff instead of
+     re-hammering `/api/v1/search` on every PlaybackInfo.
+   - `_probe_codec_playable` last-resort unknown-audio fallback skips candidates already probed this
+     call (`attempted_ids`), in 90s `_PROBE_COOL`, or already known in `_PROBED_TRACKS` that failed
+     `_fully_playable` — so it guesses only genuinely untried candidates.
+
+Live install sha256 after `f21a045`: `2088b7f2a0032dd1d8747db7e67b5b5e5d67b0ec424b7da403b808936b98e811`.
+Fixtures: **40 tests** in `test_ranking_fixtures.py` + `--selftest` green; OCR confirm 0 findings.
+
+### Fresh-100 simulation results (Batch 2: 100 brand-new exact-match items, 0 overlap with Batch 1)
+
+Every item has >=5 real non-placeholder streams and exact normalized title match (no fuzzy specials
+or look-alike titles). Komal Tizen 4.0 UA/profile:
+
+| Metric | Old (pre-upgrade) | New cold | New warm |
+|---|---|---|---|
+| English audio default | 40/100 (40.0%) | **84/100 (84.0%)** | **83/100 (83.0%)** |
+| EN-audio default on titles with verified pool English audio (90 of 100) | 40/90 (44.4%) | **84/90 (93.3%)** | **83/90 (92.2%)** |
+| English audio OR English subs default | 73/100 (73.0%) | 84/100 (84.0%) | 84/100 (84.0%) |
+| Non-English audio default WITH English subs | 33 | 0 | 1 |
+| Playable on Tizen | 99/100 | **100/100 (100%)** | **100/100 (100%)** |
+| Picked source >30 text subs (AVPlay pixelation risk) | 2 | 1 | **0** |
+
+By category (EN audio default old -> new): ANIME 9/40 -> **35/40**, MOV_ANIM 3/8 -> **8/8**,
+MOV_EN 5/10 -> 6/10, MOV_FOREIGN 0/8 -> 1/8, TV (live-action intl) 23/34 -> **34/34**.
+
+Latency `_filter` (clean-100 Tizen): cold mean 0.10s / median 0.02s / p90 0.09s / max 2.12s;
+warm mean 0.01s / median 0.01s / max 0.28s (32 probes total across cold pass).
+
+Batch 1 (103 items incl. Maid Sama E12/E13) re-run on final build: streams 91/103 (old) -> **96/103**
+(new); EN audio default on items with streams **12.1% (11/91) -> 86.5% (83/96)**; EN-aud-or-sub
+33.0% -> 92.7% (89/96); playable **96/96 (100%)**; Maid Sama E12 & E13 both default to `tlacatlc6` English.
+
+**Combined 203 unique items (0 ID overlap):** old EN-aud default **25.1%** (51/203) -> new cold **82.3%**
+(167/203); EN-aud-or-sub **50.7%** -> **85.2%**; Tizen playable **99.5%** -> **100%** (196/196).
+
+### Live HTTP cross-platform check (`:3001`, 32 stratified items x 5 platforms, 0 HTTP 429s)
+
+| Platform | EN audio default | EN-aud-or-sub | `play=True / unknown / False` (False = known bad codec) |
+|---|---|---|---|
+| Tizen (UA + DP) | 26/32 (81.2%) | 27/32 (84.4%) | 30 / 2 / **0** |
+| iPhone (`Client="Moonfin for iOS"`) | 26/32 (81.2%) | 27/32 (84.4%) | 31 / 1 / **0** |
+| Desktop | 26/32 (81.2%) | 26/32 (81.2%) | 29 / 3 / **0** |
+| Roku (`Client="Moonfin for Roku"`) | 13/32 (40.6%) | 22/32 (68.8%) | 29 / 2 / **1** |
+| Browser (Firefox UA) | 14/32 (43.8%) | 23/32 (71.9%) | 29 / 2 / **1** |
+
+### Residual ceilings (honest limits, not silent failures)
+
+- **Unlabeled MKV audio tracks (`Language=None` tag inside container):** the main remaining non-EN-aud
+  bucket on English films/anime (`Forrest Gump`, `The Matrix`, `John Wick DUAL`, `Noragami` — often
+  `Dual` releases whose tracks carry no language tag). Playback still defaults to a real track, and
+  TV plays it; language label is absent in metadata and AIOStreams `hasTrackLists` blocks ffprobe when
+  indexers supplied subtitle tags. Fix belongs in AIOStreams `hasTrackLists` (require `audioTracks`
+  rather than `subtitleTracks` for skipping ffprobe), not guessed ranking.
+- **Foreign films with no English dub (`poolEN=0`) and unsubbed-only pools:** some non-English titles
+  (Decision to Leave, Pan's Labyrinth, RRR) have zero verified English-audio sources and `subs_n=0`
+  subtitle rows on raw pools (container subtitle rows omitted by indexers). When English audio truly
+  does not exist and a full English sub track is known, `_fix_tv_subtitles` defaults it (Band 2).
+- **Roku/browser EN-aud default lower than Tizen/iOS:** both still land on untagged (`Language=None`)
+  audio more often because known AC3/DTS audio is filtered out for their decoders; codec playability
+  remains ~99% (`play=False` 1/32 on each).
