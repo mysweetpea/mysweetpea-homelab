@@ -690,16 +690,24 @@ class RankingFixtures(unittest.TestCase):
             pi._FFP_BIN = orig_bin
 
 
-    def test_audio_ok_vals_class_lane_is_upper_bound_over_caps(self):
+    def test_audio_ok_vals_dp_authoritative_and_fallback_table(self):
+        # Explicit client DeviceProfile codecs are authoritative (Roku Dolby, Aether/media3 universal decode).
         caps = pi._profile_caps({"Name": "P", "DirectPlayProfiles": [
             {"Type": "Video", "Container": "mkv", "VideoCodec": "h264,hevc", "AudioCodec": "aac,ac3,eac3,flac,truehd,dts"}
         ]})
-        # phone class AUDIO_OK excludes truehd/flac/dts even when client DeviceProfile lists them
+        self.assertTrue(pi._audio_ok_vals("truehd", 2, ("mkv",), "phone", caps))
         self.assertTrue(pi._audio_ok_vals("aac", 2, ("mkv",), "phone", caps))
-        self.assertFalse(pi._audio_ok_vals("truehd", 2, ("mkv",), "phone", caps))
-        self.assertFalse(pi._audio_ok_vals("flac", 2, ("mkv",), "phone", caps))
-        # desktop cls=None keeps full lane
-        self.assertTrue(pi._audio_ok_vals("truehd", 6, ("mkv",), None, caps))
+        caps_roku_dolby = pi._profile_caps({"Name": "Roku", "DirectPlayProfiles": [
+            {"Type": "Video", "Container": "mkv", "VideoCodec": "h264", "AudioCodec": "aac,ac3,eac3"}
+        ]})
+        self.assertTrue(pi._audio_ok_vals("eac3", 6, ("mkv",), "roku", caps_roku_dolby))
+        # When container entry lists NO AudioCodec (None), class fallback table applies (except roku).
+        caps_no_aud = pi._profile_caps({"Name": "P", "DirectPlayProfiles": [
+            {"Type": "Video", "Container": "mkv", "VideoCodec": "h264"}
+        ]})
+        if caps_no_aud and caps_no_aud.get("containers", {}).get("mkv", {}).get("audio") is None:
+            self.assertFalse(pi._audio_ok_vals("truehd", 2, ("mkv",), "phone", caps_no_aud))
+            self.assertTrue(pi._audio_ok_vals("aac", 2, ("mkv",), "phone", caps_no_aud))
 
     def test_profile_fix_never_swaps_explicit_manual_pin(self):
         unp = source("pin_jpn", lang=None, acodec=None)

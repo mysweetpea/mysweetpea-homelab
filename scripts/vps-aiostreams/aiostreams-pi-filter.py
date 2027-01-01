@@ -2017,7 +2017,7 @@ def _audio_ok_vals(acodec, ach, containers, cls, caps):
             return False
         if lim and ach > lim:
             return False
-        if cls in AUDIO_OK and acodec not in AUDIO_OK[cls]:
+        if (entry is None or entry["audio"] is None) and cls != "roku" and acodec not in AUDIO_OK.get(cls, ()):
             return False
         return True
     return acodec in AUDIO_OK.get(cls, ())
