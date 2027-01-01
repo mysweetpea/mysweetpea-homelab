@@ -1,0 +1,11 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: msp-apache-prefork
+  namespace: private
+  labels:
+    app: nextcloud
+data:
+  zz-msp-prefork.conf: "<IfModule mpm_prefork_module>\n  StartServers 5\n  MinSpareServers\
+    \ 5\n  MaxSpareServers 12\n  ServerLimit 40\n  MaxRequestWorkers 40\n  MaxConnectionsPerChild\
+    \ 500\n</IfModule>\n"
