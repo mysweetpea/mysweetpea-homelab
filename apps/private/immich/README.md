@@ -80,3 +80,9 @@ PVC, `occ files:scan --path="<uid>/files/Immich Media"`, `POST /api/libraries/<i
 then check `asset` (status active) and `asset_file` (rows of type `preview` +
 `thumbnail`). Thumbnail/original via the API need a **user session** — the
 break-glass key only carries `systemConfig.update` and 403s on assets.
+
+## Pure-viewer enforcement & DR bootstrap (2026-12-31)
+
+- Public traffic (`photos.mysweetpea.cc` -> Cloudflare Tunnel -> Traefik `IngressRoute/immich`) targets Service `immich-lb:2283`, whose selector now points at `immich-viewer-proxy` (2 replicas, nginx `limit_except GET HEAD` on `/api/assets`, `/api/asset-files`, `/api/trash`, `/api/uploads` -> 403 on all asset/upload/trash mutations before they reach Immich). `immich-server` ClusterIP stays direct for internal admin/Gardener calls.
+- `system-config` (`passwordLogin.enabled=false`, `oauth.enabled=true`, `oauth.defaultStorageQuota=0`, `passkey.enabled=false`, `server.publicUsers=false`, `library.scan.cronExpression=*/30 * * * *`, `nightlyTasks.startTime=09:00` UTC, `theme.customCss`) lives ONLY in Postgres. After a fresh DB restore, run `python3 scripts/immich/bootstrap-policy.py --apply` from PC BEFORE pointing members at it. OAuth `clientId`/`clientSecret` must also be restored from the Authentik `immich` provider (or admin UI) on a full DB rebuild.
+- Gardener (`apps/private/gardener/gardener.py`) enqueues `POST /api/libraries/<id>/scan` immediately when it creates a member's library, so new members do not wait for the 30-minute scan cron.
