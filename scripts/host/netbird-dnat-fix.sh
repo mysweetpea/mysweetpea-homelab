@@ -24,18 +24,19 @@ else
 fi
 
 SPEC="-i wt0 -m conntrack --ctstate DNAT -j ACCEPT"
+ipt() { "$IPT" -w 5 "$@"; }
 
 # Remove any earlier filter-FORWARD override so filter chain stays stock.
-while $IPT -C FORWARD $SPEC 2>/dev/null; do
-  $IPT -D FORWARD $SPEC 2>/dev/null || break
+while ipt -C FORWARD $SPEC 2>/dev/null; do
+  ipt -D FORWARD $SPEC 2>/dev/null || break
 done
 
 # Delete our rule FIRST, then count current DROP position so reruns are a true fixed point.
-while $IPT -t mangle -C FORWARD $SPEC 2>/dev/null; do
-  $IPT -t mangle -D FORWARD $SPEC 2>/dev/null || break
+while ipt -t mangle -C FORWARD $SPEC 2>/dev/null; do
+  ipt -t mangle -D FORWARD $SPEC 2>/dev/null || break
 done
 
-pos=$($IPT -t mangle -S FORWARD 2>/dev/null | awk '
+pos=$(ipt -t mangle -S FORWARD 2>/dev/null | awk '
   /^-A FORWARD / { n++ }
   /-A FORWARD -i wt0 .*ctstate DNAT .* -j DROP/ { print n; exit }
 ')
@@ -43,5 +44,5 @@ case "${pos:-}" in
   ''|*[!0-9]*) exit 0 ;;
 esac
 if [ "$pos" -ge 1 ]; then
-  $IPT -t mangle -I FORWARD "$pos" $SPEC
+  ipt -t mangle -I FORWARD "$pos" $SPEC
 fi
