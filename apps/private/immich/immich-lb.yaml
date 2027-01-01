@@ -19,7 +19,7 @@ spec:
       port: 2283
       targetPort: 2283
       protocol: TCP
+  # Route ALL member traffic (Cloudflare Tunnel -> Traefik -> IngressRoute immich) through
+  # immich-viewer-proxy (nginx pure-viewer policy enforcer -> immich-server).
   selector:
-    app.kubernetes.io/controller: main
-    app.kubernetes.io/instance: immich
-    app.kubernetes.io/name: server
+    app: immich-viewer-proxy
