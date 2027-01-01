@@ -1300,5 +1300,147 @@ class RankingFixtures(unittest.TestCase):
             pi._orig_lang, pi._upstream_probe_pi, pi._probe_budget_take = orig_fn, orig_up, orig_bud
 
 
+    def test_ul_available_preferred_over_uncached_in_same_band_and_subband(self):
+        orig_ul = pi._ul_index
+        c_fn, u_fn = "Release.Cached.1080p.x264-B", "Release.Uncached.1080p.x264-A"
+        try:
+            # Same release stem shape, only filename differs so _ul_index matches only c1
+            pi._ul_index = lambda: {}
+            c0 = source("c1", acodec="aac", lang="eng", width=1920, bitrate=4000000, meta={"filename": c_fn})
+            u0 = source("u1", acodec="aac", lang="eng", width=1920, bitrate=4300000, meta={"filename": u_fn})
+            r_no_ul = self.fix([c0, u0])
+            self.assertEqual(r_no_ul, ["u1", "c1"])  # higher bitrate tie-break wins without cache pref
+
+            pi._ul_index = lambda: {"release.cached.1080p.x264-b": {"available"}}
+            c1 = source("c1", acodec="aac", lang="eng", width=1920, bitrate=4000000, meta={"filename": c_fn})
+            u1 = source("u1", acodec="aac", lang="eng", width=1920, bitrate=4300000, meta={"filename": u_fn})
+            cinfo, uinfo = pi._inspect_source(c1), pi._inspect_source(u1)
+            self.assertEqual(pi._lang_band_info(cinfo, "tizen", "ja", None), pi._lang_band_info(uinfo, "tizen", "ja", None))
+            pi._MI_DISABLE = False
+            pi._ul_index = lambda: {}
+            r_base = pi._src_rank(c1, "tizen", "ja") or 0
+            pi._ul_index = lambda: {"release.cached.1080p.x264-b": {"available"}}
+            r_boost = pi._src_rank(c1, "tizen", "ja") or 0
+            self.assertEqual((r_base // 50_000) * 50_000, (r_boost // 50_000) * 50_000)
+            self.assertEqual(r_boost - r_base, 6)
+            pi._MI_DISABLE = True
+
+            r_ul = self.fix([c1, u1])
+            self.assertEqual(r_ul, ["c1", "u1"])
+        finally:
+            pi._ul_index = orig_ul
+            pi._MI_DISABLE = True
+
+    def test_ul_cached_non_english_never_beats_uncached_english_or_en_subs(self):
+        orig_ul = pi._ul_index
+        try:
+            ul = {"anime.show.s01e01.jpn.cached-group": {"available"}}
+            pi._ul_index = lambda: ul
+            cached_jpn = source("cached_jpn", lang="jpn", meta={"filename": "Anime.Show.S01E01.JPN.cached-GROUP"})
+            en_audio = source("en_audio", lang="jpn", eng_audio=True, meta={"filename": "Anime.Show.S01E01.DUAL.uncached-GROUP"})
+            en_sub = source("en_sub", lang="jpn", eng_subs=True, meta={"filename": "Anime.Show.S01E01.SUB.uncached-GROUP"})
+            order = self.fix([en_sub, cached_jpn, en_audio], ua=TIZEN_UA)
+            self.assertEqual(order[0], "en_audio", order)
+            self.assertLess(order.index("en_sub"), order.index("cached_jpn"), order)
+            # Assert exact (band, sub_band) of cached_jpn did not move: compute rank with ul and without ul
+            pi._MI_DISABLE = False
+            pi._ul_index = lambda: {}
+            r_no = pi._src_rank(cached_jpn, "tizen", "ja", subs_cap=False)
+            pi._ul_index = lambda: ul
+            r_yes = pi._src_rank(cached_jpn, "tizen", "ja", subs_cap=False)
+            self.assertEqual((r_no // 50_000) * 50_000, (r_yes // 50_000) * 50_000)
+            self.assertEqual(r_yes - r_no, 6)
+        finally:
+            pi._ul_index = orig_ul
+            pi._MI_DISABLE = True
+
+    def test_ul_failed_demoted_below_non_failed_and_never_blanks(self):
+        orig_ul = pi._ul_index
+        try:
+            # mixed rows: available+failed stem is treated 'available'; failed+degraded is neutral; pure failed is 'failed'
+            ul = {
+                "rel.failed.only": {"failed"},
+                "rel.mixed.avail": {"available", "failed"},
+                "rel.mixed.deg": {"failed", "degraded"},
+                "rel.good": {"degraded"},
+            }
+            pi._ul_index = lambda: ul
+            pi._MI_DISABLE = False
+            s_fail = source("f1", acodec="aac", lang="eng", bitrate=9000000, meta={"filename": "Rel.Failed.Only.mkv"})
+            s_mix_d = source("m1", acodec="aac", lang="eng", bitrate=9000000, meta={"filename": "Rel.Mixed.Deg"})
+            s_good = source("g1", acodec="aac", lang="eng", bitrate=8000000, meta={"filename": "Rel.Good"})
+            self.assertEqual(pi._ul_state(pi._inspect_source(s_fail)), "failed")
+            self.assertIsNone(pi._ul_state(pi._inspect_source(s_mix_d)))
+            pi._ul_index = lambda: {}
+            rf0 = pi._src_rank(s_fail, None, "en")
+            pi._ul_index = lambda: ul
+            rf1 = pi._src_rank(s_fail, None, "en")
+            self.assertEqual((rf0 // 50_000) * 50_000, (rf1 // 50_000) * 50_000)
+            pi._ul_index = lambda: ul
+            # pure failed is below good in same band & sub_band despite higher bitrate
+            order = self.fix([s_fail, s_good], ua="Mozilla/5.0 (iPhone) Moonfin/3.1.1")
+            self.assertLess(order.index("g1"), order.index("f1"), order)
+            # all-failed pool is never blanked and all returned
+            all_f = [s_fail, source("f2", acodec="aac", lang="eng", meta={"filename": "Rel.Failed.Only"})]
+            order2 = self.fix(all_f, ua="Mozilla/5.0 (iPhone) Moonfin/3.1.1")
+            self.assertEqual(len(order2), 2)
+            # Negative-rank neutral in the SAME (band, sub_band) still beats failed
+            pi._ul_index = lambda: {}
+            nf_a = source("na", acodec="dts", lang="eng", width=640, channels=6, meta={"filename": "Neutral.Neg.A"})
+            nf_b = source("nb", acodec="dts", lang="eng", width=640, channels=6, meta={"filename": "Failed.Neg.B"})
+            rn0 = pi._src_rank_info(pi._inspect_source(nf_a), "phone", "ja", caps=None, video_only=True)
+            rb0 = pi._src_rank_info(pi._inspect_source(nf_b), "phone", "ja", caps=None, video_only=True)
+            pi._ul_index = lambda: {"failed.neg.b": {"failed"}}
+            rb1 = pi._src_rank_info(pi._inspect_source(nf_b), "phone", "ja", caps=None, video_only=True)
+            self.assertIsNotNone(rn0)
+            self.assertIsNotNone(rb0)
+            self.assertEqual(rn0 // 50_000, rb0 // 50_000)
+            self.assertEqual(rb0 // 50_000, rb1 // 50_000)
+            self.assertGreater(rn0, rb1)
+            self.assertNotEqual(rb0, rb1)
+        finally:
+            pi._ul_index = orig_ul
+            pi._MI_DISABLE = True
+
+    def test_ul_sqlite_fail_open_and_disable(self):
+        orig_db, orig_ts, orig_idx, orig_dis = pi._MI_DB, pi._UL_INDEX_TS, pi._UL_INDEX, pi._MI_DISABLE
+        try:
+            pi._MI_DB = "/nonexistent/path/to/missing.sqlite"
+            pi._UL_INDEX_TS = 0.0
+            pi._UL_INDEX = {}
+            pi._MI_DISABLE = False
+            self.assertEqual(pi._ul_index(), {})
+            pi._MI_DISABLE = True
+            self.assertEqual(pi._ul_index(), {})
+            # ranking identical when _MI_DISABLE True vs False with broken db
+            s1 = source("a1", acodec="aac", lang="eng", bitrate=8000000, meta={"filename": "Show.Real.Name.1080p-GROUP"})
+            s2 = source("b1", acodec="aac", lang="eng", bitrate=4000000, meta={"filename": "Other.Real.Name.1080p-GROUP"})
+            r_dis = self.fix([s1, s2])
+            pi._MI_DISABLE = False
+            pi._UL_INDEX_TS = 0.0
+            pi._UL_INDEX = {}
+            r_broken = self.fix([s1, s2])
+            self.assertEqual(r_dis, r_broken)
+        finally:
+            pi._MI_DB, pi._UL_INDEX_TS, pi._UL_INDEX, pi._MI_DISABLE = orig_db, orig_ts, orig_idx, orig_dis
+
+    def test_ul_media_source_count_and_pin_untouched(self):
+        orig_ul = pi._ul_index
+        pi._ul_index = lambda: {"rel.cached.mkv": {"available"}}
+        try:
+            c = source("c1", acodec="aac", lang="eng", bitrate=2000000, meta={"filename": "Rel.Cached.mkv"})
+            u = source("u1", acodec="aac", lang="eng", bitrate=9000000, meta={"filename": "Rel.Other"})
+            payload = {"Id": "i" * 32, "MediaSources": [c, u], "MediaSourceCount": 2}
+            pi._fix_media_sources(payload, "Mozilla/5.0 (iPhone) Moonfin/3.1.1", 'Client="Moonfin for iOS"')
+            self.assertEqual(payload["MediaSourceCount"], len(payload["MediaSources"]))
+            self.assertEqual({m["Id"] for m in payload["MediaSources"]}, {"c1", "u1"})
+            # explicit pin to u1 is still recognized by _pinned_source_id (never swallowed)
+            pin = "b" + "1" * 31
+            pbody = json.dumps({"MediaSourceId": pin}).encode()
+            self.assertTrue(pi._pinned_source_id(f"/jellyfin/Items/{'i'*32}/PlaybackInfo?mediaSourceId={pin}", pbody))
+        finally:
+            pi._ul_index = orig_ul
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

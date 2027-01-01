@@ -1460,6 +1460,58 @@ def _mi_stem(name):
     return s.strip().lower()
 
 
+_UL_INDEX = {}
+_UL_INDEX_TS = 0.0
+_UL_INDEX_LOCK = threading.Lock()
+
+
+def _ul_index():
+    """stem -> set(status) from AIOStreams usenet_library (local read-only SQLite, 60s cache, fail-open)."""
+    global _UL_INDEX, _UL_INDEX_TS
+    if _MI_DISABLE:
+        return {}
+    now = time.monotonic()
+    if now - _UL_INDEX_TS < 60.0:
+        return _UL_INDEX
+    if not _UL_INDEX_LOCK.acquire(blocking=False):
+        return _UL_INDEX
+    try:
+        if time.monotonic() - _UL_INDEX_TS < 60.0:
+            return _UL_INDEX
+        idx = {}
+        conn = sqlite3.connect("file:%s?mode=ro" % _MI_DB, uri=True, timeout=2)
+        try:
+            for nm, st in conn.execute("SELECT name, status FROM usenet_library"):
+                st_n = _mi_stem(nm)
+                if len(st_n) >= 8:
+                    idx.setdefault(st_n, set()).add(str(st or ""))
+        finally:
+            conn.close()
+        _UL_INDEX = idx
+        _UL_INDEX_TS = time.monotonic()
+    except Exception:
+        # Keep last good index (empty initially); retry after 15s backoff
+        _UL_INDEX_TS = time.monotonic() - 45.0
+    finally:
+        _UL_INDEX_LOCK.release()
+    return _UL_INDEX
+
+
+def _ul_state(info):
+    """'available' if cached & imported in usenet_library, 'failed' if every library row for this release failed, else None."""
+    st_n = info.get("ul_stem") or ""
+    if not st_n:
+        return None
+    sts = _ul_index().get(st_n)
+    if not sts:
+        return None
+    if "available" in sts:
+        return "available"
+    if "failed" in sts and not (sts - {"failed"}):
+        return "failed"
+    return None
+
+
 def _mi_index():
     global _MI_INDEX, _MI_INDEX_TS
     if _MI_DISABLE:
@@ -1924,6 +1976,7 @@ def _inspect_source(ms):
         "dual_only": dual_ok,
         "en_sub_tag": en_sub_tag,
         "msid": _ms_msid(ms),
+        "ul_stem": _mi_stem(fn_src),
         "jpn_only_fn": (bool(re.search(r"(?:^|[._\s\[])jpn(?:$|[._\s\]])", fn_l)) and not dual_ok and "en" not in meta_codes),
     }
 
@@ -2308,7 +2361,17 @@ def _src_rank_info(info, cls, orig_lang=None, prefer_eng=False, caps=None,
 
     rank += _stream_quality_bonus(info, trusted or frozenset(), bitrate_cap=bitrate_cap)
     rank += bonus
-    return band * 1_000_000 + sub_band * 50_000 + rank
+    # Soft preference for NZBs already imported ('available') in AIOStreams' usenet library (+6), and push
+    # known-'failed' ones below every non-failed source of the SAME (band, sub_band). Both maps are strictly
+    # increasing (positive slopes, no flattening) and stay inside sub_band's [0, 50000) stride, so band and
+    # sub_band (language/hint/Tizen tiers) never move.
+    base = band * 1_000_000 + sub_band * 50_000
+    _uls = _ul_state(info)
+    if _uls == "failed":
+        return base + (max(-200, min(200, rank)) + 200) * 4
+    if _uls == "available":
+        rank += 6
+    return base + 5_000 + max(-200, min(200, rank))
 
 
 def _src_rank(ms, cls, orig_lang=None, prefer_eng=False, caps=None,
