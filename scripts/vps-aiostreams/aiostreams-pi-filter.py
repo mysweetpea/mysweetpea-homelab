@@ -2017,7 +2017,7 @@ def _audio_ok_vals(acodec, ach, containers, cls, caps):
             return False
         if lim and ach > lim:
             return False
-        if (entry is None or entry["audio"] is None) and cls != "roku" and acodec not in AUDIO_OK.get(cls, ()):
+        if cls in AUDIO_OK and acodec not in AUDIO_OK[cls]:
             return False
         return True
     return acodec in AUDIO_OK.get(cls, ())
@@ -2317,6 +2317,25 @@ def _fix_media_sources(j, ua, auth="", item_hint=None, caps=None):
         return hydrated
 
     ordered_keep = [s for _, _, s, _ in sorted(good, key=lambda t: (-t[0], _tie_key(t[3], t[2]), t[1]))]
+    # Retain unprobed unknown-audio candidates (Codec=None on stub MediaStreams) in the tail so
+    # PlaybackInfo _verify_unpinned_pick can still probe them — otherwise having one known-audio
+    # Japanese source in `good` silently deletes every unprobed Dual/DUBBED candidate before probing.
+    keep_ids_pre = {id(x) for x in ordered_keep}
+    tail_unknown = []
+    for idx_u, (s_u, info_u) in enumerate(zip(ms, infos)):
+        if id(s_u) in keep_ids_pre:
+            continue
+        if info_u.get("is_placeholder") or info_u.get("acodec") or info_u.get("en_audio"):
+            continue
+        if not _video_ok(info_u, cls, caps):
+            continue
+        if cls == "tizen" and info_u.get("nsub", 0) > TIZEN_MAX_TEXT_TRACKS:
+            continue
+        r_vu = _src_rank_info(info_u, cls, orig, prefer_eng, caps, video_only=True, subs_cap=True,
+                              trusted=trusted, bitrate_cap=br_cap) or 0
+        tail_unknown.append((r_vu, idx_u, s_u))
+    tail_unknown.sort(key=lambda t: (-t[0], _tie_key(_inspect_source(t[2]), t[2]), t[1]))
+    ordered_keep = ordered_keep + [t[2] for t in tail_unknown]
     seen_rel = set()
     dedup_keep = []
     for _s_k in ordered_keep:
@@ -3536,8 +3555,11 @@ def _probe_codec_playable(cands, cls, caps, path, auth, ua, api_key, req_body, m
 
 
 def _profile_fix_playbackinfo(j, path, ua, auth, caps, primed_item=None, req_body=None):
-    """Swap a pinned/top source this device cannot direct-play for one it can."""
+    """Swap a pinned/top source this device cannot direct-play for one it can.
+    Explicit user MediaSourceId picks are NEVER swapped (manual version selection is sacred)."""
     if not isinstance(j, dict):
+        return False
+    if _pinned_source_id(path, req_body):
         return False
     p0 = path.split("?", 1)[0]
     if not p0.rstrip("/").lower().endswith("/playbackinfo"):
@@ -4472,9 +4494,10 @@ def _selftest():
     assert _fix_media_sources(fb2, "Roku/DVP-16.0 (16.0.4.853-51)", caps=pcaps) is True
     assert [s["Id"] for s in fb2["MediaSources"]] == ["h264dd"]
     # unknown-audio 1080p must not beat a known-good 720p AAC source on Roku
+    # (unknown-audio video-playable candidates stay behind known-good sources so PlaybackInfo probing can try them)
     mix = {"MediaSources": [_cap_src("unk1080", "h264", "", 6, 1920), _cap_src("aac720", "h264", "aac", 2, 1280)]}
     assert _fix_media_sources(mix, "Roku/DVP-16.0 (16.0.4.853-51)", caps=pcaps) is True
-    assert [s["Id"] for s in mix["MediaSources"]] == ["aac720"], [s["Id"] for s in mix["MediaSources"]]
+    assert mix["MediaSources"][0]["Id"] == "aac720", [s["Id"] for s in mix["MediaSources"]]
     # Search API stream -> MediaSource (uncapped fallback for titles whose
     # playable release sits past the version cap)
     sm = {"type": "usenet", "url": "https://x/y", "filename": "Movie.720p.WEBRip.x264-GRP",

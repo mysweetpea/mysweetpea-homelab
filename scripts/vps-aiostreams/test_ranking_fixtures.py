@@ -689,6 +689,51 @@ class RankingFixtures(unittest.TestCase):
         finally:
             pi._FFP_BIN = orig_bin
 
+
+    def test_audio_ok_vals_class_lane_is_upper_bound_over_caps(self):
+        caps = pi._profile_caps({"Name": "P", "DirectPlayProfiles": [
+            {"Type": "Video", "Container": "mkv", "VideoCodec": "h264,hevc", "AudioCodec": "aac,ac3,eac3,flac,truehd,dts"}
+        ]})
+        # phone class AUDIO_OK excludes truehd/flac/dts even when client DeviceProfile lists them
+        self.assertTrue(pi._audio_ok_vals("aac", 2, ("mkv",), "phone", caps))
+        self.assertFalse(pi._audio_ok_vals("truehd", 2, ("mkv",), "phone", caps))
+        self.assertFalse(pi._audio_ok_vals("flac", 2, ("mkv",), "phone", caps))
+        # desktop cls=None keeps full lane
+        self.assertTrue(pi._audio_ok_vals("truehd", 6, ("mkv",), None, caps))
+
+    def test_profile_fix_never_swaps_explicit_manual_pin(self):
+        unp = source("pin_jpn", lang=None, acodec=None)
+        unp["MediaStreams"] = [{"Type": "Video", "Codec": "h264", "Width": 1920, "Height": 1080, "Index": 0},
+                               {"Type": "Audio", "Language": "jpn", "Codec": "aac", "Channels": 2, "Index": 1, "IsDefault": True}]
+        unp["DefaultAudioStreamIndex"] = 1
+        en = source("en_pick", lang="eng", acodec="aac")
+        j = {"MediaSources": [unp, en]}
+        rb = json.dumps({"EnableDirectPlay": True, "MediaSourceId": unp["Id"]}).encode()
+        changed = pi._profile_fix_playbackinfo(j, "/jellyfin/u/t/Items/" + "b" * 32 + "/PlaybackInfo",
+                                              'Mozilla/5.0 (compatible; Moonfin/3.2.0)',
+                                              'MediaBrowser Token="t", Client="Moonfin for iOS"', None, req_body=rb)
+        self.assertFalse(changed)
+        self.assertEqual(j["MediaSources"][0]["Id"], unp["Id"])
+
+    def test_fix_media_sources_retains_unprobed_unknown_audio_for_later_probe(self):
+        # Pool with one known-audio Japanese+subs source AND one unprobed Dual candidate:
+        # unprobed candidate must stay in MediaSources tail on restricted classes so _verify can probe it.
+        a = source("unp_dual", lang=None, acodec=None)
+        a["aiostreams"] = dict(a.get("aiostreams") or {}, filename="Show.S01E01.Dual.mkv", languages=["Dual Audio"])
+        b = source("jpn_sub", lang="jpn", acodec="aac")
+        b["MediaStreams"].append({"Type": "Subtitle", "Language": "eng", "Codec": "subrip", "IsForced": False, "Index": 3, "IsTextSubtitleStream": True})
+        for cls_ua, cls_auth in [
+            ("Mozilla/5.0 (SMART-TV; LINUX; Tizen 4.0) Tizen", 'MediaBrowser Client="Moonfin for Tizen", Token="t"'),
+            ("Roku/DVP-16.0", 'MediaBrowser Client="Moonfin Roku", Token="t"'),
+            ("Mozilla/5.0 (compatible; Moonfin/3.2.0)", 'MediaBrowser Client="Moonfin for iOS", Token="t"'),
+        ]:
+            j = {"MediaSources": [copy.deepcopy(a), copy.deepcopy(b)]}
+            pi._ITEM_ORIG.set(pi._norm_guid("u" * 32), "ja", 60)
+            pi._fix_media_sources(j, cls_ua, cls_auth, "u" * 32, caps=None)
+            ids = [m.get("Id") for m in j["MediaSources"] if m.get("Type") != "Placeholder"]
+            self.assertIn("unp_dual", ids, f"unprobed dual dropped for {cls_auth}")
+            self.assertIn("jpn_sub", ids)
+
     def test_probe_budget_limit_stops_probing_gracefully(self):
         now = pi.time.monotonic()
         with pi._PROBE_BUDGET_LOCK:
