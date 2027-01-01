@@ -36,11 +36,11 @@ controllers:
               name: cloudflared-token
               key: tunnel-token
         resources:
-          # Limits-only: cluster CPU/mem committed (~99%); 50m request + anti-affinity
-          # left the 2nd replica unschedulable
+          # Measured idle ~4-9m CPU / ~19MiB RAM; 25m request reserves a real floor
+          # without squeezing anti-affinity scheduling (node CPU requests ~26-41%).
           requests:
-            cpu: 1m
-            memory: 16Mi
+            cpu: 25m
+            memory: 32Mi
           limits:
             cpu: 250m
             memory: 256Mi
@@ -69,10 +69,18 @@ controllers:
             - ALL
           runAsNonRoot: true
           runAsUser: 65532
-podDisruptionBudget:
-  main:
-    enabled: true
-    minAvailable: 1
+rawResources:
+  pdb:
+    apiVersion: policy/v1
+    kind: PodDisruptionBudget
+    nameOverride: cloudflared
+    spec:
+      minAvailable: 1
+      selector:
+        matchLabels:
+          app.kubernetes.io/component: main
+          app.kubernetes.io/instance: cloudflared
+          app.kubernetes.io/name: cloudflared
 service:
   main:
     controller: main
