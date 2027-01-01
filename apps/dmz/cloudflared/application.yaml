@@ -29,6 +29,10 @@ spec:
   - repoURL: https://github.com/mysweetpea/mysweetpea-homelab.git
     targetRevision: main
     ref: values
+  # PodDisruptionBudget (app-template 3.7.3 has no native PDB renderer)
+  - repoURL: https://github.com/mysweetpea/mysweetpea-homelab.git
+    targetRevision: main
+    path: apps/dmz/cloudflared/manifests
   syncPolicy:
     automated:
       prune: true
