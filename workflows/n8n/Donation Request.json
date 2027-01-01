@@ -28,7 +28,7 @@
         0
       ],
       "parameters": {
-        "jsCode": "const d = $input.first().json.body || {};\nlet err = null;\nif (!d.name || d.name.length < 2) err = 'Name is required (min 2 characters)';\nelse if (!d.email || !/^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$/.test(d.email)) err = \"Valid email is required\";\nelse if (!d.username || !/^[a-zA-Z0-9_]{3,}$/.test(d.username)) err = \"Username must be 3+ alphanumeric/underscore chars\";\nelse if (!d.crypto_type) err = \"Cryptocurrency type is required\";\nreturn [{json: {...d, validation_error: err}}];"
+        "jsCode": "const d = $input.first().json.body || {};\nlet err = null;\nif (!d.name || d.name.length < 2) err = 'Name is required (min 2 characters)';\nelse if (!d.email || !/^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$/.test(d.email)) err = \"Valid email is required\";\nelse if (!d.username || !/^[a-zA-Z0-9_]{3,}$/.test(d.username)) err = \"Username must be 3+ alphanumeric/underscore chars\";\nelse if (!d.crypto_type) err = \"Cryptocurrency type is required\";\nelse if (d.covenant_accepted !== true) err = \"Please confirm the covenant before submitting\";\nreturn [{json: {...d, validation_error: err}}];"
       }
     },
     {
@@ -415,19 +415,15 @@
   "active": true,
   "settings": {
     "executionOrder": "v1",
-    "binaryMode": "separate",
     "availableInMCP": false,
     "timeSavedMode": "fixed",
     "errorWorkflow": "YmNLHxwFisdS4lqA",
     "callerPolicy": "workflowsFromSameOwner"
   },
-  "versionId": "c4b3d974-174e-4ea6-8160-74ea5bf67d7c",
-  "meta": {
-    "templateCredsSetupCompleted": true,
-    "instanceId": "fbcbb570d3c4d02836cf7b18fe1c11743532a362cdeb07b67a4d9dc4b22c3cf9"
-  },
+  "versionId": "9a1819e1-affe-434f-b8a3-c9d87ce40f7b",
+  "meta": null,
   "nodeGroups": [],
-  "id": "ZokXpRL6Krh707cD",
+  "id": "rKSYKZ3Xv9WfaZyO",
   "tags": [],
-  "versionCounter": 15
+  "versionCounter": 18
 }

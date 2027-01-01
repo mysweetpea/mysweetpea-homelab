@@ -227,29 +227,6 @@
       "onError": "continueErrorOutput"
     },
     {
-      "id": "7404dd44-b30c-4af0-a891-66ba671e6010",
-      "name": "Mark Code Used",
-      "type": "n8n-nodes-base.postgres",
-      "position": [
-        2640,
-        0
-      ],
-      "parameters": {
-        "query": "UPDATE invite_codes SET used = true, used_by = $1, used_at = NOW() WHERE id = $2;",
-        "options": {
-          "queryReplacement": "={{ [ $('Validate Input').first().json.username, $('Check Code').first().json.id ] }}"
-        },
-        "operation": "executeQuery"
-      },
-      "credentials": {
-        "postgres": {
-          "id": "yPSJ6t0yTl3JfbWz",
-          "name": "Postgres"
-        }
-      },
-      "typeVersion": 2.3
-    },
-    {
       "id": "875e9bb3-faee-4f03-9428-f8a3dd962178",
       "name": "Update Donor",
       "type": "n8n-nodes-base.postgres",
@@ -639,6 +616,127 @@
         "responseBody": "={{ JSON.stringify({ok: false, msg: 'That password appears in known data breaches — please choose a different one.'}) }}"
       },
       "typeVersion": 1.1
+    },
+    {
+      "id": "85fef5a7-e60e-4584-9149-a3a807f07a82",
+      "name": "Claim Code",
+      "type": "n8n-nodes-base.postgres",
+      "position": [
+        1290,
+        -220
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH claimed AS (\n  UPDATE invite_codes SET used = true, used_by = $1, used_at = NOW()\n  WHERE id = $2 AND coalesce(used, false) = false\n  RETURNING id\n)\nSELECT (SELECT count(*) FROM claimed) = 1 AS claimed;",
+        "options": {
+          "queryReplacement": "={{ [ $('Validate Input').first().json.username, $('Check Code').first().json.id ] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "yPSJ6t0yTl3JfbWz",
+          "name": "Postgres"
+        }
+      },
+      "typeVersion": 2.3
+    },
+    {
+      "id": "7ca10312-1c1b-4cfd-b347-66e87c3ff564",
+      "name": "Code Claimed?",
+      "type": "n8n-nodes-base.if",
+      "position": [
+        1490,
+        -220
+      ],
+      "parameters": {
+        "options": {},
+        "conditions": {
+          "options": {
+            "version": 1,
+            "leftValue": "",
+            "caseSensitive": true,
+            "typeValidation": "strict"
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "c-claimed",
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              },
+              "leftValue": "={{ $json.claimed }}",
+              "rightValue": true
+            }
+          ]
+        }
+      },
+      "typeVersion": 2
+    },
+    {
+      "id": "b477f65e-99f5-4dd3-b039-153027b938fe",
+      "name": "Code Already Used",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "position": [
+        1690,
+        -100
+      ],
+      "parameters": {
+        "options": {
+          "responseCode": 400
+        },
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ok: false, msg: 'This invite code has already been used. If you already have an account, sign in on the dashboard, or email support@mysweetpea.cc.'}) }}"
+      },
+      "typeVersion": 1.1
+    },
+    {
+      "id": "e7e7a1cf-4886-4fc7-b330-2b5babab9511",
+      "name": "Release Code Create Fail",
+      "type": "n8n-nodes-base.postgres",
+      "position": [
+        1490,
+        -360
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE invite_codes SET used = false, used_by = NULL, used_at = NULL WHERE id = $1;",
+        "options": {
+          "queryReplacement": "={{ [ $('Check Code').first().json.id ] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "yPSJ6t0yTl3JfbWz",
+          "name": "Postgres"
+        }
+      },
+      "typeVersion": 2.3,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "7e10e966-55d8-4911-805b-26eaa708bfd1",
+      "name": "Release Code Media Fail",
+      "type": "n8n-nodes-base.postgres",
+      "position": [
+        2350,
+        120
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE invite_codes SET used = false, used_by = NULL, used_at = NULL WHERE id = $1;",
+        "options": {
+          "queryReplacement": "={{ [ $('Check Code').first().json.id ] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "yPSJ6t0yTl3JfbWz",
+          "name": "Postgres"
+        }
+      },
+      "typeVersion": 2.3,
+      "onError": "continueRegularOutput"
     }
   ],
   "pinData": {},
@@ -658,7 +756,7 @@
       "main": [
         [
           {
-            "node": "Mark Code Used",
+            "node": "Update Donor",
             "type": "main",
             "index": 0
           }
@@ -781,17 +879,6 @@
         ]
       ]
     },
-    "Mark Code Used": {
-      "main": [
-        [
-          {
-            "node": "Update Donor",
-            "type": "main",
-            "index": 0
-          }
-        ]
-      ]
-    },
     "Validate Input": {
       "main": [
         [
@@ -825,7 +912,7 @@
         ],
         [
           {
-            "node": "Creation Failed",
+            "node": "Release Code Create Fail",
             "type": "main",
             "index": 0
           }
@@ -836,7 +923,7 @@
       "main": [
         [
           {
-            "node": "Gotify Alert",
+            "node": "Release Code Media Fail",
             "type": "main",
             "index": 0
           }
@@ -898,7 +985,7 @@
       "main": [
         [
           {
-            "node": "Create Authentik User",
+            "node": "Claim Code",
             "type": "main",
             "index": 0
           }
@@ -906,6 +993,57 @@
         [
           {
             "node": "Password Pwned Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Claim Code": {
+      "main": [
+        [
+          {
+            "node": "Code Claimed?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code Claimed?": {
+      "main": [
+        [
+          {
+            "node": "Create Authentik User",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Code Already Used",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Release Code Create Fail": {
+      "main": [
+        [
+          {
+            "node": "Creation Failed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Release Code Media Fail": {
+      "main": [
+        [
+          {
+            "node": "Gotify Alert",
             "type": "main",
             "index": 0
           }
@@ -920,13 +1058,10 @@
     "availableInMCP": false,
     "errorWorkflow": "YmNLHxwFisdS4lqA"
   },
-  "versionId": "09e494d7-f600-4fac-9c2b-34246e37ed5f",
-  "meta": {
-    "templateCredsSetupCompleted": true,
-    "instanceId": "fbcbb570d3c4d02836cf7b18fe1c11743532a362cdeb07b67a4d9dc4b22c3cf9"
-  },
+  "versionId": "3be8fd27-8d05-4e98-9aec-00ac5a4c679f",
+  "meta": null,
   "nodeGroups": [],
-  "id": "3jbowv6ymuoY0cHJ",
+  "id": "7MAu6rokN81F31kH",
   "tags": [],
-  "versionCounter": 41
+  "versionCounter": 46
 }

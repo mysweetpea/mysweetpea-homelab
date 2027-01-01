@@ -33,10 +33,25 @@ class RedemptionWorkflowTest(unittest.TestCase):
             self.assertTrue(name in self.nodes, f"missing node: {name}")
 
         self.assertEqual(self.targets("Extract PIN"), ["Media OK?"])
-        self.assertEqual(self.targets("Media OK?", 0), ["Mark Code Used"])
+        self.assertEqual(self.targets("Media OK?", 0), ["Update Donor"])
         self.assertEqual(self.targets("Media OK?", 1), ["Delete Authentik User"])
-        self.assertEqual(self.targets("Delete Authentik User"), ["Gotify Alert"])
+        self.assertEqual(self.targets("Delete Authentik User"), ["Release Code Media Fail"])
+        self.assertEqual(self.targets("Release Code Media Fail"), ["Gotify Alert"])
         self.assertEqual(self.targets("Gotify Alert"), ["Media Failed"])
+
+    def test_atomic_claim_before_user_creation(self):
+        self.assertNotIn("Mark Code Used", self.nodes)
+        self.assertEqual(self.targets("Password Clean?", 0), ["Claim Code"])
+        self.assertEqual(self.targets("Claim Code"), ["Code Claimed?"])
+        self.assertEqual(self.targets("Code Claimed?", 0), ["Create Authentik User"])
+        self.assertEqual(self.targets("Code Claimed?", 1), ["Code Already Used"])
+        self.assertEqual(self.targets("Create Authentik User", 1), ["Release Code Create Fail"])
+        self.assertEqual(self.targets("Release Code Create Fail"), ["Creation Failed"])
+        claim_q = self.nodes["Claim Code"]["parameters"]["query"]
+        self.assertIn("coalesce(used, false) = false", claim_q)
+        self.assertIn("RETURNING", claim_q)
+        claim_rep = self.nodes["Claim Code"]["parameters"]["options"]["queryReplacement"]
+        self.assertTrue(claim_rep.startswith("={{ ["), claim_rep)
 
     def test_media_failure_cannot_reach_success(self):
         seen = set()

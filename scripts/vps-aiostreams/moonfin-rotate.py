@@ -262,20 +262,31 @@ def build_row(ids, seen):
     return picked
 
 
-def view_ids(name2id, vname, token, limit=FETCH_N):
-    if not vname:            # single-sided pool entries (movie-only / series-only)
+def view_ids(name2id, vname, token, limit=FETCH_N, max_premiere=None):
+    if not vname:
         return []
     vid = name2id.get(vname)
     if not vid:
         log("WARN: view %r missing" % vname)
         return []
     try:
-        d = fetch("/Items?ParentId=%s&Limit=%d" % (urllib.parse.quote(str(vid), safe=""), limit), token=token)
-        return [i.get("Id") for i in (d.get("Items") or []) if i.get("Id")]
+        path = "/Items?ParentId=%s&Limit=%d" % (urllib.parse.quote(str(vid), safe=""), limit)
+        if max_premiere:
+            path += "&Fields=PremiereDate&MaxPremiereDate=" + urllib.parse.quote(max_premiere, safe="")
+        d = fetch(path, token=token)
+        out = []
+        for i in (d.get("Items") or []):
+            if not i.get("Id"):
+                continue
+            if max_premiere:
+                pd = str(i.get("PremiereDate") or "")[:10]
+                if not pd or pd > max_premiere:
+                    continue
+            out.append(i["Id"])
+        return out
     except Exception as exc:
         log("WARN: view fetch %r failed: %s" % (vname, exc))
         return []
-
 
 def most_played(token, wstate=None):
     """Household top titles by summed PlayCount across users (owner + personas)."""
@@ -455,7 +466,8 @@ def main():
             ids = mp
         else:
             mv, tv = s["views"]
-            ids = interleave(view_ids(name2id, mv, tok), view_ids(name2id, tv, tok))
+            cap = datetime.now(timezone.utc).date().isoformat() if s["id"] in ("msp-trending", "msp-newreleases") else None
+            ids = interleave(view_ids(name2id, mv, tok, max_premiere=cap), view_ids(name2id, tv, tok, max_premiere=cap))
         if s["kind"] == "feature" and ids:
             off = (seed * 31 + s["prio"]) % min(17, len(ids))
             ids = ids[off:] + ids[:off]

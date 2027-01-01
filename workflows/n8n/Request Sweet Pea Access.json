@@ -27,7 +27,7 @@
         0
       ],
       "parameters": {
-        "jsCode": "const d = $input.first().json.body || {};\n\n/* Coerce + normalise first: anything posted straight to the webhook used to\n   crash .trim() on non-strings (-> 500), and an untrimmed/uppercase address\n   defeated both the MX lookup and the duplicate check. */\nconst name = String(d.name ?? '').trim();\nconst email = String(d.email ?? '').trim().toLowerCase();\nconst message = String(d.message ?? '').trim();\nconst services = String(d.services ?? '').trim();\n\nlet err = null;\nif (name.length < 2) err = 'Could you add your name? (2+ characters)';\nelse if (!/^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$/.test(email)) err = 'That email does not look quite right \\u2014 mind checking it?';\nelse if (services.length > 0 && services.length < 2) err = 'Tell us a little about what you are looking for \\u2014 a few words is plenty.';\n\n// Form does not send a username - generate a unique placeholder from the email\nconst base = (email.split('@')[0] || '').toLowerCase().replace(/[^a-z0-9_]/g, '_').slice(0, 20) || 'user';\nconst username = base + '_' + Math.random().toString(36).slice(2, 6);\n\nreturn [{ json: { ...d, name, email, message, services, username, validation_error: err } }];"
+        "jsCode": "const d = $input.first().json.body || {};\n\n/* Coerce + normalise first: anything posted straight to the webhook used to\n   crash .trim() on non-strings (-> 500), and an untrimmed/uppercase address\n   defeated both the MX lookup and the duplicate check. */\nconst name = String(d.name ?? '').trim();\nconst email = String(d.email ?? '').trim().toLowerCase();\nconst message = String(d.message ?? '').trim();\nconst services = String(d.services ?? '').trim();\n\nlet err = null;\nif (name.length < 2) err = 'Could you add your name? (2+ characters)';\nelse if (!/^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$/.test(email)) err = 'That email does not look quite right \\u2014 mind checking it?';\nelse if (message.length < 20) err = 'Please add a short note about what you are looking for (at least 20 characters).';\nelse if (message.length > 500) err = 'Please keep your note under 500 characters.';\nelse if (d.covenant_accepted !== true) err = 'Please confirm the covenant before requesting access.';\nelse if (services.length > 0 && services.length < 2) err = 'Tell us a little about what you are looking for \\u2014 a few words is plenty.';\n\n// Form does not send a username - generate a unique placeholder from the email\nconst base = (email.split('@')[0] || '').toLowerCase().replace(/[^a-z0-9_]/g, '_').slice(0, 20) || 'user';\nconst username = base + '_' + Math.random().toString(36).slice(2, 6);\n\nreturn [{ json: { ...d, name, email, message, services, username, validation_error: err } }];"
       },
       "typeVersion": 2
     },
@@ -713,13 +713,13 @@
     "errorWorkflow": "YmNLHxwFisdS4lqA",
     "callerPolicy": "workflowsFromSameOwner"
   },
-  "versionId": "0c25b2be-5020-4f46-a38e-a953ef9aa9ee",
+  "versionId": "12a34f37-e305-4b4c-af03-3220f523ecad",
   "meta": {
     "templateCredsSetupCompleted": true,
     "instanceId": "fbcbb570d3c4d02836cf7b18fe1c11743532a362cdeb07b67a4d9dc4b22c3cf9"
   },
   "nodeGroups": [],
-  "id": "2nei1yFMfJ7QrPfs",
+  "id": "y1TYPN8HYrFltxJY",
   "tags": [],
-  "versionCounter": 24
+  "versionCounter": 28
 }

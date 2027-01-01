@@ -2544,6 +2544,36 @@ class Handler(BaseHTTPRequestHandler):
                              "bytes": len(raw)})
             return
 
+        # Dashboard removes a member's custom picture here so TVs fall back to
+        # AIOStreams' generated initials again instead of keeping a stale face.
+        if rel == "/Admin/Avatar" and method == "DELETE":
+            want = str(CFG.get("admin_token") or "")
+            got = self.headers.get("X-Admin-Token") or ""
+            if not want or not secrets.compare_digest(got, want):
+                self._send(403, {"error": "admin token required"})
+                return
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query or "")
+            name = str((qs.get("username") or [""])[0]).strip()
+            names = persona_directory().get("map") or {}
+            low = name.lower()
+            resolved = ""
+            for pname in names.values():
+                if str(pname).lower() == low:
+                    resolved = str(pname)
+                    break
+            slug = _avatar_slug(resolved or name)[:64]
+            removed = 0
+            if slug and _SAFE_AVATAR_SLUG_RE.match(slug):
+                adir = os.path.join(DATA_DIR, "avatars")
+                for ext in ("png", "jpg", "webp"):
+                    try:
+                        os.remove(os.path.join(adir, slug + "." + ext))
+                        removed += 1
+                    except OSError:
+                        pass
+            self._send(200, {"ok": True, "removed": removed, "slug": slug})
+            return
+
         if rel == "/Web/config.json":
             self._send(200, {"defaultServerUrl": CFG["server_url"],
                              "forcedServerUrl": None})

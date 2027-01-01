@@ -112,4 +112,46 @@ for _ in range(5):
 assert calls["n"] == first, "a failed directory refresh re-hit upstream on every request"
 assert not m._persona_dir["primary"], "a failed refresh must fail closed"
 print("ok  directory: a failed refresh backs off instead of hammering AIOStreams")
+
+# --- DELETE /Admin/Avatar clears member custom avatar safely (dashboard -> TV sync) ---
+m.CFG["admin_token"] = "unit-test-admin"
+m.persona_directory = lambda force=False: {"primary": "primary-uid", "map": {"uid-k": "Komal"}, "ts": 1e18, "fail_ts": 0}
+m._persona_dir["map"] = {"uid-k": "Komal"}
+m._persona_dir["ts"] = 1e18
+av_dir = os.path.join(m.DATA_DIR, "avatars")
+os.makedirs(av_dir, exist_ok=True)
+for ext in ("png", "jpg", "webp"):
+    open(os.path.join(av_dir, "komal." + ext), "wb").write(b"x" + ext.encode())
+
+sentinel = os.path.join(av_dir, "othermember.png")
+open(sentinel, "wb").write(b"keep")
+
+
+def call_del(query_str, token):
+    h = object.__new__(m.Handler)
+    h.headers = {"X-Admin-Token": token}
+    h.path = "/Moonfin/Admin/Avatar?" + query_str
+    out = []
+    h._send = lambda code, obj, *a, **k: out.append((code, obj))
+    h._sent = False
+    m.Handler._route_inner(h, "DELETE")
+    return out[-1]
+
+
+code_bad, body_bad = call_del("username=Komal", "wrong-token")
+assert code_bad == 403 and all(os.path.isfile(os.path.join(av_dir, "komal." + e)) for e in ("png", "jpg", "webp"))
+
+code_ok, body_ok = call_del("username=komal", "unit-test-admin")
+assert code_ok == 200 and body_ok.get("ok") is True and body_ok.get("removed") == 3, (code_ok, body_ok)
+assert all(not os.path.isfile(os.path.join(av_dir, "komal." + e)) for e in ("png", "jpg", "webp"))
+assert os.path.isfile(sentinel), "unrelated member avatar was deleted"
+
+# Traversal-looking username must not delete outside avatars dir
+outside_p = os.path.join(os.path.dirname(av_dir), "outside.png")
+open(outside_p, "wb").write(b"outside")
+call_del("username=..%2foutside", "unit-test-admin")
+assert os.path.isfile(outside_p), "path traversal escaped avatars dir"
+print("ok  DELETE /Admin/Avatar: auth-gated, removes own slug, ignores traversal")
+
+
 print("PASS persona storage")
