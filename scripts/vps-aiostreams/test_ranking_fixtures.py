@@ -573,6 +573,122 @@ class RankingFixtures(unittest.TestCase):
         pi._filt_obj(j, True, 12_000_000, cls=None, caps=None)
         self.assertEqual([m["Id"] for m in j["MediaSources"]], ["hi_h264"])
 
+
+    def test_direct_ffprobe_parses_stub_candidate_and_caches_tracks(self):
+        import subprocess as _sp
+        stub = source("ffp_stub", lang=None, acodec=None)
+        stub["Container"] = "mkv"
+        stub["ETag"] = "f" * 32
+        stub["Id"] = "f" * 32
+        for st in stub["MediaStreams"]:
+            if st["Type"] == "Audio":
+                st.pop("Codec", None)
+        fake_out = {"streams": [
+            {"index": 0, "codec_type": "video", "codec_name": "h264", "disposition": {"default": 1}},
+            {"index": 1, "codec_type": "audio", "codec_name": "flac", "channels": 2,
+             "tags": {"language": "jpn"}, "disposition": {"default": 1}},
+            {"index": 2, "codec_type": "audio", "codec_name": "aac", "channels": 2,
+             "tags": {"language": "eng"}, "disposition": {"default": 0}},
+            {"index": 3, "codec_type": "subtitle", "codec_name": "subrip",
+             "tags": {"language": "eng"}, "disposition": {"default": 0, "forced": 0}},
+        ]}
+        class R:
+            returncode = 0
+            stdout = json.dumps(fake_out)
+            stderr = ""
+        orig_run = pi.subprocess.run
+        orig_url = pi._ffp_stream_url
+        orig_bin = pi._FFP_BIN
+        try:
+            pi._FFP_COOL.clear()
+            pi._PROBED_TRACKS.clear()
+            pi.subprocess.run = lambda *a, **k: R()
+            pi._ffp_stream_url = lambda path, msid, auth="", timeout=4.0, api_key="": "http://127.0.0.1:3000/api/v1/engine/stream/x"
+            pi._FFP_BIN = pi.__file__  # existing readable file so isfile check passes (os.X_OK on .py is True in repo? fallback below)
+            import os as _os, tempfile
+            with tempfile.NamedTemporaryFile() as tf:
+                _os.chmod(tf.name, 0o755)
+                pi._FFP_BIN = tf.name
+                ok = pi._ffprobe_direct("f" * 32, stub, "/jellyfin/x/Items/abc/PlaybackInfo", 'Token="t"')
+            self.assertTrue(ok)
+            ti = pi._inspect_source(stub)
+            self.assertEqual(ti["acodec"], "flac")
+            self.assertTrue(ti["en_audio"])  # aac eng track present
+            # codec/languages cached: default is flac (jpn), English aac secondary track available
+            # cleanup caches
+            pi._FFP_COOL.clear()
+            pi._PROBED_TRACKS.clear()
+        finally:
+            pi.subprocess.run = orig_run
+            pi._ffp_stream_url = orig_url
+            pi._FFP_BIN = orig_bin
+
+
+
+    def test_ffp_stream_url_appends_api_key_without_auth(self):
+        seen = []
+        class FakeResp:
+            status = 206
+            def getheader(self, k):
+                return None
+            def read(self, n):
+                return b"x"
+        class FakeConn:
+            def __init__(self, *a, **k):
+                pass
+            def request(self, method, path, headers=None):
+                seen.append(path)
+            def getresponse(self):
+                return FakeResp()
+            def close(self):
+                pass
+        orig = pi.http.client.HTTPConnection
+        try:
+            pi.http.client.HTTPConnection = FakeConn
+            u = pi._ffp_stream_url("/jellyfin/u/t/Items/abc/PlaybackInfo?api_key=K123", "m" * 32, "", api_key="K123")
+            self.assertIsNotNone(u)
+            self.assertIn("api_key=K123", seen[0])
+        finally:
+            pi.http.client.HTTPConnection = orig
+
+    def test_ffp_stream_url_malformed_redirect_never_raises(self):
+        import http.client as _hc
+        class FakeResp:
+            status = 302
+            def getheader(self, k):
+                return "http://127.0.0.1:99999/bad" if k == "Location" else None
+            def read(self, n):
+                return b""
+        class FakeConn:
+            def __init__(self, *a, **k):
+                pass
+            def request(self, *a, **k):
+                pass
+            def getresponse(self):
+                return FakeResp()
+            def close(self):
+                pass
+        orig = pi.http.client.HTTPConnection
+        try:
+            pi.http.client.HTTPConnection = FakeConn
+            self.assertIsNone(pi._ffp_stream_url("/jellyfin/u/t/Items/abc/PlaybackInfo", "m" * 32, 'Token="t"'))
+        finally:
+            pi.http.client.HTTPConnection = orig
+
+    def test_direct_ffprobe_cooldown_and_budget_skip(self):
+        import os as _os, tempfile
+        orig_bin = pi._FFP_BIN
+        try:
+            with tempfile.NamedTemporaryFile() as tf:
+                _os.chmod(tf.name, 0o755)
+                pi._FFP_BIN = tf.name
+                pi._FFP_COOL.clear()
+                pi._cache_put(pi._FFP_COOL, "c" * 32, True, 60.0, 100, pi._FFP_COOL_LOCK)
+                self.assertIsNone(pi._ffprobe_direct("c" * 32, {}, "/Items/x/PlaybackInfo", ""))
+                pi._FFP_COOL.clear()
+        finally:
+            pi._FFP_BIN = orig_bin
+
     def test_probe_budget_limit_stops_probing_gracefully(self):
         now = pi.time.monotonic()
         with pi._PROBE_BUDGET_LOCK:

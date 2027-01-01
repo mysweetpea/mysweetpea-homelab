@@ -37,6 +37,7 @@ import base64
 from collections import OrderedDict
 import hashlib
 import http.client
+import subprocess
 import json
 import os
 import re
@@ -2551,6 +2552,197 @@ def _upstream_probe_pi(path, msid, auth, ua, api_key="", req_body=None, timeout_
     return None, dt
 
 
+# --------------------------------------------------------------------------
+# Direct ffprobe fallback for stub-track releases.
+# AIOStreams hasTrackLists() returns True for audioTracks rows with NO codec and
+# NO language (synthesized from indexer tags), which makes AIOStreams skip BOTH
+# stored media_info hydration and ffprobe. pi-filter reads stored media_info itself,
+# and for the remaining unprobed stub rows runs the AIOStreams ffprobe binary copied
+# to the host (unprivileged user `ubuntu`, loopback engine URLs only, hard timeout,
+# small global budget + concurrency cap + per-msid cooldown) and caches tracks 6h.
+# --------------------------------------------------------------------------
+_FFP_BIN = "/usr/local/lib/aiostreams-ffprobe/ffprobe"
+_FFP_ENABLE = True
+_FFP_TIMEOUT_S = 10
+_FFP_PROBE_TTL = 21600          # 6h
+_FFP_COOL = OrderedDict()
+_FFP_COOL_MAX = 2000
+_FFP_COOL_LOCK = threading.Lock()
+_FFP_CALLS = []
+_FFP_BUDGET_LOCK = threading.Lock()
+_FFP_SEM = threading.Semaphore(2)
+_FFP_BUDGET_N = 4               # max 4 direct ffprobes per 20s across all requests
+_FFP_BUDGET_WIN = 20.0
+
+
+def _ffp_budget_take():
+    now = time.monotonic()
+    with _FFP_BUDGET_LOCK:
+        while _FFP_CALLS and now - _FFP_CALLS[0] > _FFP_BUDGET_WIN:
+            _FFP_CALLS.pop(0)
+        if len(_FFP_CALLS) >= _FFP_BUDGET_N:
+            return False
+        _FFP_CALLS.append(now)
+        return True
+
+
+def _ffp_stream_url(item_path, msid, auth="", timeout=4.0, api_key=""):
+    """Resolve /Videos/<id>/stream.mkv redirect chain on loopback 127.0.0.1:3000 only.
+    Returns final http://127.0.0.1:3000 URL or None. Never follows off-loopback hosts."""
+    m_it = re.search(r"/Items/([^/?]+)", item_path, re.I)
+    if not m_it:
+        return None
+    iid = m_it.group(1)
+    m_pref = re.search(r"(/jellyfin/[0-9a-fA-F-]{36}/[^/]+)", item_path)
+    pref = m_pref.group(1) if m_pref else ""
+    cur_path = f"{pref}/Videos/{iid}/stream.mkv?Static=true&mediaSourceId={urllib.parse.quote(str(msid), safe='')}"
+    if api_key and not auth:
+        cur_path += "&" + urllib.parse.urlencode({"api_key": api_key})
+    for _hop in range(6):
+        c = http.client.HTTPConnection("127.0.0.1", 3000, timeout=timeout)
+        try:
+            hdrs = {"Range": "bytes=0-0", "User-Agent": "pi-filter-ffprobe"}
+            if auth:
+                hdrs["Authorization"] = auth
+            c.request("GET", cur_path, headers=hdrs)
+            r = c.getresponse()
+            st = r.status
+            loc = r.getheader("Location")
+            r.read(32)
+        except Exception:
+            return None
+        finally:
+            try:
+                c.close()
+            except Exception:
+                pass
+        if st in (301, 302, 303, 307, 308) and loc:
+            try:
+                nxt = urllib.parse.urljoin("http://127.0.0.1:3000" + cur_path, loc)
+                nxt = nxt.replace("https://aiostreams.mysweetpea.cc/", "http://127.0.0.1:3000/", 1)
+                nxt = nxt.replace("http://localhost:3000/", "http://127.0.0.1:3000/", 1)
+                sp = urllib.parse.urlsplit(nxt)
+                host_ok = sp.hostname == "127.0.0.1"
+                port = sp.port or 3000
+            except ValueError:
+                return None
+            if not host_ok or port != 3000:
+                # Only loopback:3000 engine/debrid URLs are safe for local ffprobe.
+                return None
+            cur_path = (sp.path or "/") + (("?" + sp.query) if sp.query else "")
+            continue
+        if st in (200, 206) and cur_path:
+            return "http://127.0.0.1:3000" + cur_path
+        return None
+    return None
+
+
+def _ffprobe_direct(msid, m, item_path, auth=""):
+    """Probe one stub-audio candidate directly via host ffprobe binary. Returns True if real
+    tracks cached, False if ffprobe ran/failed to yield tracks, None if skipped (budget/cool)."""
+    if not _FFP_ENABLE or not msid or not isinstance(m, dict):
+        return None
+    if not os.path.isfile(_FFP_BIN) or not os.access(_FFP_BIN, os.X_OK):
+        return None
+    if _cache_get(_FFP_COOL, msid, _FFP_COOL_LOCK):
+        return None
+    if _cache_get(_PROBED_TRACKS, msid, _PROBED_TRACKS_LOCK):
+        return None
+    if not _FFP_SEM.acquire(blocking=False):
+        return None
+    if not _ffp_budget_take():
+        _FFP_SEM.release()
+        return None
+    try:
+        api_key = _query_api_key(item_path)
+        url = _ffp_stream_url(item_path, msid, auth, api_key=api_key)
+        if not url:
+            _cache_put(_FFP_COOL, msid, True, 60.0, _FFP_COOL_MAX, _FFP_COOL_LOCK)
+            return False
+        if api_key and "api_key=" not in url.lower():
+            sep = "&" if "?" in url else "?"
+            url = url + sep + urllib.parse.urlencode({"api_key": api_key})
+        cmd = [
+            _FFP_BIN, "-v", "error",
+            "-analyzeduration", "3000000", "-probesize", "10000000",
+            "-show_entries",
+            "stream=index,codec_type,codec_name,channels:stream_tags=language,title:stream_disposition=default,comment,forced",
+            "-of", "json",
+        ]
+        if auth:
+            safe_auth = re.sub(r"[\r\n]+", " ", str(auth)).strip()
+            cmd += ["-headers", "Authorization: " + safe_auth + "\r\n"]
+        cmd.append(url)
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=_FFP_TIMEOUT_S,
+                               env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"})
+        except subprocess.TimeoutExpired:
+            _cache_put(_FFP_COOL, msid, True, 180.0, _FFP_COOL_MAX, _FFP_COOL_LOCK)
+            sys.stderr.write("pi-filter: direct ffprobe timeout msid=%s\n" % msid[:8])
+            return False
+        except Exception as ex:
+            _cache_put(_FFP_COOL, msid, True, 120.0, _FFP_COOL_MAX, _FFP_COOL_LOCK)
+            sys.stderr.write("pi-filter: direct ffprobe err msid=%s (%s)\n" % (msid[:8], ex))
+            return False
+        if r.returncode != 0 or not r.stdout:
+            _cache_put(_FFP_COOL, msid, True, 120.0, _FFP_COOL_MAX, _FFP_COOL_LOCK)
+            sys.stderr.write("pi-filter: direct ffprobe rc=%s msid=%s\n" % (r.returncode, msid[:8]))
+            return False
+        try:
+            data = json.loads(r.stdout)
+        except Exception:
+            _cache_put(_FFP_COOL, msid, True, 60.0, _FFP_COOL_MAX, _FFP_COOL_LOCK)
+            return False
+        pgs_codec = "pgssub" if "pgssub" in IMAGE_SUB_CODECS else next(iter(IMAGE_SUB_CODECS), "pgssub")
+        sub_map = {
+            "hdmv_pgs_subtitle": pgs_codec, "pgssub": pgs_codec,
+            "subrip": "subrip", "srt": "subrip", "ass": "ass", "ssa": "ass",
+            "webvtt": "webvtt", "vtt": "webvtt", "mov_text": "mov_text",
+            "dvd_subtitle": "dvdsub", "dvb_subtitle": "dvbsub",
+        }
+        tracks = []
+        for st in data.get("streams") or []:
+            if not isinstance(st, dict):
+                continue
+            ctype = st.get("codec_type")
+            tags = st.get("tags") or {}
+            disp = st.get("disposition") or {}
+            idx = st.get("index")
+            idx = idx if isinstance(idx, int) else len(tracks)
+            title = tags.get("title")
+            lang = str(tags.get("language") or "").strip() or None
+            if ctype == "audio":
+                rows_c = {
+                    "type": "audio", "codec": st.get("codec_name"), "language": lang,
+                    "index": idx, "default": disp.get("default") == 1, "title": title,
+                    "commentary": bool(disp.get("comment") == 1 or (title and _RE_COMMENTARY.search(str(title)))),
+                }
+                ch = _channels(st.get("channels"))
+                if ch > 0:
+                    rows_c["channels"] = ch
+                tracks.append(rows_c)
+            elif ctype == "subtitle":
+                cn = str(st.get("codec_name") or "").lower()
+                tracks.append({
+                    "type": "subtitle", "codec": sub_map.get(cn, cn), "language": lang,
+                    "index": idx, "default": disp.get("default") == 1,
+                    "forced": disp.get("forced") == 1, "title": title,
+                })
+        payload = _mi_streams_payload(m, tracks, m.get("Bitrate"))
+        if not payload:
+            _cache_put(_FFP_COOL, msid, True, 300.0, _FFP_COOL_MAX, _FFP_COOL_LOCK)
+            return False
+        _cache_put(_PROBED_TRACKS, msid, payload, _FFP_PROBE_TTL, _PROBED_TRACKS_MAX, _PROBED_TRACKS_LOCK)
+        _hydrate_ms_inplace(m)
+        with _PROBE_COOL_LOCK:
+            _PROBE_COOL.pop(msid, None)
+        with _PROBE_TRIED_LOCK:
+            _PROBE_TRIED.pop(msid, None)
+        return True
+    finally:
+        _FFP_SEM.release()
+
+
 def _verify_unpinned_pick(j, path, ua, auth, req_body, caps):
     """Unpinned PlaybackInfo: when top pick is only an English-audio HINT, loopback-probe up to
     3 candidates (5/15s budget, single-flight, circuit-break on slow prober queue) until one is
@@ -2649,22 +2841,40 @@ def _verify_unpinned_pick(j, path, ua, auth, req_body, caps):
         _cache_put(_PROBE_COOL, msid, True, 90, 2000, _PROBE_COOL_LOCK)
         return False, False, dt, True
 
+    def _needs_ffp(mm):
+        inf_m = _inspect_source(mm)
+        return (not inf_m.get("acodec")) and (not inf_m.get("en_audio"))
+
     changed = False
     tried_this_req = 0
+    ffp_req_left = 2
+    ffp_seen = set()
     if cands:
         cands.sort(key=lambda x: (x[0], x[1]))
         for _p, _pos, m, msid in cands[:8]:
-            if tried_this_req >= 3:
+            if tried_this_req >= 3 and ffp_req_left <= 0:
                 break
-            ok_en, probed_ok, dt, executed = _probe_one(m, msid)
-            if not executed:
+            ok_en, probed_ok, dt, executed = False, False, 0.0, False
+            if tried_this_req < 3:
+                ok_en, probed_ok, dt, executed = _probe_one(m, msid)
+                if executed:
+                    tried_this_req += 1
+            if not ok_en and not probed_ok and ffp_req_left > 0 and msid and msid not in ffp_seen and _needs_ffp(m):
+                ffp_seen.add(msid)
+                ffp_req_left -= 1
+                res_f = _ffprobe_direct(msid, m, path, auth)
+                if res_f is not None:
+                    changed = True
+                    if res_f:
+                        probed_ok = True
+                        ok_en = _lang_band_info(_inspect_source(m), cls, orig, caps)[0] == 4
+            if not executed and not probed_ok:
                 continue
-            tried_this_req += 1
             changed = True
             if ok_en:
                 break
-            if not probed_ok and dt > 3.0:
-                # Prober busy / slow: circuit-break probing further candidates.
+            if not probed_ok and dt > 3.0 and ffp_req_left <= 0:
+                # Prober busy / slow: circuit-break further loopback probes.
                 break
 
     # Re-sort surviving sources with the newly learned tracks applied so a probed
@@ -2675,19 +2885,19 @@ def _verify_unpinned_pick(j, path, ua, auth, req_body, caps):
         r = _rank(m, subs_cap=False)
         return (-r if r is not None else float("inf"), _tie_key(_inspect_source(m), m), orig_order.get(id(m), 0))
 
-    if cls == "tizen":
-        in_cap = [m for m in real_ms if _rank(m, subs_cap=True) is not None]
-        if in_cap:
-            base_sorted = sorted(in_cap, key=_sort_key)
-            best_band = (_lang_band_info(_inspect_source(base_sorted[0]), cls, orig, caps)[0]) if base_sorted else 1
-            in_ids = {id(m) for m in in_cap}
-            extra = ([m for m in real_ms if id(m) not in in_ids and _lang_band_info(_inspect_source(m), cls, orig, caps)[0] == 4]
-                     if best_band < 4 else [])
-            ordered_real = sorted(base_sorted + extra, key=_sort_key)
-        else:
-            ordered_real = sorted(real_ms, key=_sort_key)
-    else:
-        ordered_real = sorted(real_ms, key=_sort_key)
+    def _ordered_cap(real_pool):
+        if cls == "tizen":
+            in_cap = [m for m in real_pool if _rank(m, subs_cap=True) is not None]
+            if in_cap:
+                base_sorted = sorted(in_cap, key=_sort_key)
+                best_band = (_lang_band_info(_inspect_source(base_sorted[0]), cls, orig, caps)[0]) if base_sorted else 1
+                in_ids = {id(m) for m in in_cap}
+                extra = ([m for m in real_pool if id(m) not in in_ids and _lang_band_info(_inspect_source(m), cls, orig, caps)[0] == 4]
+                         if best_band < 4 else [])
+                return sorted(base_sorted + extra, key=_sort_key)
+        return sorted(real_pool, key=_sort_key)
+
+    ordered_real = _ordered_cap(real_ms)
 
     # Subtitle fallback discovery: if our best remaining pick lacks English audio and lacks
     # known English sub language on its rows, one probe can reveal real subtitle languages.
@@ -2705,7 +2915,16 @@ def _verify_unpinned_pick(j, path, ua, auth, req_body, caps):
                 changed = True
                 # re-check if this fallback actually had English audio after all
                 if _lang_band_info(_inspect_source(top_now), cls, orig, caps)[0] == 4:
-                    ordered_real = sorted(ordered_real, key=_sort_key)
+                    ordered_real = _ordered_cap(real_ms)
+        # Direct ffprobe on top stub-audio source when still no codec known (bounded 1 per req here)
+        ti2 = _inspect_source(top_now)
+        if (not ti2.get("acodec") and not ti2.get("en_audio") and msid_t
+                and _needs_ffp(top_now) and msid_t not in ffp_seen):
+            ffp_seen.add(msid_t)
+            res_t = _ffprobe_direct(msid_t, top_now, path, auth)
+            if res_t:
+                changed = True
+                ordered_real = _ordered_cap(real_ms)
 
     ph_tail = [m for m in j.get("MediaSources") or [] if isinstance(m, dict) and m.get("Type") == "Placeholder"]
     new_list = ordered_real + ph_tail
