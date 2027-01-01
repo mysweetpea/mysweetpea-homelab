@@ -1,0 +1,28 @@
+title = "MySweetPea gitleaks"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Encrypted SealedSecret ciphertext, UUIDs, SSH public keys, and test fixtures"
+regexes = [
+  '''Ag[A-Za-z0-9+/=]{80,}''',
+  '''\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b''',
+  '''0123456789abcdef0123456789abcdef''',
+  '''98614687b212444c9ff0d42095f56cb3''',
+  '''AAAAC3NzaC1lZDI1NTE5[A-Za-z0-9+/=]{30,}''',
+]
+
+[[rules]]
+id = "tmdb-v3-key"
+description = "TMDB v3 API key literal"
+regex = '''(?i)(?:tmdb[\s_a-z0-9]{0,20}?key|tmdb|api[_-]?key|apikey)[^0-9a-f\n]{0,15}([0-9a-f]{32})\b'''
+secretGroup = 1
+tags = ["tmdb", "key"]
+
+[[rules]]
+id = "tmdb-hex-in-docs"
+description = "32-char hex TMDB key pasted in documentation"
+path = '''(^|/)docs/.*\.(md|mdx|txt|yaml|yml)$'''
+regex = '''(?i)(?:tmdb|themoviedb|api[_-]?key|apikey)[^\n]{0,150}?\b[0-9a-f]{32}\b|\b[0-9a-f]{32}\b[^\n]{0,150}?(?:tmdb|themoviedb)'''
+tags = ["tmdb", "key", "docs"]

@@ -17,8 +17,8 @@
 
 ## Note
 - Seerr has NO TMDB key setting — the key is hardcoded in its bundle
-  (REDACTED-TMDB-UPSTREAM-KEY in /app/dist/api/themoviedb/index.js,
+  (upstream Seerr's own shared key in server/api/themoviedb/index.ts — omitted here,
   same design as upstream Overseerr). Do NOT try to set one via API
   (PUT=405, POST=400 'apiKey is read-only').
-- TMDB v3 key REDACTED-TMDB-PLUGIN-KEY added to SeerrFin
+- TMDB v3 key (value intentionally omitted from this doc) added to SeerrFin
   (TmdbApiKey) + Jellyfin Enhanced (TMDB_API_KEY) Aug 20 2026.
