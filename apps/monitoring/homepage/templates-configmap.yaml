@@ -384,12 +384,13 @@ data:
       - Jellyfin:
           id: jellyfin
           href: https://media.mysweetpea.cc
-          description: Movies, TV & Music
+          description: Live TV & Sports
           icon: https://cdn.jsdelivr.net/gh/homarr-labs/dashboard-icons@main/svg/jellyfin.svg
           widget:
             type: jellyfin
             url: http://jellyfin.private.svc.cluster.local:8096
             key: ${JELLYFIN_API_KEY}
+            version: 2
       - AIOStreams:
           id: aiostreams
           href: https://aiostreams.mysweetpea.cc

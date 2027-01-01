@@ -183,6 +183,11 @@ def build(groups):
     if dropped:
         print(f"language filter dropped {dropped}", flush=True)
     channels.sort(key=lambda c: (c["base"], c["name"].lower()))
+    # Channels missing index icons borrow a working icon from their own group (never blank On Now cards)
+    fallback_icon = next((c["icon"] for c in channels if c["icon"]), "")
+    for c in channels:
+        if not c["icon"]:
+            c["icon"] = next((o["icon"] for o in channels if o["icon"] and o["group"] == c["group"]), fallback_icon)
     # ponytail: 50-wide number bands; a >50-channel group bleeds into the next
     # band (cosmetic only) - widen the bands if that ever happens.
     nxt = {}
