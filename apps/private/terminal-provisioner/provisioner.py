@@ -250,6 +250,11 @@ def connection_for(slug, user):
     }
 
 
+def conns_equal(a, b):
+    """Compare full connection dicts (url, key, config.access_grants, enabled, etc), ignoring dict key order."""
+    return json.dumps(a, sort_keys=True) == json.dumps(b, sort_keys=True)
+
+
 def secret_key(slug):
     res = kubectl(
         "get", "secret", f"term-{slug}", "-o", "jsonpath={.data.api-key}", check=False
@@ -333,9 +338,7 @@ def main():
              if MEMBER_ID.match(str(c.get("id", "")))
              and c.get("id") not in {w["id"] for w in wanted}]
 
-    changed = [(c.get("id"), c.get("key")) for c in conns] != [
-        (c.get("id"), c.get("key")) for c in merged
-    ]
+    changed = not conns_equal(conns, merged)
     if changed:
         if DRY:
             print("would rewrite connections:", [c["id"] for c in merged])
@@ -377,6 +380,10 @@ if __name__ == "__main__":
                        'value: "60m"', "cpu: 500m"):
             assert marker in rendered, marker
         assert slug_for("u1") == slug_for("u1") and slug_for("u1") != slug_for("u2")
+        base_c = [{"id": "term-abc12345", "url": "http://t:8000", "key": "k1", "config": {"access_grants": [{"principal_id": "u1"}]}}]
+        assert conns_equal(base_c, [{"key": "k1", "config": {"access_grants": [{"principal_id": "u1"}]}, "url": "http://t:8000", "id": "term-abc12345"}])
+        assert not conns_equal(base_c, [{**base_c[0], "url": "http://other:8000"}])
+        assert not conns_equal(base_c, [{**base_c[0], "config": {"access_grants": [{"principal_id": "u2"}]}}])
 
         # dynamic key discovery: current OWUI and a hypothetical future rename
         import sqlite3, io, tempfile, contextlib

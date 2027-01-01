@@ -17,33 +17,37 @@ spec:
         spec:
           serviceAccountName: terminal-provisioner
           restartPolicy: Never
-          initContainers:
-            - name: kubectl
-              image: alpine:3.20
-              command:
-                - sh
-                - -c
-                - wget -qO /tools/kubectl https://dl.k8s.io/release/v1.36.1/bin/linux/amd64/kubectl && chmod +x /tools/kubectl
-              volumeMounts:
-                - name: tools
-                  mountPath: /tools
           containers:
             - name: provisioner
               image: python:3.12-alpine@sha256:bc21b0346f531d55bcf3759f1f03df668fa0f0ba6bb1f5fa50f395f9dd680ea7
               command: ["python3", "/app/provisioner.py"]
               env:
+                # /host-k3s-bin is node /usr/local/bin mounted read-only: kubectl -> k3s symlink
+                # resolves inside that dir and runs the node's static k3s kubectl multicall
+                # (same cluster version, in-cluster SA token auth). Replaces downloading 59.5MB
+                # of kubectl every 2 minutes (~43 GB/day WAN).
                 - name: PATH
-                  value: /tools:/usr/local/bin:/usr/local/sbin:/usr/bin:/bin
+                  value: /host-k3s-bin:/usr/local/bin:/usr/local/sbin:/usr/bin:/bin
                 - name: NAMESPACE
                   value: private
+              resources:
+                requests:
+                  cpu: 20m
+                  memory: 64Mi
+                limits:
+                  cpu: 300m
+                  memory: 256Mi
               volumeMounts:
-                - name: tools
-                  mountPath: /tools
+                - name: hostbin
+                  mountPath: /host-k3s-bin
+                  readOnly: true
                 - name: src
                   mountPath: /app
           volumes:
-            - name: tools
-              emptyDir: {}
+            - name: hostbin
+              hostPath:
+                path: /usr/local/bin
+                type: Directory
             - name: src
               configMap:
                 name: terminal-provisioner-src

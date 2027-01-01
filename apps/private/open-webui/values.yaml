@@ -40,6 +40,9 @@ controllers:
             cpu: "2"
             memory: 2Gi
         env:
+          # Cap native function-calling tool loop iterations (OWUI default is 1024,
+          # which produced multi-minute / 15min-p90 runaway research turns and 37M-token prompts).
+          CHAT_RESPONSE_MAX_TOOL_CALL_ITERATIONS: "12"
           # Legacy dead pointer (ollama deleted in Sep 28 decluster) — kept only
           # so WebUI's startup doesn't warn; no model ever served from here.
           OLLAMA_BASE_URL: http://localhost:1
