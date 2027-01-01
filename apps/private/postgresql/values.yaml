@@ -1,11 +1,6 @@
----
 architecture: standalone
 global:
-  # Bitnami chart 18.7.0 defaults to FIPS restricted → OPENSSL_FIPS=yes in the
-  # container → OpenSSL 3.5.6 disables MD5 → Postgres md5() fails with
-  # "could not compute MD5 hash: unsupported" → AFFiNE workspace creation
-  # breaks (workspace_members.id default uses md5()). Homelab: FIPS off.
-  defaultFips: off
+  defaultFips: false
 auth:
   existingSecret: postgresql
   secretKeys:
@@ -14,8 +9,6 @@ fullnameOverride: postgresql
 metrics:
   enabled: false
 primary:
-  # Central network-policies owns private/postgresql; rendering it here too
-  # creates a permanent shared-resource/OutOfSync fight.
   networkPolicy:
     enabled: false
   livenessProbe:
@@ -32,13 +25,15 @@ primary:
     timeoutSeconds: 10
   resources:
     limits:
-      cpu: 500m
-      memory: 512Mi
+      cpu: 1000m
+      memory: 1Gi
     requests:
       cpu: 100m
       memory: 256Mi
   service:
     ports:
-      postgresql: "5432"
+      postgresql: '5432'
+  nodeSelector:
+    kubernetes.io/hostname: k3s-master
 volumePermissions:
   enabled: true

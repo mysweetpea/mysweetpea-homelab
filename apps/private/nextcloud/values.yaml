@@ -1,58 +1,27 @@
-# RWO volume nextcloud-nextcloud-lh is also mounted read-only by immich-server,
-# which is pinned to k3s-master. The scheduler otherwise puts nextcloud on a
-# worker and the CSI attach deadlocks ("volume already used by ...").
 nodeSelector:
   kubernetes.io/hostname: k3s-master
 image:
   tag: 35.0.4
   repository: library/nextcloud
 resources:
-  # Modest requests — cluster is CPU-committed (~85-98% across nodes)
   requests:
     cpu: 100m
     memory: 256Mi
   limits:
-    cpu: "2"
-    # 4Gi: a 2Gi limit OOMKilled the container twice during the 12:52 UTC
-    # restart while the before-starting hook ran occ upgrade (exit 137).
+    cpu: '2'
     memory: 4Gi
 nextcloud:
   host: cloud.mysweetpea.cc
-  # ── Performance / previews ──
-  # Measured Nov 10: Files page = 250 requests; previews cost ~0.3-0.5 s cold.
-  # opcache had only 14 MB of 128 MB free with 74 apps (3.2k scripts) — headroom
-  # so app updates can't evict/restart the cache.
   phpConfigs:
-    # zz- prefix: conf.d is read alphabetically and the image's
-    # opcache-recommended.ini (sets 128 MB / 10000 files) must load first.
-    zz-mysweetpea-perf.ini: |
-      opcache.memory_consumption=256
+    zz-mysweetpea-perf.ini: 'opcache.memory_consumption=256
+
       opcache.max_accelerated_files=32531
+
       opcache.interned_strings_buffer=64
+
+      '
   configs:
-    # Stock providers have no HEIC — every iPhone photo showed a generic icon
-    # and clients fell back to "download to view". Stock also includes
-    # OpenDocument, which can never work here (no LibreOffice in the image) and
-    # only wastes a request per office file. Preview size left at the 4096 px
-    # default so full-screen photos stay sharp on a 4K display.
-    previews.config.php: |
-      <?php
-      $CONFIG = array (
-        'enable_previews' => true,
-        'enabledPreviewProviders' => array (
-          'OC\Preview\PNG',
-          'OC\Preview\JPEG',
-          'OC\Preview\GIF',
-          'OC\Preview\BMP',
-          'OC\Preview\XBitmap',
-          'OC\Preview\Krita',
-          'OC\Preview\WebP',
-          'OC\Preview\HEIC',
-          'OC\Preview\TIFF',
-          'OC\Preview\MarkDown',
-          'OC\Preview\TXT',
-        ),
-      );
+    previews.config.php: "<?php\n$CONFIG = array (\n  'enable_previews' => true,\n  'enabledPreviewProviders' => array (\n    'OC\\Preview\\PNG',\n    'OC\\Preview\\JPEG',\n    'OC\\Preview\\GIF',\n    'OC\\Preview\\BMP',\n    'OC\\Preview\\XBitmap',\n    'OC\\Preview\\Krita',\n    'OC\\Preview\\WebP',\n    'OC\\Preview\\HEIC',\n    'OC\\Preview\\TIFF',\n    'OC\\Preview\\MarkDown',\n    'OC\\Preview\\TXT',\n  ),\n);\n"
   username: admin
   existingSecret:
     enabled: true
@@ -63,197 +32,13 @@ nextcloud:
   - cloud.mysweetpea.cc
   - 192.168.20.215
   - nextcloud.private.svc.cluster.local
-  # ── Self-healing Authentik OIDC (user_oidc) ──
-  # The provider config lives in the app DB; the before-starting hook
-  # re-upserts it on every pod start so a DB wipe/redeploy can't lose SSO.
-  # Client secret comes from the sealed secret nextcloud-oidc (mounted file).
   hooks:
-    pre-installation:
-    post-installation:
-    pre-upgrade:
-    post-upgrade:
-    before-starting: |
-      #!/bin/sh
-      # Self-healing Authentik OIDC provider config (idempotent, runs on every pod start)
-      set -eu
-      # New members get the viewer folder even before Gardener's first reconcile.
-      # The folder and its README are seeded as real files, not just DB records.
-      skeleton="$(php /var/www/html/occ config:system:get skeletondirectory)"
-      mkdir -p "$skeleton/Immich Media"
-      cat > "$skeleton/Immich Media/README.txt" <<'README'
-      Immich is a viewer for this Nextcloud folder.
-
-      Add, move, or delete your photos and videos in Nextcloud, not in Immich.
-      Uploads are disabled in Immich. Your originals stay in this folder.
-      Deleting an item in Immich only hides it there; it does not delete the Nextcloud file.
-      Albums, favorites, and people are Immich-only.
-      README
-      # Keep the shared folder's physical roots complete after a data restore.
-      # Existing documentation is never overwritten by this boot hook.
-      team_root="/var/www/html/data/__groupfolders/1"
-      install -d -o www-data -g www-data "$team_root/files/Iqbal Family" "$team_root/versions" "$team_root/trash"
-      if [ ! -f "$team_root/files/README.md" ]; then
-        cp "$skeleton/README.md" "$team_root/files/README.md"
-        chown www-data:www-data "$team_root/files/README.md"
-      fi
-      # mysweetpea: entrypoint may skip occ upgrade if installed_version looks current after an
-      # interrupted migration; force it (idempotent, no-op when not needed).
-      php /var/www/html/occ upgrade || true
-      echo "==> mysweetpea: ensuring user_oidc provider config"
-      # NC35+ first boot: store apps update during `occ upgrade`, which runs AFTER this hook.
-      # If the app is not yet registered (no commands), skip non-fatal — provider config
-      # persists in the DB from the previous version and the next start re-applies it.
-      php /var/www/html/occ app:update user_oidc >/dev/null 2>&1 || true
-      if php /var/www/html/occ list user_oidc >/dev/null 2>&1; then
-        php /var/www/html/occ app:enable user_oidc
-      else
-        echo "==> user_oidc not yet registered (pending occ upgrade) — skipping provider reconfig"
-      fi
-      if php /var/www/html/occ list user_oidc >/dev/null 2>&1; then
-      php /var/www/html/occ user_oidc:provider authentik \
-        --clientid="FmxfSIcs2A5dPUQxfeaYhFfbdwytpjFMS1YHtWGh" \
-        --clientsecret-file="/run/secrets/nextcloud-oidc/client-secret" \
-        --discoveryuri="https://auth.mysweetpea.cc/application/o/nextcloud/.well-known/openid-configuration" \
-        --endsessionendpointuri="https://auth.mysweetpea.cc/application/o/nextcloud/end-session/" \
-        --scope="openid email profile groups offline_access" \
-        --unique-uid=1 \
-        --mapping-display-name=name \
-        --mapping-email=email \
-        --mapping-uid=sub \
-        --mapping-groups=groups \
-        --group-provisioning=1 \
-        --group-whitelist-regex="^(sweetpea|seedling|iqbal-family|[0-9a-f]{64})$"
-      # Stable Nextcloud UID mapped from the owner's Authentik `sub`; a display
-      # name is user-editable and must never grant administrator privileges.
-      OWNER_NC_UID="b3e2c6bba0ff9f575cdda56c7eeb8426fbf1f27aab57181f820f01248ab2fef2"
-      if php /var/www/html/occ user:info "$OWNER_NC_UID" >/dev/null 2>&1; then
-        php /var/www/html/occ group:adduser admin "$OWNER_NC_UID"
-      fi
-      echo "==> mysweetpea: OIDC provider config OK"
-      fi
-      # Long-lived sessions: 14d PHP idle floor + 270d remember-me cookie
-      # (matches the 270d Authentik session; the refresh token rotates on use).
-      php /var/www/html/occ config:system:set session_lifetime --value=1209600 >/dev/null
-      php /var/www/html/occ config:system:set remember_login_cookie_lifetime --value=23328000 >/dev/null
-      # Needed for OIDC session revalidation and prompt revocation handling.
-      php /var/www/html/occ config:system:set store_login_token --value=1 --type=integer >/dev/null
-      # Memories 10.x reads this as a SYSTEM boolean, not an app-config value.
-      # The image has /usr/bin/perl; this avoids the unused bundled eperl wrapper.
-      php /var/www/html/occ config:system:set memories.exiftool_no_local --value=true --type=boolean >/dev/null
-      echo "==> mysweetpea: session lifetimes OK"
-      # Keep the shipped personal defaults readable but member-immutable. The DAV URL
-      # condition is required: without it, first-login skeleton creation is denied too.
-      if php /var/www/html/occ app:list | grep -q 'files_accesscontrol:'; then
-        php /var/www/html/occ app:enable files_accesscontrol >/dev/null
-        cat > /tmp/msp-defaults-flow.php <<'PHP'
-      <?php
-      require_once '/var/www/html/lib/base.php';
-      use OCA\FilesAccessControl\Operation;
-      use OCA\WorkflowEngine\Entity\File;
-      use OCA\WorkflowEngine\Helper\ScopeContext;
-      use OCA\WorkflowEngine\Manager;
-      use OCP\Server;
-      use OCP\WorkflowEngine\IManager;
-      $manager = Server::get(Manager::class);
-      $scope = new ScopeContext(IManager::SCOPE_ADMIN);
-      function mspUpsertFlow($manager, $scope, string $name, array $checks): void {
-          $args = [$name, $checks, json_encode(['permissions' => 1], JSON_THROW_ON_ERROR), $scope, File::class, []];
-          $existing = array_values(array_filter(
-              $manager->getOperations(Operation::class, $scope),
-              fn (array $operation): bool => $operation['name'] === $name
-          ));
-          if ($existing) {
-              $manager->updateOperation($existing[0]['id'], ...$args);
-              echo 'flow updated id=' . $existing[0]['id'] . ' ' . $name . PHP_EOL;
-          } else {
-              $created = $manager->addOperation(Operation::class, ...$args);
-              echo 'flow created id=' . $created['id'] . ' ' . $name . PHP_EOL;
-          }
-      }
-      mspUpsertFlow($manager, $scope, 'MySweetPea: default folders/files read-only for members', [
-          ['class' => OCA\WorkflowEngine\Check\UserGroupMembership::class, 'operator' => '!is', 'value' => 'admin'],
-          ['class' => OCA\WorkflowEngine\Check\FileName::class, 'operator' => 'matches', 'value' => '/^(?:README\.md|README\.txt|Immich Media)$/i'],
-          ['class' => OCA\WorkflowEngine\Check\RequestURL::class, 'operator' => 'matches', 'value' => '~/remote\.php/dav/files/[^/]+/(?:.*/)?(?:README\.md|README\.txt|Immich(?:%20| |\+)Media)/?$~i'],
-      ]);
-      // Closes the chunked-upload MOVE bypass (upload a chunk, then MOVE it onto
-      // README.md). README names only: uploads inside Immich Media are the member
-      // photo workflow and must keep working.
-      mspUpsertFlow($manager, $scope, 'MySweetPea: chunked uploads cannot write README files for members', [
-          ['class' => OCA\WorkflowEngine\Check\UserGroupMembership::class, 'operator' => '!is', 'value' => 'admin'],
-          ['class' => OCA\WorkflowEngine\Check\FileName::class, 'operator' => 'matches', 'value' => '/^(?:README\.md|README\.txt)$/i'],
-          ['class' => OCA\WorkflowEngine\Check\RequestURL::class, 'operator' => 'matches', 'value' => '~/remote\.php/dav/uploads/~i'],
-      ]);
-      PHP
-        chown www-data:www-data /tmp/msp-defaults-flow.php
-        php /tmp/msp-defaults-flow.php
-        rm -f /tmp/msp-defaults-flow.php
-      fi
-      # Self-healing team-folder ACLs (DB-only state, restored with the data).
-      # Shared Across MySweetPea Members: read-only for the sweetpea group, full
-      # for the owner account; Iqbal Family: hidden from sweetpea, read-only for
-      # the iqbal-family group, full for the owner; shared README: read-only.
-      cat > /tmp/msp-team-acl.php <<'PHP'
-      <?php
-      require_once '/var/www/html/lib/base.php';
-      use OCP\DB\QueryBuilder\IQueryBuilder;
-      use OCP\IDBConnection;
-      use OCP\Server;
-      $db = Server::get(IDBConnection::class);
-      $owner = 'b3e2c6bba0ff9f575cdda56c7eeb8426fbf1f27aab57181f820f01248ab2fef2';
-      $q = $db->getQueryBuilder();
-      $q->select('id')->from('user_oidc_providers')->where($q->expr()->eq('identifier', $q->createNamedParameter('authentik')));
-      $pid = (int)$q->executeQuery()->fetchOne();
-      $q = $db->getQueryBuilder();
-      $q->select('storage_id')->from('group_folders')->where($q->expr()->eq('folder_id', $q->createNamedParameter(1, IQueryBuilder::PARAM_INT)));
-      $storage = (int)$q->executeQuery()->fetchOne();
-      if ($pid > 0 && $storage > 0) {
-          $gid = fn (string $name): string => hash('sha256', $pid . '_0_' . $name);
-          $fid = function (string $path) use ($db, $storage): int {
-              $q = $db->getQueryBuilder();
-              $q->select('fileid')->from('filecache')
-                ->where($q->expr()->eq('storage', $q->createNamedParameter($storage, IQueryBuilder::PARAM_INT)))
-                ->andWhere($q->expr()->eq('path_hash', $q->createNamedParameter(md5($path))));
-              return (int)$q->executeQuery()->fetchOne();
-          };
-          $rule = function (int $fileid, string $type, string $mapping, int $permissions) use ($db): void {
-              $d = $db->getQueryBuilder();
-              $d->delete('group_folders_acl')
-                ->where($d->expr()->eq('fileid', $d->createNamedParameter($fileid, IQueryBuilder::PARAM_INT)))
-                ->andWhere($d->expr()->eq('mapping_type', $d->createNamedParameter($type)))
-                ->andWhere($d->expr()->eq('mapping_id', $d->createNamedParameter($mapping)));
-              $d->executeStatement();
-              $i = $db->getQueryBuilder();
-              $i->insert('group_folders_acl')->values([
-                  'fileid' => $i->createNamedParameter($fileid, IQueryBuilder::PARAM_INT),
-                  'mapping_type' => $i->createNamedParameter($type),
-                  'mapping_id' => $i->createNamedParameter($mapping),
-                  'mask' => $i->createNamedParameter(31, IQueryBuilder::PARAM_INT),
-                  'permissions' => $i->createNamedParameter($permissions, IQueryBuilder::PARAM_INT),
-              ]);
-              $i->executeStatement();
-          };
-          $root = $fid('files');
-          $iqbal = $fid('files/Iqbal Family');
-          $readme = $fid('files/README.md');
-          if ($root) {
-              $rule($root, 'group', $gid('sweetpea'), 1);
-              $rule($root, 'user', $owner, 31);
-          }
-          if ($iqbal) {
-              $rule($iqbal, 'group', $gid('sweetpea'), 0);
-              $rule($iqbal, 'group', $gid('iqbal-family'), 1);
-              $rule($iqbal, 'user', $owner, 31);
-          }
-          if ($readme) {
-              $rule($readme, 'group', $gid('sweetpea'), 1);
-              $rule($readme, 'user', $owner, 31);
-          }
-          echo '==> mysweetpea: team ACLs OK' . PHP_EOL;
-      }
-      PHP
-      chown www-data:www-data /tmp/msp-team-acl.php
-      php /tmp/msp-team-acl.php || true
-      rm -f /tmp/msp-team-acl.php
+    pre-installation: null
+    post-installation: null
+    pre-upgrade: null
+    post-upgrade: null
+    before-starting: "#!/bin/sh\n# Self-healing Nextcloud member defaults, OIDC, sessions and ACL config (idempotent, runs on every pod start)\nset -eu\n# Seed canonical member README templates (system skeleton only; member-edited files are never touched on boot)\nskeleton=\"/var/www/html/config/skeleton-empty\"\nmkdir -p \"$skeleton/Immich Media\"\ncat > \"$skeleton/README.md\" <<'README_MD'\n# Welcome to MySweetPea Cloud\n\nEverything you do with photos starts here in Nextcloud.\n\n## 1. Put photos and videos in Immich Media\n- Drop photos and videos into the **Immich Media** folder (or into folders inside it).\n- To upload automatically from your phone: in the Nextcloud mobile app, open **Settings \u2192 Auto upload** and set the server folder to **Immich Media**.\n- Immich (**photos.mysweetpea.cc**) shows them automatically \u2014 usually within 30 minutes of upload.\n\n## 2. Immich is for looking, Nextcloud is for changing\n- **Immich is view-only.** You cannot upload, delete, or edit photos in Immich \u2014 changes are made here in Nextcloud.\n- To remove a photo, delete it from Nextcloud (it then leaves Immich on the next scan).\n- Albums, favorites, and people tags in Immich are kept in Immich only.\n\n## 3. Large uploads and shared folders\n- For big folders (several GB or more), use the **Nextcloud desktop app or phone app** \u2014 they upload in resumable pieces. Browser uploads of very large folders can fail silently.\n- **Shared Across MySweetPea Members** is the shared family folder (read-only for members). Your personal folders are yours to organize \u2014 keep the name **Immich Media** at the top level so Immich finds your photos.\n\nSign in anywhere with **Login with Authentik**.\nREADME_MD\ncat > \"$skeleton/Immich Media/README.txt\" <<'README'\nImmich is a viewer for this Nextcloud folder.\nPut photos and videos you want in Immich into Immich Media (set Nextcloud phone Auto upload to this folder).\nAdd, move, or delete photos and videos here in Nextcloud, not in Immich \u2014 Immich changes appear after the next scan (every 30 minutes).\nAlbums, favorites, and people in Immich are Immich-only. Keep this folder named \"Immich Media\" at the top level.\nREADME\nchown -R www-data:www-data \"$skeleton\" || true\n# Keep the shared folder's physical roots complete after a data restore.\n# Existing documentation is never overwritten by this boot hook.\nteam_root=\"/var/www/html/data/__groupfolders/1\"\ninstall -d -o www-data -g www-data \"$team_root/files/Iqbal Family\" \"$team_root/versions\" \"$team_root/trash\"\nif [ ! -f \"$team_root/files/README.md\" ]; then\n  cp \"$skeleton/README.md\" \"$team_root/files/README.md\"\n  chown www-data:www-data \"$team_root/files/README.md\"\nfi\n# mysweetpea: entrypoint may skip occ upgrade if installed_version looks current after an\n# interrupted migration; force it (idempotent, no-op when not needed).\nphp /var/www/html/occ upgrade || true\necho \"==> mysweetpea: ensuring user_oidc provider config\"\n# NC35+ first boot: store apps update during `occ upgrade`, which runs AFTER this hook.\n# If the app is not yet registered (no commands), skip non-fatal \u2014 provider config\n# persists in the DB from the previous version and the next start re-applies it.\nphp /var/www/html/occ app:update user_oidc >/dev/null 2>&1 || true\nif php /var/www/html/occ list user_oidc >/dev/null 2>&1; then\n  php /var/www/html/occ app:enable user_oidc\nelse\n  echo \"==> user_oidc not yet registered (pending occ upgrade) \u2014 skipping provider reconfig\"\nfi\nif php /var/www/html/occ list user_oidc >/dev/null 2>&1; then\nphp /var/www/html/occ user_oidc:provider authentik \\\n  --clientid=\"FmxfSIcs2A5dPUQxfeaYhFfbdwytpjFMS1YHtWGh\" \\\n  --clientsecret-file=\"/run/secrets/nextcloud-oidc/client-secret\" \\\n  --discoveryuri=\"https://auth.mysweetpea.cc/application/o/nextcloud/.well-known/openid-configuration\" \\\n  --endsessionendpointuri=\"https://auth.mysweetpea.cc/application/o/nextcloud/end-session/\" \\\n  --scope=\"openid email profile groups offline_access\" \\\n  --unique-uid=1 \\\n  --mapping-display-name=name \\\n  --mapping-email=email \\\n  --mapping-uid=sub \\\n  --mapping-groups=groups \\\n  --group-provisioning=1 \\\n  --group-whitelist-regex=\"^(sweetpea|seedling|iqbal-family|[0-9a-f]{64})$\"\n# Stable Nextcloud UID mapped from the owner's Authentik `sub`; a display\n# name is user-editable and must never grant administrator privileges.\nOWNER_NC_UID=\"b3e2c6bba0ff9f575cdda56c7eeb8426fbf1f27aab57181f820f01248ab2fef2\"\nif php /var/www/html/occ user:info \"$OWNER_NC_UID\" >/dev/null 2>&1; then\n  php /var/www/html/occ group:adduser admin \"$OWNER_NC_UID\"\nfi\necho \"==> mysweetpea: OIDC provider config OK\"\nfi\n# Long-lived sessions: 30d PHP idle floor + 270d remember-me cookie\n# (matches the 270d Authentik session; the refresh token rotates on use).\nphp /var/www/html/occ config:system:set session_lifetime --value=2592000 >/dev/null\nphp /var/www/html/occ config:system:set remember_login_cookie_lifetime --value=23328000 >/dev/null\n# Needed for OIDC session revalidation and prompt revocation handling.\nphp /var/www/html/occ config:system:set store_login_token --value=1 --type=integer >/dev/null\n# Memories 10.x reads this as a SYSTEM boolean, not an app-config value.\n# The image has /usr/bin/perl; this avoids the unused bundled eperl wrapper.\nphp /var/www/html/occ config:system:set memories.exiftool_no_local --value=true --type=boolean >/dev/null\necho \"==> mysweetpea: session lifetimes OK\"\n# Pin non-secret system settings that were previously only applied ad-hoc on the PVC.\nphp /var/www/html/occ config:system:set skeletondirectory --value=\"$skeleton\" >/dev/null || true\nphp /var/www/html/occ config:system:set files.chunked_upload.max_size --value=52428800 >/dev/null || true\nphp /var/www/html/occ config:system:set trashbin_retention_obligation --value=\"auto, 30\" >/dev/null || true\nphp /var/www/html/occ config:system:set versions_retention_obligation --value=\"auto, auto\" >/dev/null || true\nphp /var/www/html/occ config:system:set default_phone_region --value=\"US\" >/dev/null || true\nphp /var/www/html/occ config:system:set background_jobs_expiration_days --value=14 --type=integer >/dev/null || true\n# Keep member defaults readable/creatable in Immich Media but admin-only to delete or overwrite.\n# Custom app mspprotect registers root-relative FilePath check so nested member names are not blocked,\n# /webdav paths are covered, MOVE/COPY/chunked overwrites are blocked, and Immich Media folder keeps CREATE.\nif php /var/www/html/occ app:list | grep -q 'files_accesscontrol:'; then\n  php /var/www/html/occ app:enable files_accesscontrol >/dev/null\n  python3 - <<'PYAPP'\nimport base64, os\nbase = '/var/www/html/custom_apps/mspprotect'\nfiles = {'appinfo/info.xml': 'PD94bWwgdmVyc2lvbj0iMS4wIj8+CjxpbmZvIHhtbG5zOnhzaT0iaHR0cDovL3d3dy53My5vcmcvMjAwMS9YTUxTY2hlbWEtaW5zdGFuY2UiCiAgICAgIHhzaTpub05hbWVzcGFjZVNjaGVtYUxvY2F0aW9uPSJodHRwczovL2FwcHMubmV4dGNsb3VkLmNvbS9zY2hlbWEvYXBwcy9pbmZvLnhzZCI+CiAgICA8aWQ+bXNwcHJvdGVjdDwvaWQ+CiAgICA8bmFtZT5NeVN3ZWV0UGVhIERlZmF1bHRzIEd1YXJkPC9uYW1lPgogICAgPHN1bW1hcnk+Um9vdC1vbmx5IHBhdGggY2hlY2tzIGZvciBtZW1iZXIgZGVmYXVsdCBwcm90ZWN0aW9uPC9zdW1tYXJ5PgogICAgPGRlc2NyaXB0aW9uPlJlZ2lzdGVycyBhIHJvb3QtcmVsYXRpdmUgRmlsZVBhdGggd29ya2Zsb3cgY2hlY2sgZm9yIHJvb3QgUkVBRE1FIGFuZCBJbW1pY2ggTWVkaWEgcHJvdGVjdGlvbi48L2Rlc2NyaXB0aW9uPgogICAgPHZlcnNpb24+MS4wLjA8L3ZlcnNpb24+CiAgICA8bGljZW5jZT5hZ3BsPC9saWNlbmNlPgogICAgPGF1dGhvcj5NeVN3ZWV0UGVhPC9hdXRob3I+CiAgICA8bmFtZXNwYWNlPk1zcHByb3RlY3Q8L25hbWVzcGFjZT4KICAgIDx0eXBlcz4KICAgICAgICA8ZmlsZXN5c3RlbS8+CiAgICA8L3R5cGVzPgogICAgPGRlcGVuZGVuY2llcz4KICAgICAgICA8bmV4dGNsb3VkIG1pbi12ZXJzaW9uPSIzNSIgbWF4LXZlcnNpb249IjM1Ii8+CiAgICA8L2RlcGVuZGVuY2llcz4KPC9pbmZvPgo=', 'lib/AppInfo/Application.php': 'PD9waHAKZGVjbGFyZShzdHJpY3RfdHlwZXM9MSk7CgpuYW1lc3BhY2UgT0NBXE1zcHByb3RlY3RcQXBwSW5mbzsKCnVzZSBPQ0FcTXNwcHJvdGVjdFxMaXN0ZW5lclxSZWdpc3RlckZpbGVQYXRoQ2hlY2tMaXN0ZW5lcjsKdXNlIE9DUFxBcHBGcmFtZXdvcmtcQXBwOwp1c2UgT0NQXEFwcEZyYW1ld29ya1xCb290c3RyYXBcSUJvb3RzdHJhcDsKdXNlIE9DUFxBcHBGcmFtZXdvcmtcQm9vdHN0cmFwXElCb290Q29udGV4dDsKdXNlIE9DUFxBcHBGcmFtZXdvcmtcQm9vdHN0cmFwXElSZWdpc3RyYXRpb25Db250ZXh0Owp1c2UgT0NQXFdvcmtmbG93RW5naW5lXEV2ZW50c1xSZWdpc3RlckNoZWNrc0V2ZW50OwoKY2xhc3MgQXBwbGljYXRpb24gZXh0ZW5kcyBBcHAgaW1wbGVtZW50cyBJQm9vdHN0cmFwIHsKICAgIHB1YmxpYyBjb25zdCBBUFBfSUQgPSAnbXNwcHJvdGVjdCc7CgogICAgcHVibGljIGZ1bmN0aW9uIF9fY29uc3RydWN0KCkgewogICAgICAgIHBhcmVudDo6X19jb25zdHJ1Y3Qoc2VsZjo6QVBQX0lEKTsKICAgIH0KCiAgICBwdWJsaWMgZnVuY3Rpb24gcmVnaXN0ZXIoSVJlZ2lzdHJhdGlvbkNvbnRleHQgJGNvbnRleHQpOiB2b2lkIHsKICAgICAgICAkY29udGV4dC0+cmVnaXN0ZXJFdmVudExpc3RlbmVyKFJlZ2lzdGVyQ2hlY2tzRXZlbnQ6OmNsYXNzLCBSZWdpc3RlckZpbGVQYXRoQ2hlY2tMaXN0ZW5lcjo6Y2xhc3MpOwogICAgfQoKICAgIHB1YmxpYyBmdW5jdGlvbiBib290KElCb290Q29udGV4dCAkY29udGV4dCk6IHZvaWQgewogICAgfQp9Cg==', 'lib/Listener/RegisterFilePathCheckListener.php': 'PD9waHAKZGVjbGFyZShzdHJpY3RfdHlwZXM9MSk7CgpuYW1lc3BhY2UgT0NBXE1zcHByb3RlY3RcTGlzdGVuZXI7Cgp1c2UgT0NBXE1zcHByb3RlY3RcQ2hlY2tcRmlsZVBhdGg7CnVzZSBPQ1BcRXZlbnREaXNwYXRjaGVyXEV2ZW50Owp1c2UgT0NQXEV2ZW50RGlzcGF0Y2hlclxJRXZlbnRMaXN0ZW5lcjsKdXNlIE9DUFxXb3JrZmxvd0VuZ2luZVxFdmVudHNcUmVnaXN0ZXJDaGVja3NFdmVudDsKCi8qKgogKiBAdGVtcGxhdGUtaW1wbGVtZW50cyBJRXZlbnRMaXN0ZW5lcjxSZWdpc3RlckNoZWNrc0V2ZW50PgogKi8KY2xhc3MgUmVnaXN0ZXJGaWxlUGF0aENoZWNrTGlzdGVuZXIgaW1wbGVtZW50cyBJRXZlbnRMaXN0ZW5lciB7CiAgICBwdWJsaWMgZnVuY3Rpb24gX19jb25zdHJ1Y3QocHJpdmF0ZSBGaWxlUGF0aCAkY2hlY2spIHsKICAgIH0KCiAgICBwdWJsaWMgZnVuY3Rpb24gaGFuZGxlKEV2ZW50ICRldmVudCk6IHZvaWQgewogICAgICAgIGlmICgkZXZlbnQgaW5zdGFuY2VvZiBSZWdpc3RlckNoZWNrc0V2ZW50KSB7CiAgICAgICAgICAgICRldmVudC0+cmVnaXN0ZXJDaGVjaygkdGhpcy0+Y2hlY2spOwogICAgICAgIH0KICAgIH0KfQo=', 'lib/Check/FilePath.php': 'PD9waHAKZGVjbGFyZShzdHJpY3RfdHlwZXM9MSk7CgpuYW1lc3BhY2UgT0NBXE1zcHByb3RlY3RcQ2hlY2s7Cgp1c2UgT0NBXFdvcmtmbG93RW5naW5lXENoZWNrXEFic3RyYWN0U3RyaW5nQ2hlY2s7CnVzZSBPQ0FcV29ya2Zsb3dFbmdpbmVcQ2hlY2tcVEZpbGVDaGVjazsKdXNlIE9DQVxXb3JrZmxvd0VuZ2luZVxFbnRpdHlcRmlsZTsKdXNlIE9DUFxJTDEwTjsKdXNlIE9DUFxXb3JrZmxvd0VuZ2luZVxJRmlsZUNoZWNrOwoKLyoqCiAqIFJvb3QtcmVsYXRpdmUgcGF0aCBiZWxvdyB0aGUgdXNlcidzIGZpbGVzIG1vdW50ICgnZmlsZXMvUkVBRE1FLm1kJyAtPiAnUkVBRE1FLm1kJykuCiAqIFJldHVybnMgJycgd2hpbGUgZmlyc3QtbG9naW4gc2tlbGV0b24gdGVtcGxhdGVzIGFyZSBiZWluZyBjb3BpZWQgc28gc2tlbGV0b24gY3JlYXRpb24KICogb24gT0lEQyBmaXJzdCBsb2dpbiBpcyBuZXZlciBibG9ja2VkIChmaWxlc19hY2Nlc3Njb250cm9sIG9ubHkgc2tpcHMgTG9naW5Db250cm9sbGVyOjp0cnlMb2dpbikuCiAqLwpjbGFzcyBGaWxlUGF0aCBleHRlbmRzIEFic3RyYWN0U3RyaW5nQ2hlY2sgaW1wbGVtZW50cyBJRmlsZUNoZWNrIHsKICAgIHVzZSBURmlsZUNoZWNrOwoKICAgIHB1YmxpYyBmdW5jdGlvbiBfX2NvbnN0cnVjdChJTDEwTiAkbCkgewogICAgICAgIHBhcmVudDo6X19jb25zdHJ1Y3QoJGwpOwogICAgfQoKICAgIHByaXZhdGUgZnVuY3Rpb24gaXNDb3B5aW5nU2tlbGV0b24oKTogYm9vbCB7CiAgICAgICAgZm9yZWFjaCAoZGVidWdfYmFja3RyYWNlKERFQlVHX0JBQ0tUUkFDRV9JR05PUkVfQVJHUywgNDApIGFzICRmcmFtZSkgewogICAgICAgICAgICAkZm4gPSAkZnJhbWVbJ2Z1bmN0aW9uJ10gPz8gJyc7CiAgICAgICAgICAgICRjbHMgPSAkZnJhbWVbJ2NsYXNzJ10gPz8gJyc7CiAgICAgICAgICAgIGlmICgkZm4gPT09ICdjb3B5U2tlbGV0b24nIHx8IChzdHJfZW5kc193aXRoKCRjbHMsICdcXFRlbXBsYXRlTWFuYWdlcicpICYmIGluX2FycmF5KCRmbiwgWydjb3B5cicsICdjb3B5VG8nXSwgdHJ1ZSkpKSB7CiAgICAgICAgICAgICAgICByZXR1cm4gdHJ1ZTsKICAgICAgICAgICAgfQogICAgICAgIH0KICAgICAgICByZXR1cm4gZmFsc2U7CiAgICB9CgogICAgcHJvdGVjdGVkIGZ1bmN0aW9uIGdldEFjdHVhbFZhbHVlKCk6IHN0cmluZyB7CiAgICAgICAgaWYgKCR0aGlzLT5pc0NvcHlpbmdTa2VsZXRvbigpKSB7CiAgICAgICAgICAgIHJldHVybiAnJzsKICAgICAgICB9CiAgICAgICAgJHAgPSAoc3RyaW5nKSR0aGlzLT5wYXRoOwogICAgICAgIGlmICgkcCA9PT0gJycpIHsKICAgICAgICAgICAgcmV0dXJuICcnOwogICAgICAgIH0KICAgICAgICBpZiAocHJlZ19tYXRjaCgnIyg/Ol58LylmaWxlcy8oLispJCMnLCAkcCwgJG0pKSB7CiAgICAgICAgICAgIHJldHVybiAkbVsxXTsKICAgICAgICB9CiAgICAgICAgcmV0dXJuIGx0cmltKCRwLCAnLycpOwogICAgfQoKICAgIHB1YmxpYyBmdW5jdGlvbiBzdXBwb3J0ZWRFbnRpdGllcygpOiBhcnJheSB7CiAgICAgICAgcmV0dXJuIFtGaWxlOjpjbGFzc107CiAgICB9CgogICAgcHVibGljIGZ1bmN0aW9uIGlzQXZhaWxhYmxlRm9yU2NvcGUoaW50ICRzY29wZSk6IGJvb2wgewogICAgICAgIHJldHVybiB0cnVlOwogICAgfQp9Cg=='}\n\
+      for rel, b64 in files.items():\n    p = os.path.join(base, rel)\n    os.makedirs(os.path.dirname(p), exist_ok=True)\n    with open(p, 'wb') as f:\n        f.write(base64.b64decode(b64))\n    os.chown(p, 33, 33)\nfor d in (base, base + '/appinfo', base + '/lib', base + '/lib/Check', base + '/lib/Listener', base + '/lib/AppInfo'):\n    os.chmod(d, 0o755)\nPYAPP\n  php /var/www/html/occ app:enable mspprotect >/dev/null || true\n  cat > /tmp/msp-defaults-flow.php <<'PHP_FLOW'\n<?php\ndeclare(strict_types=1);\nif (!defined('OC_CONSOLE')) define('OC_CONSOLE', true);\n$_SERVER['argv'] = ['occ'];\n$_SERVER['argc'] = 1;\ntry {\n    require_once '/var/www/html/lib/base.php';\n    $manager = \\OCP\\Server::get(\\OCA\\WorkflowEngine\\Manager::class);\n    $scope = new \\OCA\\WorkflowEngine\\Helper\\ScopeContext(\\OCP\\WorkflowEngine\\IManager::SCOPE_ADMIN);\n    $nonAdmin = ['class' => \\OCA\\WorkflowEngine\\Check\\UserGroupMembership::class, 'operator' => '!is', 'value' => 'admin'];\n    $fpClass = \\OCA\\Mspprotect\\Check\\FilePath::class;\n    if (!in_array($fpClass, array_map('get_class', $manager->getCheckList()), true)) {\n        throw new \\RuntimeException('FilePath check not registered by mspprotect');\n    }\n    $existing = $manager->getOperations(\\OCA\\FilesAccessControl\\Operation::class, $scope);\n    $keep = [];\n    $wanted = [\n        ['MySweetPea: root README files read-only for members', $nonAdmin, ['class' => $fpClass, 'operator' => 'matches', 'value' => '~^(?:README\\.md|README\\.txt|Immich Media/README\\.txt)$~'], 1],\n        ['MySweetPea: root Immich Media folder protected for members', $nonAdmin, ['class' => $fpClass, 'operator' => 'is', 'value' => 'Immich Media'], 5],\n    ];\n    foreach ($wanted as [$name, $c0, $c1, $perms]) {\n        $found = null;\n        foreach ($existing as $op) {\n            if ($op['name'] === $name) { $found = $op; break; }\n        }\n        if ($found) {\n            $manager->updateOperation((int)$found['id'], \\OCA\\FilesAccessControl\\Operation::class, $name, [$c0, $c1], json_encode(['permissions' => $perms]), $scope, \\OCA\\WorkflowEngine\\Entity\\File::class, []);\n            $keep[] = (int)$found['id'];\n        } else {\n            $created = $manager->addOperation(\\OCA\\FilesAccessControl\\Operation::class, $name, [$c0, $c1], json_encode(['permissions' => $perms]), $scope, \\OCA\\WorkflowEngine\\Entity\\File::class, []);\n            $keep[] = (int)$created['id'];\n        }\n    }\n    foreach ($existing as $op) {\n        if (str_starts_with($op['name'], 'MySweetPea:') && !in_array((int)$op['id'], $keep, true)) {\n            $manager->deleteOperation((int)$op['id'], $scope);\n        }\n    }\n    echo '==> mspprotect flows OK (' . implode(',', $keep) . ')' . PHP_EOL;\n} catch (\\Throwable $e) {\n    fwrite(STDERR, 'MSP_FLOW_ERR ' . $e->getMessage() . PHP_EOL);\n    exit(2);\n}\nPHP_FLOW\n  chown www-data:www-data /tmp/msp-defaults-flow.php\n  php /tmp/msp-defaults-flow.php || (sleep 3 && php /tmp/msp-defaults-flow.php) || echo \"WARN: mspprotect flow setup deferred\"\n  rm -f /tmp/msp-defaults-flow.php\nfi\n# Self-healing team-folder ACLs (DB-only state, restored with the data).\ncat > /tmp/msp-team-acl.php <<'PHP'\n<?php\nrequire_once '/var/www/html/lib/base.php';\nuse OCP\\DB\\QueryBuilder\\IQueryBuilder;\nuse OCP\\IDBConnection;\nuse OCP\\Server;\n$db = Server::get(IDBConnection::class);\n$owner = 'b3e2c6bba0ff9f575cdda56c7eeb8426fbf1f27aab57181f820f01248ab2fef2';\n$q = $db->getQueryBuilder();\n$q->select('id')->from('user_oidc_providers')->where($q->expr()->eq('identifier', $q->createNamedParameter('authentik')));\n$pid = (int)$q->executeQuery()->fetchOne();\n$q = $db->getQueryBuilder();\n$q->select('storage_id')->from('group_folders')->where($q->expr()->eq('folder_id', $q->createNamedParameter(1, IQueryBuilder::PARAM_INT)));\n$storage = (int)$q->executeQuery()->fetchOne();\nif ($pid > 0 && $storage > 0) {\n    $gid = fn (string $name): string => hash('sha256', $pid . '_0_' . $name);\n    $fid = function (string $path) use ($db, $storage): int {\n        $q = $db->getQueryBuilder();\n        $q->select('fileid')->from('filecache')\n          ->where($q->expr()->eq('storage', $q->createNamedParameter($storage, IQueryBuilder::PARAM_INT)))\n          ->andWhere($q->expr()->eq('path_hash', $q->createNamedParameter(md5($path))));\n        return (int)$q->executeQuery()->fetchOne();\n    };\n    $rule = function (int $fileid, string $type, string $mapping, int $permissions) use ($db): void {\n        $d = $db->getQueryBuilder();\n        $d->delete('group_folders_acl')\n          ->where($d->expr()->eq('fileid', $d->createNamedParameter($fileid, IQueryBuilder::PARAM_INT)))\n          ->andWhere($d->expr()->eq('mapping_type', $d->createNamedParameter($type)))\n          ->andWhere($d->expr()->eq('mapping_id', $d->createNamedParameter($mapping)));\n        $d->executeStatement();\n        $i = $db->getQueryBuilder();\n        $i->insert('group_folders_acl')->values([\n            'fileid' => $i->createNamedParameter($fileid, IQueryBuilder::PARAM_INT),\n            'mapping_type' => $i->createNamedParameter($type),\n            'mapping_id' => $i->createNamedParameter($mapping),\n            'mask' => $i->createNamedParameter(31, IQueryBuilder::PARAM_INT),\n            'permissions' => $i->createNamedParameter($permissions, IQueryBuilder::PARAM_INT),\n        ]);\n        $i->executeStatement();\n    };\n    $root = $fid('files');\n    $iqbal = $fid('files/Iqbal Family');\n    $readme = $fid('files/README.md');\n    if ($root) {\n        $rule($root, 'group', $gid('sweetpea'), 1);\n        $rule($root, 'user', $owner, 31);\n        $rule($root, 'user', 'admin', 31);\n    }\n    if ($iqbal) {\n        $rule($iqbal, 'group', $gid('sweetpea'), 0);\n        $rule($iqbal, 'group', $gid('iqbal-family'), 1);\n        $rule($iqbal, 'user', $owner, 31);\n        $rule($iqbal, 'user', 'admin', 31);\n    }\n    if ($readme) {\n        $rule($readme, 'group', $gid('sweetpea'), 1);\n        $rule($readme, 'user', $owner, 31);\n        $rule($readme, 'user', 'admin', 31);\n    }\n    $d = $db->getQueryBuilder();\n    $n = $db->executeStatement('DELETE FROM oc_group_folders_acl WHERE fileid NOT IN (SELECT fileid FROM oc_filecache)');\n    echo '==> mysweetpea: team ACLs OK (pruned ' . $n . ' orphan ACL rows)' . PHP_EOL;\n}\nPHP\nchown www-data:www-data /tmp/msp-team-acl.php\nphp /tmp/msp-team-acl.php || true\nrm -f /tmp/msp-team-acl.php\n\n# Give break-glass local admin group access to folder 1 so admins can manage shared defaults (member ACLs still RO)\nphp /var/www/html/occ groupfolders:group 1 admin read write delete share >/dev/null 2>&1 || true\n# Bound Apache prefork concurrency to fit inside the 4 GiB container memory limit under spikes\ncat > /etc/apache2/conf-enabled/zz-msp-prefork.conf <<'APACHE'\n<IfModule mpm_prefork_module>\n  StartServers 5\n  MinSpareServers 5\n  MaxSpareServers 12\n  MaxRequestWorkers 40\n  MaxConnectionsPerChild 500\n</IfModule>\nAPACHE\n"
   extraVolumes:
   - name: nextcloud-oidc
     secret:
@@ -262,14 +47,13 @@ nextcloud:
   - name: nextcloud-oidc
     mountPath: /run/secrets/nextcloud-oidc
     readOnly: true
-  # ── notify_push (real-time file sync + notifications) ──
-  # App installed via occ (custom_apps/notify_push ships the binary). Sidecar
-  # runs the websocket binary; config.php points clients at /push/.
-  # Setup check "Client Push" clears only when this is running.
   extraSidecarContainers:
   - name: notify-push
     image: library/nextcloud:35.0.4
-    command: ["/bin/sh", "-c", "exec /var/www/html/custom_apps/notify_push/bin/x86_64/notify_push /var/www/html/config/config.php"]
+    command:
+    - /bin/sh
+    - -c
+    - exec /var/www/html/custom_apps/notify_push/bin/x86_64/notify_push /var/www/html/config/config.php
     workingDir: /var/www/html
     env:
     - name: NEXTCLOUD_URL
@@ -277,15 +61,13 @@ nextcloud:
     - name: REDIS_HOST
       value: nextcloud-redis-master
     - name: REDIS_HOST_PORT
-      value: "6379"
+      value: '6379'
     - name: REDIS_HOST_PASSWORD
       valueFrom:
         secretKeyRef:
           name: nextcloud-redis
           key: redis-password
     volumeMounts:
-    # Only the two paths the binary needs. Mounting the whole volume here let a
-    # sidecar with a different image tag overwrite lib/ and apps/ (Nov 2026).
     - name: nextcloud-main
       mountPath: /var/www/html/custom_apps
       subPath: custom_apps
@@ -299,9 +81,6 @@ nextcloud:
       limits:
         cpu: 250m
         memory: 256Mi
-  # 50k+ files on the data volume: kubelet's default recursive ownership pass
-  # ran on EVERY pod start (~15 min, Nextcloud unready the whole time).
-  # OnRootMismatch skips the walk when the volume root is already fsGroup 33.
   podSecurityContext:
     fsGroup: 33
     fsGroupChangePolicy: OnRootMismatch
@@ -313,11 +92,6 @@ nextcloud:
 persistence:
   enabled: true
   existingClaim: nextcloud-nextcloud-lh
-# ── Redis (notify_push queue + file-locking cache + session cache) ──
-# notify_push (real-time sync) hard-requires a Redis queue; without it occ
-# throws RedisException "Connection refused" on every run. Cache/queue data
-# is ephemeral (clients reconnect, locks rebuild) → persistence OFF, no PVC,
-# not in the backup set. Password: sealed secret nextcloud-redis.
 redis:
   enabled: true
   architecture: standalone
@@ -328,9 +102,43 @@ redis:
   master:
     persistence:
       enabled: false
+    nodeSelector:
+      kubernetes.io/hostname: k3s-master
+    resources:
+      requests:
+        cpu: 100m
+        memory: 128Mi
+      limits:
+        cpu: 500m
+        memory: 512Mi
+    configuration: 'maxmemory 384mb
+
+      maxmemory-policy allkeys-lru
+
+      appendonly no
+
+      save ""
+
+      '
+    livenessProbe:
+      enabled: false
+    readinessProbe:
+      enabled: false
+    customLivenessProbe:
+      tcpSocket:
+        port: redis
+      initialDelaySeconds: 20
+      periodSeconds: 10
+      timeoutSeconds: 3
+      failureThreshold: 5
+    customReadinessProbe:
+      tcpSocket:
+        port: redis
+      initialDelaySeconds: 5
+      periodSeconds: 5
+      timeoutSeconds: 3
+      failureThreshold: 3
 cronjob:
-  # Background jobs (preview gen, Deck/Collectives/Notes indexing, activity)
-  # were running in AJAX mode (unreliable). Sidecar runs real cron every 5 min.
   enabled: true
   type: sidecar
   sidecar:
@@ -339,39 +147,17 @@ cronjob:
         cpu: 100m
         memory: 128Mi
       limits:
-        # Memories indexing launches perl exiftool (~0.8s CPU). At 250m the
-        # CFS stretch blows the app's hardcoded 3s exec timeout → cron logged
-        # "Indexing exception: Timeout" every run since the Sep 26 reboot.
-        # 1 core = exiftool boots in <1s. Verified by audit Oct 2 2026.
         cpu: 1
         memory: 512Mi
 postgresql:
   enabled: false
 internalDatabase:
-  # ⚠️ CRITICAL (Aug 24 2026): chart defaults internalDatabase.enabled=true which
-  # renders SQLITE_DATABASE and IGNORES externalDatabase — Nextcloud ran on SQLite
-  # for 19 days because this was missing. Must stay false for Postgres.
   enabled: false
 service:
   port: 8080
   type: ClusterIP
-# notify_push port needs its own Service (the chart's service only exposes
-# 8080): Traefik's /push route targets nextcloud-push:7867.
 extraManifests:
-- |
-  apiVersion: v1
-  kind: Service
-  metadata:
-    name: nextcloud-push
-    namespace: private
-  spec:
-    type: ClusterIP
-    ports:
-      - name: push
-        port: 7867
-        targetPort: 7867
-    selector:
-      app.kubernetes.io/name: nextcloud
+- "apiVersion: v1\nkind: Service\nmetadata:\n  name: nextcloud-push\n  namespace: private\nspec:\n  type: ClusterIP\n  ports:\n    - name: push\n      port: 7867\n      targetPort: 7867\n  selector:\n    app.kubernetes.io/name: nextcloud\n"
 externalDatabase:
   enabled: true
   type: postgresql
@@ -387,18 +173,12 @@ mariadb:
   enabled: false
 livenessProbe:
   enabled: true
-  # The before-starting hook runs `occ upgrade`; a real upgrade took >6 min on
-  # the master HDD and the old 180+5x30s window killed it twice (restart loop).
-  # 600+10x30 = 15 min covers a slow upgrade without flapping on normal boots.
   initialDelaySeconds: 600
   periodSeconds: 30
   timeoutSeconds: 10
   failureThreshold: 10
 readinessProbe:
   enabled: true
-  # Probe only governs traffic: let it start checking after 15s so the pod is
-  # routable the moment Apache answers (a 300s delay blackholed the site on
-  # every restart while the app was already serving).
   initialDelaySeconds: 15
   periodSeconds: 10
   timeoutSeconds: 10
