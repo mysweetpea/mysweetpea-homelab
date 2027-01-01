@@ -57,6 +57,7 @@ from collections import OrderedDict
 import hashlib
 import hmac
 import json
+import math
 import os
 import queue
 import re
@@ -151,7 +152,7 @@ def _write_json(path, data, check_existing=True):
                         os.link(path, bak)
                         print("WARN backing up unparseable %s -> %s" % (path, bak), flush=True)
                     except Exception as exc:
-                        raise RuntimeError("refusing to overwrite unparseable %s: %s" % (path, exc))
+                        raise RuntimeError("refusing to overwrite unparseable %s: %s" % (path, exc)) from exc
             os.replace(tmp, path)
             parent = os.path.dirname(path) or "."
             try:
@@ -959,9 +960,14 @@ def tmdb_key():
 
 
 _ASCII_DIGITS_RE = re.compile(r"^[0-9]+$")
+_SECRET_QS_RE = re.compile(r"(?i)((?:api_?key|token)=)[^&\s'\"]+")
 _CACHE_LOCK = threading.Lock()
 _TMDB_ERR_TTL = 60.0
 _TMDB_LOGO_MAX_BYTES = 2 * 1024 * 1024
+
+
+def _redact_secrets(msg) -> str:
+    return _SECRET_QS_RE.sub(r"\1***", str(msg))
 
 
 def _ttl_get(cache: OrderedDict, key):
@@ -1011,7 +1017,7 @@ def tmdb_reviews(tmdb_id, mtype, language, key):
         if not isinstance(data, dict):
             raise ValueError("unexpected TMDB reviews shape")
     except Exception as exc:
-        return {"reviews": [], "error": str(exc)}
+        return {"reviews": [], "error": _redact_secrets(exc)}
     out = []
     results = data.get("results") if isinstance(data.get("results"), list) else []
     for r in results[:10]:
@@ -1055,7 +1061,7 @@ def tmdb_person_links(tmdb_id, key):
         if not isinstance(d, dict):
             raise ValueError("unexpected TMDB person shape")
     except Exception as exc:
-        return {"error": str(exc)}
+        return {"error": _redact_secrets(exc)}
     ext = d.get("external_ids") if isinstance(d.get("external_ids"), dict) else {}
     doc = {
         "imdbId": ext.get("imdb_id"),
@@ -1091,10 +1097,10 @@ def tmdb_next_episode(tmdb_id: str, key: str) -> dict:
         else:
             result = {"success": False, "error": "No upcoming episode"}
     except urllib.error.HTTPError as exc:
-        result = {"success": False, "error": f"TMDB fetch failed: {exc}"}
+        result = {"success": False, "error": f"TMDB fetch failed: {_redact_secrets(exc)}"}
         ttl = 3600 if exc.code == 404 else _TMDB_ERR_TTL
     except Exception as exc:
-        result = {"success": False, "error": f"TMDB fetch failed: {exc}"}
+        result = {"success": False, "error": f"TMDB fetch failed: {_redact_secrets(exc)}"}
         ttl = _TMDB_ERR_TTL
     _ttl_put(_TMDB_NEXT_CACHE, tmdb_id, result, ttl, 1000)
     return result
@@ -1126,10 +1132,10 @@ def tmdb_episode_rating(tmdb_id: str, season: int, episode: int, key: str) -> di
                   "episodeNumber": data.get("episode_number"),
                   "stillPath": data.get("still_path")}
     except urllib.error.HTTPError as exc:
-        result = {"success": False, "error": f"TMDB fetch failed: {exc}"}
+        result = {"success": False, "error": f"TMDB fetch failed: {_redact_secrets(exc)}"}
         ttl = 3600 if exc.code == 404 else _TMDB_ERR_TTL
     except Exception as exc:
-        result = {"success": False, "error": f"TMDB fetch failed: {exc}"}
+        result = {"success": False, "error": f"TMDB fetch failed: {_redact_secrets(exc)}"}
         ttl = _TMDB_ERR_TTL
     _ttl_put(_TMDB_EP_CACHE, ck, result, ttl, 2000)
     return result
@@ -1166,10 +1172,10 @@ def tmdb_season_ratings(tmdb_id: str, season: int, key: str) -> dict:
         result = {"success": True, "seasonNumber": data.get("season_number"),
                   "name": data.get("name"), "episodes": eps}
     except urllib.error.HTTPError as exc:
-        result = {"success": False, "error": f"TMDB fetch failed: {exc}"}
+        result = {"success": False, "error": f"TMDB fetch failed: {_redact_secrets(exc)}"}
         ttl = 3600 if exc.code == 404 else _TMDB_ERR_TTL
     except Exception as exc:
-        result = {"success": False, "error": f"TMDB fetch failed: {exc}"}
+        result = {"success": False, "error": f"TMDB fetch failed: {_redact_secrets(exc)}"}
         ttl = _TMDB_ERR_TTL
     _ttl_put(_TMDB_SEASON_CACHE, ck, result, ttl, 1000)
     return result
@@ -1207,10 +1213,10 @@ def tmdb_production_companies(tmdb_id: str, mtype: str, key: str) -> dict:
                                   "hasLogo": bool(n.get("logo_path"))})
         result = {"success": True, "companies": companies}
     except urllib.error.HTTPError as exc:
-        result = {"success": False, "error": f"TMDB fetch failed: {exc}"}
+        result = {"success": False, "error": f"TMDB fetch failed: {_redact_secrets(exc)}"}
         ttl = 3600 if exc.code == 404 else _TMDB_ERR_TTL
     except Exception as exc:
-        result = {"success": False, "error": f"TMDB fetch failed: {exc}"}
+        result = {"success": False, "error": f"TMDB fetch failed: {_redact_secrets(exc)}"}
         ttl = _TMDB_ERR_TTL
     _ttl_put(_TMDB_CO_CACHE, ck, result, ttl, 1000)
     return result
@@ -1251,15 +1257,16 @@ def tmdb_studio_image(company_id: int, key: str):
     except urllib.error.HTTPError as exc:
         if exc.code != 404:
             ttl = _TMDB_ERR_TTL
-        print(f"studio image fetch failed for {company_id}: {exc}", flush=True)
+        print(f"studio image fetch failed for {company_id}: {_redact_secrets(exc)}", flush=True)
     except Exception as exc:
         ttl = _TMDB_ERR_TTL
-        print(f"studio image fetch failed for {company_id}: {exc}", flush=True)
+        print(f"studio image fetch failed for {company_id}: {_redact_secrets(exc)}", flush=True)
     _ttl_put(_TMDB_LOGO_CACHE, company_id, payload, ttl, 500)
     return payload
 
 
 _mdblist_lock = threading.Lock()
+_mdblist_mem = {"path": None, "mtime_ns": None, "data": {}}
 _MDBLIST_MAX = 2000
 
 
@@ -1274,6 +1281,23 @@ def _prune_mdblist_cache(cache: dict, now: float):
             cache.pop(k, None)
 
 
+def _load_mdblist_cache_locked(cache_path: str) -> dict:
+    try:
+        st = os.stat(cache_path)
+        sig = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        sig = None
+    if _mdblist_mem["path"] == cache_path and _mdblist_mem["mtime_ns"] == sig:
+        return _mdblist_mem["data"]
+    loaded = _read_json(cache_path, {}) if sig is not None else {}
+    if not isinstance(loaded, dict):
+        loaded = {}
+    _mdblist_mem["path"] = cache_path
+    _mdblist_mem["mtime_ns"] = sig
+    _mdblist_mem["data"] = loaded
+    return loaded
+
+
 def mdblist_ratings(mtype: str, tmdb_id: str, api_key: str):
     if mtype not in ("movie", "show", "tv"):
         return [], "invalid media type"
@@ -1281,13 +1305,11 @@ def mdblist_ratings(mtype: str, tmdb_id: str, api_key: str):
     ck = f"{mtype}:{tmdb_id}"
     now = time.time()
     with _mdblist_lock:
-        cache = _read_json(cache_path, {})
-        if not isinstance(cache, dict):
-            cache = {}
+        cache = _load_mdblist_cache_locked(cache_path)
         hit = cache.get(ck)
         if isinstance(hit, dict) and now - float(hit.get("ts") or 0) < (21600 if hit.get("ok") else 1800):
             ratings = hit.get("ratings")
-            return (ratings if isinstance(ratings, list) else []), None
+            return (list(ratings) if isinstance(ratings, list) else []), None
     url = ("https://api.mdblist.com/tmdb/%s/%s/?apikey=%s"
            % (urllib.parse.quote(mtype, safe=""), urllib.parse.quote(str(tmdb_id), safe=""),
               urllib.parse.quote(str(api_key), safe="")))
@@ -1303,15 +1325,15 @@ def mdblist_ratings(mtype: str, tmdb_id: str, api_key: str):
     except Exception as exc:
         ratings = []
         entry = {"ts": time.time(), "ok": False, "ratings": []}
-        err = f"mdblist fetch failed: {exc}"
+        err = f"mdblist fetch failed: {_redact_secrets(exc)}"
     with _mdblist_lock:
-        cache = _read_json(cache_path, {})
-        if not isinstance(cache, dict):
-            cache = {}
+        cache = _load_mdblist_cache_locked(cache_path)
         cache[ck] = entry
         _prune_mdblist_cache(cache, time.time())
         try:
             _write_json(cache_path, cache, check_existing=False)
+            st = os.stat(cache_path)
+            _mdblist_mem["mtime_ns"] = (st.st_mtime_ns, st.st_size)
         except Exception:
             pass
     return ratings, err
@@ -1468,11 +1490,56 @@ def _tmdb_seed_signals(mtype: str, tmdb_id: int, key: str):
         return set(), set(), set(), None, None
 
 
+_SIM_INFLIGHT = {}
+_SIM_INFLIGHT_LOCK = threading.Lock()
+
+
+def _sim_quality_bonus(m: dict) -> float:
+    """Gentle Bayesian quality tie-breaker (0.0..0.35) so high-rated matches
+    beat low-rated popularity spikes without overpowering relevance signals."""
+    try:
+        va = float(m.get("vote_average") or 0.0)
+        vc = float(m.get("vote_count") or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+    if not (math.isfinite(va) and math.isfinite(vc)) or va <= 0.0 or vc <= 0.0:
+        return 0.0
+    # Shrink toward prior 6.0 with weight 100 votes; map 6.0..8.5 -> 0.0..0.35.
+    bayes = (va * vc + 6.0 * 100.0) / (vc + 100.0)
+    return max(0.0, min(0.35, (bayes - 6.0) / 2.5 * 0.35))
+
+
 def similar_plus(auth_header: str, caller: dict, item_id: str):
     """-> (payload | None, err | None). None payload = caller falls back to stock."""
-    ok, cached = _ttl_get(_SIM_CACHE, item_id)
-    if ok:
-        return cached, None
+    ev = None
+    while True:
+        ok, cached = _ttl_get(_SIM_CACHE, item_id)
+        if ok:
+            return cached, None
+        with _SIM_INFLIGHT_LOCK:
+            waiter = _SIM_INFLIGHT.get(item_id)
+            if waiter is None:
+                ev = threading.Event()
+                _SIM_INFLIGHT[item_id] = ev
+                break
+        waiter.wait(timeout=_SIM_DETAIL_BUDGET + 10.0)
+        ok, cached = _ttl_get(_SIM_CACHE, item_id)
+        if ok:
+            return cached, None
+        # Previous flight failed or timed out without caching; retry once cleanly.
+        break
+
+    try:
+        return _similar_plus_compute(auth_header, caller, item_id)
+    finally:
+        if ev is not None:
+            with _SIM_INFLIGHT_LOCK:
+                if _SIM_INFLIGHT.get(item_id) is ev:
+                    _SIM_INFLIGHT.pop(item_id, None)
+            ev.set()
+
+
+def _similar_plus_compute(auth_header: str, caller: dict, item_id: str):
     key = tmdb_key()
     uid = (caller.get("id") or "") if isinstance(caller, dict) else ""
     if not key or not uid:
@@ -1489,7 +1556,7 @@ def similar_plus(auth_header: str, caller: dict, item_id: str):
     try:
         item = _item(item_id, "ProviderIds,SeriesId,Type")
     except Exception as exc:
-        return None, "item fetch failed: %s" % exc
+        return None, "item fetch failed: %s" % _redact_secrets(exc)
     if not isinstance(item, dict):
         return None, "unexpected item shape"
     itype = item.get("Type")
@@ -1525,13 +1592,16 @@ def similar_plus(auth_header: str, caller: dict, item_id: str):
                     continue
                 if kind == "similar":
                     # hard gate (see header comment): similar is keyword noise;
-                    # keep only genre-tight fillers with real audience votes
+                    # keep only genre-tight fillers with real audience votes.
+                    # When seed_genres fetch failed (empty set), fall back to vote-gate only.
                     gids = m.get("genre_ids") if isinstance(m.get("genre_ids"), list) else []
-                    if len({g for g in gids if isinstance(g, int)} & seed_genres) < sim_min_ov \
+                    if (seed_genres and len({g for g in gids if isinstance(g, int)} & seed_genres) < sim_min_ov) \
                             or (m.get("vote_count") or 0) < _SIM_MIN_VOTES:
                         continue
                 seen.add(mid)
-                rows.append(m)
+                cand = dict(m)
+                cand["_src"] = kind
+                rows.append(cand)
                 if len(rows) >= _SIM_POOL:
                     break
             if len(rows) >= _SIM_POOL:
@@ -1539,22 +1609,31 @@ def similar_plus(auth_header: str, caller: dict, item_id: str):
         if len(rows) >= _SIM_POOL:
             break
 
-    # v4 language gate (2026-10-17, see header): anime seeds get anime only;
-    # the Western animation/family tail scores 0.3-1.0 but carries huge
-    # popularity, so it fills the visible tab once the ~21-item anime pool
-    # runs out. Remove it, don't sink it.
+    # v4/v6 language gate: Japanese seeds keep ja candidates only so Western
+    # family/animation fluff cannot flood the tail. Anime seeds (genre 16)
+    # backfill with ja animation; live-action ja seeds backfill with their own
+    # genres instead of polluting dramas/samurai films with anime.
     if seed_lang == "ja":
         rows = [r for r in rows if r.get("original_language") == "ja"]
-        if len(rows) < _SIM_MAX:  # backfill: recs/similar feeds are narrow for anime
+        if len(rows) < _SIM_MAX:  # backfill: recs/similar feeds are narrow for ja
+            is_anime = (not seed_genres) or (16 in seed_genres)
+            ja_params = {
+                "api_key": key,
+                "with_original_language": "ja",
+                "sort_by": "popularity.desc",
+                "vote_count.gte": 250,
+            }
+            if is_anime:
+                ja_params["with_genres"] = "16"
+            elif seed_genres:
+                ja_params["with_genres"] = "|".join(str(x) for x in sorted(seed_genres)[:2])
             try:
                 for dpage in range(1, 11):
                     if len(rows) >= _SIM_MAX:
                         break
+                    ja_params["page"] = dpage
                     disc = _http_get_json(
-                        "%s/discover/%s?%s" % (_SIM_TMDB, mtype, urllib.parse.urlencode(
-                            {"api_key": key, "with_original_language": "ja",
-                             "with_genres": "16", "sort_by": "popularity.desc",
-                             "vote_count.gte": 250, "page": dpage})),
+                        "%s/discover/%s?%s" % (_SIM_TMDB, mtype, urllib.parse.urlencode(ja_params)),
                         {}, timeout=8)
                     batch = disc.get("results") if isinstance(disc, dict) and isinstance(disc.get("results"), list) else []
                     if not batch:
@@ -1569,7 +1648,9 @@ def similar_plus(auth_header: str, caller: dict, item_id: str):
                                 or (m.get("vote_count") or 0) < 250:
                             continue
                         seen.add(mid)
-                        rows.append(m)
+                        cand = dict(m)
+                        cand["_fill"] = True
+                        rows.append(cand)
                     if dpage >= int(disc.get("total_pages") or 0):
                         break
             except Exception:
@@ -1605,23 +1686,26 @@ def similar_plus(auth_header: str, caller: dict, item_id: str):
                             or (m.get("vote_count") or 0) < 250:
                         continue
                     seen.add(mid)
-                    m["_fill"] = True
-                    rows.append(m)
+                    cand = dict(m)
+                    cand["_fill"] = True
+                    rows.append(cand)
                 if dpage >= int(disc.get("total_pages") or 0):
                     break
         except Exception:
             pass
 
-    # v3 relevance pass (2026-10-16): score every candidate with one parallel
-    # TMDB detail call (keywords + companies + collection). See header comment.
+    # v3/v6 relevance pass: score every candidate with one parallel TMDB detail
+    # call (keywords + companies + collection), enforcing _SIM_DETAIL_BUDGET.
     if not rows:
         # Upstream outage or genuinely empty: fall back to stock /Similar and
         # never cache an outage as an empty 24h result.
         return None, "no candidates"
     if rows and (seed_kws or seed_cos or seed_genres):
         deadline = time.monotonic() + _SIM_DETAIL_BUDGET
+
         def _cand_signals(r):
-            if time.monotonic() >= deadline:
+            rem = deadline - time.monotonic()
+            if rem <= 0.25:
                 return (r.get("id"), set(), set(), None)
             try:
                 d = _http_get_json(
@@ -1629,7 +1713,7 @@ def similar_plus(auth_header: str, caller: dict, item_id: str):
                                      urllib.parse.urlencode(
                                          {"api_key": key,
                                           "append_to_response": "keywords"})),
-                    {}, timeout=8)
+                    {}, timeout=max(0.5, min(8.0, rem)))
                 if not isinstance(d, dict):
                     return (r.get("id"), set(), set(), None)
                 cos_raw = d.get("production_companies")
@@ -1653,6 +1737,8 @@ def similar_plus(auth_header: str, caller: dict, item_id: str):
                 + (0.5 if seed_lang and r.get("original_language") == seed_lang else 0.0)
                 + (0.3 * len(set(r.get("genre_ids") or []) & seed_genres) / len(seed_genres)
                    if seed_genres else 0.0)
+                + (0.35 if r.get("_src") == "recommendations" else 0.0)
+                + _sim_quality_bonus(r)
                 - (0.6 if r.get("_fill") else 0.0))
         rows.sort(key=lambda r: (r.get("_score") or 0.0, r.get("popularity") or 0),
                   reverse=True)
@@ -1673,7 +1759,7 @@ def similar_plus(auth_header: str, caller: dict, item_id: str):
                  "ImageTags": ({"Primary": tag} if tag else {}),
                  "BackdropImageTags": ([btag] if btag else []),
                  "PrimaryImageAspectRatio": 0.6666667,
-                 "ProviderIds": {"Tmdb": str(m.get("id"))},
+                 "ProviderIds": {"Tmdb": str(tid)},
                  "UserData": {"Played": False, "PlayCount": 0,
                               "PlaybackPositionTicks": 0, "IsFavorite": False}}
         if len(rel) >= 4 and _ASCII_DIGITS_RE.match(rel[:4]):
@@ -1682,7 +1768,9 @@ def similar_plus(auth_header: str, caller: dict, item_id: str):
             entry["Overview"] = m["overview"]
         try:
             if m.get("vote_average"):
-                entry["CommunityRating"] = round(float(m["vote_average"]), 1)
+                va = float(m["vote_average"])
+                if math.isfinite(va):
+                    entry["CommunityRating"] = round(va, 1)
         except Exception:
             pass
         items.append(entry)

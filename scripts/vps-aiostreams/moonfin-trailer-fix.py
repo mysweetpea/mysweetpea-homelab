@@ -22,7 +22,6 @@ import re
 import sys
 import tempfile
 import threading
-import time
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -44,12 +43,18 @@ CLIENTS = [
 _yt_rate_limited = threading.Event()
 
 
+_MAX_POST_BYTES = 2 * 1024 * 1024
+
+
 def _post(url, payload):
     req = urllib.request.Request(url, data=json.dumps(payload).encode(), method="POST",
                                  headers={"Content-Type": "text/plain;charset=UTF-8", "Accept": "*/*", "User-Agent": UA})
     try:
         with urllib.request.urlopen(req, timeout=9) as r:
-            return json.loads(r.read())
+            raw = r.read(_MAX_POST_BYTES + 1)
+            if len(raw) > _MAX_POST_BYTES:
+                return None
+            return json.loads(raw)
     except urllib.error.HTTPError as e:
         if e.code == 429:
             _yt_rate_limited.set()
@@ -267,7 +272,9 @@ def main():
     if stats["checked"] == 0:
         print("no items checked; keeping previous", OUT)
         return 1
-    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(OUT) or ".", prefix=".trailer-")
+    out_dir = os.path.dirname(OUT) or "."
+    os.makedirs(out_dir, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=out_dir, prefix=".trailer-")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump(out, fh, indent=0)

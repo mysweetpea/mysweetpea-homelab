@@ -20,7 +20,6 @@ import json
 import os
 import re
 import sqlite3
-import sys
 import tempfile
 import time
 from urllib.parse import urlparse
@@ -52,7 +51,7 @@ def load_state():
         return state
     except Exception as e:
         log(f"state file unreadable ({STATE_FILE}): {e}")
-        raise SystemExit(2)
+        raise SystemExit(2) from e
 
 
 def save_state(state):

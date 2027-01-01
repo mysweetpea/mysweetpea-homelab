@@ -30,6 +30,7 @@ import time
 import urllib.error
 import urllib.request
 from collections import Counter
+from datetime import datetime, timezone
 
 BASE = "https://aiostreams.mysweetpea.cc/jellyfin"
 SERVER_ID = "https://aiostreams.mysweetpea.cc/jellyfin"
@@ -95,14 +96,34 @@ def login(name, pw):
 
 # --- signals ---------------------------------------------------------------
 
-def genre_counts(token, uid):
+def _decay(stamp, now, missing=0.7):
+    """180-day half-life recency weight so recent tastes outrank stale watches."""
+    if not stamp:
+        return missing
+    try:
+        dt = datetime.fromisoformat(str(stamp).strip().replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        age_days = max(0.0, (now - dt.timestamp()) / 86400.0)
+        return 0.5 ** (age_days / 180.0)
+    except Exception:
+        return missing
+
+
+def genre_counts(token, uid, now=None):
     counts = Counter()
     seen = set()
     ok = 0
-    for path in (f"/Users/{uid}/Items/Resume?Limit=50&Fields=Genres",
-                 f"/Items?UserId={uid}&Filters=IsPlayed&Recursive=true"
-                 "&IncludeItemTypes=Movie,Series&SortBy=DatePlayed"
-                 "&SortOrder=Descending&Fields=Genres&Limit=200"):
+    now = now or time.time()
+    sources = (
+        (f"/Users/{uid}/Items/Resume?Limit=50&Fields=Genres,UserData", 0.8, 0.8),
+        (f"/Items?UserId={uid}&Filters=IsPlayed&Recursive=true"
+         "&IncludeItemTypes=Movie,Series&SortBy=DatePlayed"
+         "&SortOrder=Descending&Fields=Genres,UserData&Limit=200", 1.0, 0.5),
+        (f"/Users/{uid}/Items?Filters=IsFavorite&Recursive=true"
+         "&IncludeItemTypes=Movie,Series&Fields=Genres,UserData&Limit=200", 1.2, 1.0),
+    )
+    for path, weight, missing_decay in sources:
         try:
             items = call(path, token).get("Items") or []
             ok += 1
@@ -115,10 +136,14 @@ def genre_counts(token, uid):
             key = it.get("SeriesId") or it.get("Id")
             if key and key in seen:
                 continue
+            genres = [g for g in (it.get("Genres") or []) if isinstance(g, str) and g]
+            if not genres:
+                continue
             if key:
                 seen.add(key)
-            for g in it.get("Genres") or []:
-                counts[g] += 1
+            w = weight * _decay((it.get("UserData") or {}).get("LastPlayedDate"), now, missing=missing_decay)
+            for g in genres:
+                counts[g] += w
     return counts, ok
 
 
@@ -177,7 +202,7 @@ def pick_uid(me, cfg_uuid):
 
 def write_user(uid, hs):
     path = user_path(uid)
-    with _users_lock_fh() as lf:
+    with _users_lock_fh():
         try:
             with open(path, "r", encoding="utf-8") as fh:
                 doc = json.load(fh)

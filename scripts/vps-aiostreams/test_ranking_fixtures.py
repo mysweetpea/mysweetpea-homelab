@@ -438,7 +438,7 @@ class RankingFixtures(unittest.TestCase):
             if st["Type"] == "Audio":
                 st.pop("Codec", None)
                 st["Language"] = None
-        ac3["Container"] = unk["Container"] = probed_c = "mkv"
+        ac3["Container"] = unk["Container"] = "mkv"
         ac3["ETag"] = "c" * 32
         unk["ETag"] = "d" * 32
         caps_r = pi._profile_caps({"Name": "Roku", "DirectPlayProfiles": [
@@ -535,8 +535,8 @@ class RankingFixtures(unittest.TestCase):
             pi._upstream_probe_pi = fake_up
             pi._orig_lang = lambda j, hint=None: "en"
             j = {"MediaSources": [copy.deepcopy(ud)]}
-            changed = pi._verify_unpinned_pick(j, "/Items/" + "6" * 32 + "/PlaybackInfo",
-                                              ROKU_UA, 'MediaBrowser Token="rt", Client="Moonfin for Roku"', b'{"EnableDirectPlay":true}', None)
+            pi._verify_unpinned_pick(j, "/Items/" + "6" * 32 + "/PlaybackInfo",
+                                      ROKU_UA, 'MediaBrowser Token="rt", Client="Moonfin for Roku"', b'{"EnableDirectPlay":true}', None)
             self.assertTrue(calls, "expected loopback probe to run on Roku unprobed Dual hint")
             self.assertEqual(j["MediaSources"][0]["Id"], "unk_dual")
         finally:
@@ -575,7 +575,6 @@ class RankingFixtures(unittest.TestCase):
 
 
     def test_direct_ffprobe_parses_stub_candidate_and_caches_tracks(self):
-        import subprocess as _sp
         stub = source("ffp_stub", lang=None, acodec=None)
         stub["Container"] = "mkv"
         stub["ETag"] = "f" * 32
@@ -652,7 +651,6 @@ class RankingFixtures(unittest.TestCase):
             pi.http.client.HTTPConnection = orig
 
     def test_ffp_stream_url_malformed_redirect_never_raises(self):
-        import http.client as _hc
         class FakeResp:
             status = 302
             def getheader(self, k):
@@ -878,7 +876,7 @@ class RankingFixtures(unittest.TestCase):
         inc = [hi_txt, lo_jpn]
         max_br = 12_000_000
         within = [ti for ti in inc if 0 < ti.get("bitrate", 0) <= max_br] or [ti for ti in inc if not ti.get("bitrate")]
-        self.assertEqual(win if False else len(within), 1)
+        self.assertEqual(len(within), 1)
         self.assertFalse(pi._tizen_has_incap_english(within, "tizen", None), "30Mbps non-audio in-cap must not survive 12M window to veto")
 
     def test_search_pick_never_returns_none_on_all_over30_non_band4_pool(self):
@@ -928,7 +926,7 @@ class RankingFixtures(unittest.TestCase):
     def _filter_unpinned_tizen(self, sources):
         path = "/jellyfin/u/t/Items/" + "a" * 32 + "/PlaybackInfo"
         ua = TIZEN_UA
-        auth = f'MediaBrowser Client="Moonfin for Tizen", Token="x"'
+        auth = 'MediaBrowser Client="Moonfin for Tizen", Token="x"'
         body = json.dumps({"EnableDirectPlay": True}).encode()
         orig_v = pi._verify_unpinned_pick
         pi._verify_unpinned_pick = lambda *a, **k: False  # no loopback network in unit fixtures

@@ -5,7 +5,7 @@ Keeps the 'global' scope, strips per-user API keys, filters home rows to
 media-server-backed types, pins the theme.
 usage: seed-defaults.py <settings.json> <out.json> [--theme ID] [--keep t1,t2]
 """
-import argparse, json
+import argparse, json, os, tempfile
 
 STRIP = ("seerrApiKey", "tmdbApiKey", "mdblistApiKey")
 
@@ -17,7 +17,8 @@ def main():
     ap.add_argument("--theme", default="mysweetpea_obsidian")
     ap.add_argument("--keep", default="resume,nextup,sinceyouwatched1,sinceyouwatched2,sinceyouwatched3,sinceyouwatched4,sinceyouwatched5,rewatch,favoritemovies,favoriteseries,favoriteepisodes,playlists,genres,latestmedia,collections,smalllibrarytiles")
     a = ap.parse_args()
-    doc = json.load(open(a.src))
+    with open(a.src, "r", encoding="utf-8") as fh:
+        doc = json.load(fh)
     g = dict(doc.get("global") or {})
     for k in STRIP:
         g.pop(k, None)
@@ -76,7 +77,20 @@ def main():
     g["mediaBarMode"] = "moonfin"
     g["displayPlaylistsRows"] = True
     g["displayGenresRows"] = True
-    json.dump(g, open(a.out, "w"), ensure_ascii=False, separators=(",", ":"))
+    out_dir = os.path.dirname(os.path.abspath(a.out)) or "."
+    fd, tmp = tempfile.mkstemp(dir=out_dir, prefix=".defaults-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(g, fh, ensure_ascii=False, separators=(",", ":"))
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, a.out)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
     print(f"wrote {a.out}: {len(g)} fields, "
           f"{len(g.get('homeSections', []))} home rows, theme={g.get('customThemeId')}")
 

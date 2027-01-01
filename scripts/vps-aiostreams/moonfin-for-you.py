@@ -23,7 +23,6 @@ usage: moonfin-for-you.py [--dry-run] [--selftest]
 
 import argparse
 import fcntl
-import gzip
 import hashlib
 import json
 import math
@@ -176,28 +175,46 @@ def _decay(stamp, now, missing=1.0):
 
 
 def taste_profile(played, resume, favorites, now=None):
-    """-> {'genres': {g: w}, 'decades': {d: w}} with weights normalised 0..1."""
+    """-> {'genres': {g: w}, 'decades': {d: w}, 'types': {t: w}} normalized 0..1."""
     now = now or time.time()
-    g, dec = {}, {}
+    g, dec, types = {}, {}, {}
     seen_played_series = set()
+    seen_resume_series = set()
 
     def add(item, weight, missing_decay=1.0):
         d = _decay(((item.get("UserData") or {}).get("LastPlayedDate")), now, missing=missing_decay)
-        for name in item.get("Genres") or []:
+        genres = [name for name in (item.get("Genres") or []) if isinstance(name, str) and name]
+        for name in genres:
             g[name] = g.get(name, 0.0) + weight * d
         yr = _to_year(item.get("ProductionYear"))
-        if 1900 < yr < 2100:
+        has_yr = 1900 < yr < 2100
+        if has_yr:
             k = (yr // 10) * 10
             dec[k] = dec.get(k, 0.0) + weight * d
+        itype = item.get("Type")
+        if itype in ("Movie", "Series"):
+            types[itype] = types.get(itype, 0.0) + weight * d
+        elif itype == "Episode":
+            types["Series"] = types.get("Series", 0.0) + weight * d
+        return bool(genres or has_yr)
 
     for it in played:
         if it.get("Type") == "Episode" and it.get("SeriesId"):
             sid = it["SeriesId"]
             if sid in seen_played_series:
                 continue
-            seen_played_series.add(sid)
+            if add(it, 1.0, missing_decay=0.5):
+                seen_played_series.add(sid)
+            continue
         add(it, 1.0, missing_decay=0.5)
     for it in resume:
+        if it.get("Type") == "Episode" and it.get("SeriesId"):
+            sid = it["SeriesId"]
+            if sid in seen_resume_series:
+                continue
+            if add(it, 0.7, missing_decay=0.7):
+                seen_resume_series.add(sid)
+            continue
         add(it, 0.7, missing_decay=0.7)
     for it in favorites:
         add(it, 1.2, missing_decay=1.0)
@@ -208,28 +225,54 @@ def taste_profile(played, resume, favorites, now=None):
         top = max(d.values())
         return {k: v / top for k, v in d.items()} if top else {}
 
-    return {"genres": norm(g), "decades": norm(dec)}
+    return {"genres": norm(g), "decades": norm(dec), "types": norm(types)}
 
 
 def score_item(item, taste, global_ids, played_ids):
-    """Taste fit 0..1 plus decade/rating nudges. Played items are excluded."""
+    """Taste fit 0..1 plus decade, rating, and media-type nudges. Played excluded."""
     iid = item.get("Id")
     if not iid or iid in played_ids:
         return None
-    genres = item.get("Genres") or []
+    genres = [x for x in (item.get("Genres") or []) if isinstance(x, str) and x]
     if not genres:
         return None
     gw = taste["genres"]
-    fit = sum(gw.get(x, 0.0) for x in genres) / float(len(genres))
+    vals = [gw.get(x, 0.0) for x in genres]
+    mean_fit = sum(vals) / float(len(vals))
+    max_fit = max(vals)
+    # Blend mean and peak genre affinity so 3-genre matches aren't penalized
+    # relative to single-genre titles while still rewarding overall genre fit.
+    fit = 0.65 * mean_fit + 0.35 * max_fit
     if fit <= 0.0:
         return 0.0
     yr = _to_year(item.get("ProductionYear"))
     dmatch = 0.0
     if yr:
         dmatch = taste["decades"].get((yr // 10) * 10, 0.0)
+    tmatch = (taste.get("types") or {}).get(item.get("Type"), 0.0)
     rating = _to_float(item.get("CommunityRating"), 0.0)
     rfac = max(0.0, min(1.0, (rating - 6.5) / 3.5)) if rating else 0.0
-    return fit + 0.15 * dmatch + 0.15 * rfac
+    return fit + 0.15 * dmatch + 0.15 * rfac + 0.05 * tmatch
+
+
+def _diversify_ranked(cands, max_per_primary=4):
+    """Softly spread primary genres across a row once a genre exceeds
+    max_per_primary picks, so one dominant genre doesn't monopolize all slots."""
+    primary_counts = {}
+    head = []
+    overflow = []
+    for s, it in cands:
+        genres = it.get("Genres") or []
+        key = genres[0] if genres else ""
+        cnt = primary_counts.get(key, 0)
+        if key and cnt >= max_per_primary:
+            overflow.append((s - 0.08 * (cnt - max_per_primary + 1), it))
+        else:
+            head.append((s, it))
+        if key:
+            primary_counts[key] = cnt + 1
+    overflow.sort(key=lambda p: p[0], reverse=True)
+    return head + overflow
 
 
 def jaccard(a, b):
@@ -266,22 +309,23 @@ def build_rows(taste, pool, played_ids, seed_item, global_ids, new_ids, limit_ma
             rows.append({"id": rid, "name": name, "items": out})
         return out
 
-    # 1. Picked for You - straight taste ranking, movies and series interleaved
+    # 1. Picked for You - taste ranking with movie/series interleave + genre diversity
     movies = [(s, i) for s, i in scored if i.get("Type") == "Movie"]
     series = [(s, i) for s, i in scored if i.get("Type") == "Series"]
     mixed = []
-    for a, b in zip(movies, series):
+    for a, b in zip(movies, series, strict=False):
         mixed += [a, b]
     mixed += movies[len(series):] + series[len(movies):]
     # Reserve New Releases for the New-for-Me row instead of spending them here.
-    mixed = [p for p in mixed if p[1].get("Id") not in new_ids]
+    mixed = _diversify_ranked([p for p in mixed if p[1].get("Id") not in new_ids])
     take(mixed, "msp-foryou", "Picked for You", sizes["msp-foryou"])
 
     # 2. Because You Watched <seed> - nearest neighbours of the latest finish
     if seed_item:
         sg = seed_item.get("Genres") or []
+        seed_exclude = {x for x in (seed_item.get("Id"), seed_item.get("SeriesId")) if x}
         near = [p for p in sorted(
-            ((jaccard(sg, it.get("Genres")), it) for it in pool),
+            ((jaccard(sg, it.get("Genres")), it) for it in pool if it.get("Id") not in seed_exclude),
             key=lambda p: (p[0], score_map.get(p[1].get("Id"), 0.0), _to_float(p[1].get("CommunityRating"))),
             reverse=True) if p[0] > 0 and p[1].get("Id") not in new_ids]
         name = "Because You Watched %s" % (seed_item.get("SeriesName") or seed_item.get("Name") or "It")
@@ -293,14 +337,25 @@ def build_rows(taste, pool, played_ids, seed_item, global_ids, new_ids, limit_ma
             and _to_float(i.get("CommunityRating")) >= 7.0]
     take(deep, "msp-deepcuts", "Deep Cuts for You", sizes["msp-deepcuts"])
 
-    # 4. New in Your Genres - recent releases that match taste
+    # 4. New in Your Genres - recent releases that match taste (top up with
+    # recent-year pool items if the global new-releases row is thin in user genres)
     fresh = []
+    fresh_ids = set()
     for it in pool:
         if it.get("Id") in new_ids:
             s = score_item(it, taste, global_ids, played_ids) or 0.0
             if s > 0.0:
                 fresh.append((s, it))
+                fresh_ids.add(it["Id"])
     fresh.sort(key=lambda p: (_to_year(p[1].get("ProductionYear")), p[0]), reverse=True)
+    if len(fresh) < sizes["msp-newforme"]:
+        recent_floor = datetime.now(timezone.utc).year - 1
+        extra_fresh = [
+            (s, it) for s, it in scored
+            if it.get("Id") not in fresh_ids and _to_year(it.get("ProductionYear")) >= recent_floor
+        ]
+        extra_fresh.sort(key=lambda p: (_to_year(p[1].get("ProductionYear")), p[0]), reverse=True)
+        fresh.extend(extra_fresh)
     take(fresh, "msp-newforme", "New in Your Genres", sizes["msp-newforme"])
 
     return rows
@@ -472,7 +527,7 @@ def write_rows(uid, rows):
 
 def write_layout(uid, rows):
     path = settings_path(uid)
-    with _users_lock_fh() as lf:
+    with _users_lock_fh():
         try:
             with open(path, "r", encoding="utf-8") as fh:
                 doc = json.load(fh)
@@ -567,8 +622,11 @@ def run(dry_run=False):
                             played_ids.add(i["Id"])
                         if i.get("SeriesId"):
                             played_ids.add(i["SeriesId"])
-            seed = next((i for i in played if i.get("Genres")), None) or \
-                next((i for i in resume if i.get("Genres")), None)
+            seed = (
+                next((i for i in played if i.get("Genres")), None)
+                or next((i for i in resume if i.get("Genres")), None)
+                or next((i for i in favs if i.get("Genres")), None)
+            )
             limits = {rid: cap for rid, _, cap in ROW_SPEC}
             rows = build_rows(taste, pool, played_ids, seed, gids, newids, limits)
             log("  %-18s taste=%s pool=%d rows=%s" % (
@@ -645,6 +703,19 @@ def _selftest():
     assert "taste_0" not in kinds, "old taste rows must be stripped: %s" % kinds
     assert kinds[:2] == ["resume", "favoriteepisodes"], kinds
     assert [h["order"] for h in hs] == list(range(1, len(hs) + 1)), hs
+
+    # Episode with empty metadata must not suppress a later episode of the same series
+    ep_taste = taste_profile([
+        {"Type": "Episode", "SeriesId": "s1", "Genres": []},
+        {"Type": "Episode", "SeriesId": "s1", "Genres": ["Comedy"], "ProductionYear": 2024},
+    ], [], [], now=now)
+    assert ep_taste["genres"].get("Comedy") == 1.0, ep_taste
+
+    # Seed item is excluded from msp-because even if unplayed (e.g. chosen from favorites)
+    fav_seed = {"Id": "d1", "Name": "Dark Show", "Genres": ["Horror", "Thriller"]}
+    fav_rows = {r["id"]: r for r in build_rows(taste, pool, {"p1"}, fav_seed, {"h1"}, {"n1"}, limits)}
+    assert "d1" not in fav_rows["msp-because"]["items"], fav_rows["msp-because"]
+
     print("selftest OK: %d rows, %d items, layout splice correct" %
           (len(rows), len(seen)))
 

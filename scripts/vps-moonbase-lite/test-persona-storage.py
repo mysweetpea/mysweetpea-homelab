@@ -260,4 +260,84 @@ finally:
     m._aios_config_request = orig_cfg_req
     m.make_avatar_png = orig_make_av
 
+# --- Similar+ v6 + redaction + in-memory mdblist cache ---
+assert m._redact_secrets("err https://api.themoviedb.org/3/tv/1?api_key=SECRET123&page=1") == \
+    "err https://api.themoviedb.org/3/tv/1?api_key=***&page=1"
+assert m._redact_secrets("err https://api.mdblist.com/tmdb/movie/1/?apikey=MDB999") == \
+    "err https://api.mdblist.com/tmdb/movie/1/?apikey=***"
+assert m._sim_quality_bonus({"vote_average": 8.5, "vote_count": 2000}) > \
+    m._sim_quality_bonus({"vote_average": 5.5, "vote_count": 50})
+
+orig_http_get = m._http_get_json
+orig_tmdb_key = m.tmdb_key
+try:
+    m.tmdb_key = lambda: "test-key"
+    m._SIM_CACHE.clear()
+    seen_discover_urls = []
+
+    def fake_get_ja_live(url, hdrs, timeout=8):
+        if "/Users/" in url:
+            return {"Type": "Movie", "ServerId": "s1", "ProviderIds": {"Tmdb": "346"}}
+        if "/movie/346?" in url:
+            # Seven Samurai: Japanese live-action (Action=28, Drama=18; NOT Animation=16)
+            return {"genres": [{"id": 28}, {"id": 18}], "keywords": {"keywords": []},
+                    "production_companies": [], "original_language": "ja"}
+        if "/movie/346/recommendations" in url:
+            return {"results": [{"id": 1001, "title": "Yojimbo", "original_language": "ja",
+                                 "genre_ids": [28, 18], "vote_count": 900, "vote_average": 8.1, "popularity": 40}]}
+        if "/movie/346/similar" in url:
+            return {"results": []}
+        if "/discover/movie?" in url:
+            seen_discover_urls.append(url)
+            return {"results": [{"id": 1002, "title": "Harakiri", "original_language": "ja",
+                                 "genre_ids": [28, 18], "vote_count": 800, "vote_average": 8.4, "popularity": 50}],
+                    "total_pages": 1}
+        return {"production_companies": [], "keywords": {"keywords": []}}
+
+    m._http_get_json = fake_get_ja_live
+    payload, err = m.similar_plus('MediaBrowser Token="t"', {"id": "u1"}, "item-seven-samurai")
+    assert err is None and payload and len(payload["Items"]) == 2, (payload, err)
+    assert seen_discover_urls and "with_genres=16" not in seen_discover_urls[0], seen_discover_urls
+    assert "with_genres=18%7C28" in seen_discover_urls[0], seen_discover_urls
+    # Recs outrank discover fill even when discover fill has higher popularity
+    assert payload["Items"][0]["Name"] == "Yojimbo", payload["Items"]
+
+    # Empty seed_genres (detail fetch failed) must fall back to vote-gate only on /similar
+    m._SIM_CACHE.clear()
+
+    def fake_get_no_seed_genres(url, hdrs, timeout=8):
+        if "/Users/" in url:
+            return {"Type": "Movie", "ServerId": "s1", "ProviderIds": {"Tmdb": "500"}}
+        if "/movie/500?" in url:
+            raise RuntimeError("transient seed detail outage")
+        if "/movie/500/recommendations" in url:
+            return {"results": []}
+        if "/movie/500/similar" in url:
+            return {"results": [
+                {"id": 2001, "title": "Good Similar", "genre_ids": [18], "vote_count": 120, "vote_average": 7.5},
+                {"id": 2002, "title": "Low Vote Junk", "genre_ids": [18], "vote_count": 5, "vote_average": 8.0},
+            ]}
+        return {}
+
+    m._http_get_json = fake_get_no_seed_genres
+    payload2, err2 = m.similar_plus('MediaBrowser Token="t"', {"id": "u1"}, "item-no-genres")
+    assert err2 is None and [i["Name"] for i in payload2["Items"]] == ["Good Similar"], (payload2, err2)
+
+    # In-memory mdblist cache avoids disk re-read on hit and redacts errors
+    md_calls = [0]
+
+    def fake_mdblist(url, hdrs, timeout=15):
+        md_calls[0] += 1
+        return {"ratings": [{"source": "imdb", "value": 8.2}]}
+
+    m._http_get_json = fake_mdblist
+    r1, e1 = m.mdblist_ratings("movie", "999", "SECRET_MDB")
+    r2, e2 = m.mdblist_ratings("movie", "999", "SECRET_MDB")
+    assert e1 is None and e2 is None and r1 == r2 and md_calls[0] == 1, (r1, r2, md_calls)
+    print("ok  similar_plus v6 (ja live-action, empty-genre fallback, rec priority), redaction, mdblist mem cache")
+finally:
+    m._http_get_json = orig_http_get
+    m.tmdb_key = orig_tmdb_key
+    m._SIM_CACHE.clear()
+
 print("PASS persona storage")

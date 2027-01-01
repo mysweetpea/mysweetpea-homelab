@@ -7,7 +7,7 @@
  D) search-behavior probes ('cartoons', etc.)
 Run on the VPS: sudo python3 /root/taxaudit.py
 """
-import importlib.util, json, urllib.parse, urllib.request, time, sys
+import importlib.util, json, urllib.parse, urllib.request, time
 
 spec = importlib.util.spec_from_file_location("tms", "/opt/aiostreams/tmdb-search.py")
 tms = importlib.util.module_from_spec(spec); spec.loader.exec_module(tms)

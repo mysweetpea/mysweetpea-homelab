@@ -252,7 +252,7 @@ def _genre_counts(items, hdrs, path=""):
                     "%sUsers/%s/Items?GenreIds=%s&Limit=1&Recursive=true"
                     "&EnableTotalRecordCount=true&IncludeItemTypes=Movie,Series"
                     % (prefix, uid_q, gid_q),
-                    auth, timeout=min(12.0, rem))
+                    auth, timeout=max(0.5, min(12.0, rem)))
                 if st != 200:
                     return gid, stale_map.get(gid, 1), False
                 doc = json.loads(data)
@@ -317,14 +317,13 @@ def _clean_filters(j, excluded):
     gen = j.get("Genres")
     if not isinstance(gen, list):
         return j, False
-    out, seen, changed = [], set(), False
+    out, seen = [], set()
     for e in gen:
         nm = e.get("Name") if isinstance(e, dict) else e
         if not isinstance(nm, str):
             out.append(e)
             continue
         if _drop(nm) or _is_year(nm) or nm in excluded or nm in seen:
-            changed = True
             continue
         seen.add(nm)
         out.append(e)

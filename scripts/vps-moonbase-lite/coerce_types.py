@@ -14,6 +14,7 @@ Map:    codec_map.json = (serverKey -> SyncCodec) extracted from the client's
 import json
 import os
 import sys
+import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 with open(os.path.join(HERE, "codec_map.json")) as f:
@@ -69,12 +70,24 @@ def walk(d, counter):
 
 def main(paths):
     for p in paths:
-        with open(p) as f:
+        with open(p, "r", encoding="utf-8") as f:
             d = json.load(f)
         counter = [0]
         walk(d, counter)
-        with open(p, "w") as f:
-            json.dump(d, f, indent=2)
+        out_dir = os.path.dirname(os.path.abspath(p)) or "."
+        fd, tmp = tempfile.mkstemp(dir=out_dir, prefix=".coerce-")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(d, f, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, p)
+        except Exception:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
         print(f"{p}: coerced {counter[0]} fields")
 
 

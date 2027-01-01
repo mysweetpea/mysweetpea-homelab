@@ -191,7 +191,50 @@ def discover_users(token, owner_uid):
                 users.append({'id': u2, 'name': u.get('Name') or u2})
     except Exception as exc:
         log('  WARN: /Users discovery failed (%s)' % type(exc).__name__)
-    return users[:MAX_USERS]
+    return users
+
+
+def _match_persona_slug(pins, name):
+    """Match a /Users display name against pins.json by display name or slug key."""
+    low = str(name or '').strip().lower()
+    if not low or not isinstance(pins, dict):
+        return None
+    for s, e in pins.items():
+        if not isinstance(e, dict):
+            continue
+        if str(e.get('name') or '').strip().lower() == low or str(s).strip().lower() == low:
+            return s
+    return None
+
+
+def _rotate_and_cap_targets(targets, hour, max_users=MAX_USERS):
+    """Keep owner first, rotate personas hourly so every member gets turns even
+    when household size exceeds max_users, then apply the per-run cap."""
+    if len(targets) > 2:
+        rot = hour % (len(targets) - 1)
+        targets = [targets[0]] + targets[1 + rot:] + targets[1:1 + rot]
+    return targets[:max_users]
+
+
+def _dedupe_similar_seeds(detail_items, limit=10):
+    """Deduplicate Similar+ warm targets by SeriesId (else item Id) so multiple
+    episodes of the same show do not consume multiple Similar+ warm slots."""
+    out = []
+    seen_series = set()
+    for it in detail_items:
+        if not isinstance(it, dict):
+            continue
+        iid = it.get('Id')
+        if not iid:
+            continue
+        key = it.get('SeriesId') or iid
+        if key in seen_series:
+            continue
+        seen_series.add(key)
+        out.append(iid)
+        if len(out) >= limit:
+            break
+    return out
 
 
 def login_persona(slug, pin):
@@ -248,9 +291,7 @@ def main():
     for u in users[1:]:
         if (_budget_left() or 0) < 2.0:
             break
-        uname_low = str(u.get('name') or '').strip().lower()
-        slug = next((s for s, e in pins.items()
-                     if isinstance(e, dict) and str(e.get('name') or '').strip().lower() == uname_low), None)
+        slug = _match_persona_slug(pins, u.get('name'))
         if not slug or not pins[slug].get('pin'):
             log('  skip %s (%s): no stored pin' % ((u.get('id') or '?')[:8], u.get('name')))
             continue
@@ -271,10 +312,7 @@ def main():
             targets.append((u['id'], ptok, u.get('name')))
         except Exception as exc:
             log('  skip %s (%s): login failed (%s)' % ((u.get('id') or '?')[:8], u.get('name'), type(exc).__name__))
-    if len(targets) > 2:
-        # Keep owner first; rotate personas hourly so constrained budgets stay fair
-        rot = datetime.now(timezone.utc).hour % (len(targets) - 1)
-        targets = [targets[0]] + targets[1 + rot:] + targets[1:1 + rot]
+    targets = _rotate_and_cap_targets(targets, datetime.now(timezone.utc).hour, MAX_USERS)
 
     # Snapshot active sessions once with owner token so any household member's
     # active playback protects that item from detail re-resolution.
@@ -310,8 +348,10 @@ def main():
             log('budget hit before user %s' % uid[:8])
             break
         u_deadline = time.monotonic() + (rem_total / (len(targets) - uix))
-        def _u_over():
-            return time.monotonic() >= u_deadline or (_budget_left() or 0) < 1.5
+
+        def _u_over(dl=u_deadline):
+            rem = _budget_left()
+            return time.monotonic() >= dl or (rem is not None and rem < 1.5)
         owner = (uix == 0)
         log('  user %s%s' % (uid[:8], ' (owner)' if owner else ' (%s)' % uname))
         t_user = time.monotonic()
@@ -431,18 +471,24 @@ def main():
         # (NextUp + Resume) in the EXACT Moonfin detail shape = the cold ~2s call
         detail_fields = ('Chapters,MediaSources,MediaStreams,People,Overview,Genres,UserData,'
                          'RecursiveItemCount,ChildCount,ParentLogoItemId,ParentLogoImageTag,DateCreated')
-        detail_ids = []
+        detail_items = []
         for dp in ('/Shows/NextUp?UserId=%s&Limit=10&Fields=UserData' % q(uid),
                    '/UserItems/Resume?MediaTypes=Video&Limit=10'):
             if _u_over():
                 break
             try:
                 dd, _ = call(dp, utok, timeout=60)
-                detail_ids += [i.get('Id') for i in items_of(dd) if i.get('Id')]
+                detail_items += [i for i in items_of(dd) if isinstance(i, dict) and i.get('Id')]
             except Exception as exc:
                 log('  FAIL detail-seed %s: %s' % (dp.split('?')[0], type(exc).__name__))
         seen_d = set()
-        detail_ids = [i for i in detail_ids if not (i in seen_d or seen_d.add(i))][:20]
+        uniq_detail_items = []
+        for it in detail_items:
+            iid = it['Id']
+            if iid not in seen_d:
+                seen_d.add(iid)
+                uniq_detail_items.append(it)
+        detail_ids = [it['Id'] for it in uniq_detail_items[:20]]
         # Never re-resolve an item someone is playing right now: a detail GET
         # past the memo TTL replaces the memo and its mediaSourceIds, and the
         # player re-opens its stream URL on every seek -> 404 mid-playback.
@@ -460,9 +506,13 @@ def main():
         log('  detail prewarm: ok=%d fail=%d' % (det_ok, det_bad))
 
         # Similar+ prewarm: the Similar tab is a 1.5-4.3s TMDB compute that the
-        # shim caches per item for 24h. Prime the titles this user opens next.
+        # shim caches per item for 24h. Prime the titles this user opens next
+        # (deduplicated by SeriesId so multiple episodes of one show don't waste slots).
         sim_ok = sim_bad = 0
-        for iid in detail_ids[:10]:
+        sim_seeds = _dedupe_similar_seeds(
+            [it for it in uniq_detail_items if it['Id'] not in playing], limit=10
+        )
+        for iid in sim_seeds:
             if _u_over():
                 break
             try:
@@ -528,5 +578,35 @@ def main():
         sys.exit(1)
 
 
+def _selftest():
+    pins = {'komal': {'name': 'Komal', 'pin': '123456'}, 'alex_j': {'name': 'Alex', 'pin': '654321'}}
+    assert _match_persona_slug(pins, 'komal') == 'komal'
+    assert _match_persona_slug(pins, 'KOMAL') == 'komal'
+    assert _match_persona_slug(pins, 'alex_j') == 'alex_j'
+    assert _match_persona_slug(pins, 'missing') is None
+
+    # Rotation happens BEFORE MAX_USERS cap so members past index MAX_USERS still get turns
+    all_t = [('owner', 't0', 'owner')] + [('u%d' % i, 't%d' % i, 'U%d' % i) for i in range(1, 9)]
+    seen_ids = set()
+    for hr in range(8):
+        picked = _rotate_and_cap_targets(all_t, hr, max_users=4)
+        assert picked[0][0] == 'owner' and len(picked) == 4, picked
+        seen_ids.update(x[0] for x in picked[1:])
+    assert seen_ids == {'u%d' % i for i in range(1, 9)}, seen_ids
+
+    # Similar+ seed deduplication collapses multiple episodes of the same series
+    seeds = _dedupe_similar_seeds([
+        {'Id': 'ep1', 'SeriesId': 's1'},
+        {'Id': 'ep2', 'SeriesId': 's1'},
+        {'Id': 'm1'},
+        {'Id': 'ep3', 'SeriesId': 's2'},
+    ], limit=10)
+    assert seeds == ['ep1', 'm1', 'ep3'], seeds
+    print('selftest OK')
+
+
 if __name__ == '__main__':
-    main()
+    if '--selftest' in sys.argv:
+        _selftest()
+    else:
+        main()

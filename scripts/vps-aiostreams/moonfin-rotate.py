@@ -291,7 +291,8 @@ def view_ids(name2id, vname, token, limit=FETCH_N, max_premiere=None):
 def most_played(token, wstate=None):
     """Household top titles by summed PlayCount across users (owner + personas)."""
     counts = {}
-    tokens = [token]
+    # Each entry: (tok, slug_or_None, uname_or_None, pin_or_None)
+    token_entries = [(token, None, None, None)]
     ptoks = wstate.get("persona_tokens") if isinstance(wstate, dict) and isinstance(wstate.get("persona_tokens"), dict) else {}
     pins = _read_json(PINS, {})
     if isinstance(pins, dict):
@@ -300,29 +301,49 @@ def most_played(token, wstate=None):
                 ph = _pin_hash(e["pin"])
                 cached = ptoks.get(slug)
                 ptok = cached.get("token") if isinstance(cached, dict) and cached.get("pin_hash") == ph else None
+                uname = e.get("name") or slug
                 if not ptok:
                     try:
                         time.sleep(0.3)
                         ptok = _login_retry(MOUNT + "/Users/AuthenticateByName",
-                                            {"Username": e.get("name") or slug, "Pw": e["pin"]})["AccessToken"]
+                                            {"Username": uname, "Pw": e["pin"]})["AccessToken"]
                     except Exception as exc:
                         log("mostplayed: persona login failed (%s): %s" % (slug, type(exc).__name__))
                         continue
-                tokens.append(ptok)
-    for tok in tokens:
+                token_entries.append((ptok, slug, uname, e["pin"]))
+    mp_path = ("/Items?Filters=IsPlayed&Recursive=true"
+               "&IncludeItemTypes=Movie,Series&SortBy=DatePlayed"
+               "&SortOrder=Descending&Limit=500")
+    for tok, slug, uname, pin in token_entries:
         try:
-            d = fetch("/Items?Filters=IsPlayed&Recursive=true"
-                      "&IncludeItemTypes=Movie,Series&SortBy=DatePlayed"
-                      "&SortOrder=Descending&Limit=500", token=tok)
-            for it in d.get("Items") or []:
-                if not isinstance(it, dict):
+            d = fetch(mp_path, token=tok)
+        except urllib.error.HTTPError as exc:
+            if exc.code in (401, 403) and slug and pin:
+                try:
+                    time.sleep(0.3)
+                    fresh = _login_retry(MOUNT + "/Users/AuthenticateByName",
+                                         {"Username": uname, "Pw": pin})["AccessToken"]
+                    d = fetch(mp_path, token=fresh)
+                except Exception as exc2:
+                    log("mostplayed: re-login fetch failed (%s): %s" % (slug, exc2))
                     continue
-                pc = (it.get("UserData") or {}).get("PlayCount") or 0
-                iid = it.get("Id")
-                if pc and iid:
-                    counts[iid] = counts.get(iid, 0) + pc
+            else:
+                log("mostplayed: fetch failed: %s" % exc)
+                continue
         except Exception as exc:
             log("mostplayed: fetch failed: %s" % exc)
+            continue
+        for it in d.get("Items") or []:
+            if not isinstance(it, dict):
+                continue
+            raw_pc = (it.get("UserData") or {}).get("PlayCount") or 0
+            try:
+                pc = int(raw_pc)
+            except (TypeError, ValueError):
+                pc = 0
+            iid = it.get("Id")
+            if pc > 0 and iid:
+                counts[iid] = counts.get(iid, 0) + pc
     return [i for i, _ in sorted(counts.items(),
                                  key=lambda kv: (-kv[1], kv[0]))]
 

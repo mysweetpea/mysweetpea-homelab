@@ -55,6 +55,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import aios_enrich
 
 UPSTREAM = ("127.0.0.1", 3000)
+_MAX_UPSTREAM_BYTES = 16 * 1024 * 1024
 BROWSER = re.compile(r"Mozilla/5\.0")
 NATIVE = re.compile(r"(Moonfin|Stremio|Dart|okhttp|Dalvik|Lavf)")
 ROKU = re.compile(r"Roku", re.I)
@@ -1602,7 +1603,6 @@ def _mi_streams_payload(ms, tracks, rec_bitrate):
 def _mi_lookup(ms):
     if _MI_DISABLE or not isinstance(ms, dict):
         return None
-    msid = _ms_msid(ms)
     meta = ms.get("aiostreams") if isinstance(ms.get("aiostreams"), dict) else {}
     # If AIOStreams already applied full probe tracks with all audio languages present, keep them.
     if meta.get("mediaInfoQuality") == "probe":
@@ -1629,7 +1629,7 @@ def _mi_lookup(ms):
         ms_size = 0
     # Prefer local origin, then closest size to this upload.
     cands.sort(key=lambda r: (0 if r[0] == "local" else 1, abs(r[1] - ms_size) if (r[1] and ms_size) else 0))
-    for origin, size, rk, info_bytes in cands[:4]:
+    for _origin, _size, rk, info_bytes in cands[:4]:
         parsed = _mi_tracks_for(rk, info_bytes)
         if not parsed:
             continue
@@ -1692,7 +1692,6 @@ _FOREIGN_LANG_FN = re.compile(
 def _inspect_source(ms):
     """Extract all ranking/playability fields in ONE pass over MediaStreams."""
     streams = ms.get("MediaStreams") or []
-    dflt_idx = ms.get("DefaultAudioStreamIndex")
     video = None
     first_audio = None
     any_audio_lang = False
@@ -2322,7 +2321,7 @@ def _fix_media_sources(j, ua, auth="", item_hint=None, caps=None):
         scored = [
             (-_src_rank_info(info, None, orig, prefer_eng, None, trusted=trusted,
                               bitrate_cap=br_cap), _tie_key(info, s), i, s)
-            for i, (s, info) in enumerate(zip(ms, infos))
+            for i, (s, info) in enumerate(zip(ms, infos, strict=True))
         ]
         keep = [t[3] for t in sorted(scored)] + ph
         changed = hydrated or keep != raw_ms
@@ -2334,7 +2333,7 @@ def _fix_media_sources(j, ua, auth="", item_hint=None, caps=None):
 
     def _collect(video_only=False, subs_cap=True):
         out = []
-        for i, (s, info) in enumerate(zip(ms, infos)):
+        for i, (s, info) in enumerate(zip(ms, infos, strict=True)):
             r = _src_rank_info(
                 info, cls, orig, prefer_eng, caps,
                 video_only=video_only, subs_cap=subs_cap, trusted=trusted,
@@ -2364,7 +2363,7 @@ def _fix_media_sources(j, ua, auth="", item_hint=None, caps=None):
     # Japanese source in `good` silently deletes every unprobed Dual/DUBBED candidate before probing.
     keep_ids_pre = {id(x) for x in ordered_keep}
     tail_unknown = []
-    for idx_u, (s_u, info_u) in enumerate(zip(ms, infos)):
+    for idx_u, (s_u, info_u) in enumerate(zip(ms, infos, strict=True)):
         if id(s_u) in keep_ids_pre:
             continue
         if info_u.get("is_placeholder") or info_u.get("acodec") or info_u.get("en_audio"):
@@ -2375,8 +2374,8 @@ def _fix_media_sources(j, ua, auth="", item_hint=None, caps=None):
             continue
         r_vu = _src_rank_info(info_u, cls, orig, prefer_eng, caps, video_only=True, subs_cap=True,
                               trusted=trusted, bitrate_cap=br_cap) or 0
-        tail_unknown.append((r_vu, idx_u, s_u))
-    tail_unknown.sort(key=lambda t: (-t[0], _tie_key(_inspect_source(t[2]), t[2]), t[1]))
+        tail_unknown.append((r_vu, idx_u, s_u, info_u))
+    tail_unknown.sort(key=lambda t: (-t[0], _tie_key(t[3], t[2]), t[1]))
     ordered_keep = ordered_keep + [t[2] for t in tail_unknown]
     if cls == "tizen":
         # Keep >30 text-track sources at the BOTTOM of the list rather than deleting them here so
@@ -2384,14 +2383,14 @@ def _fix_media_sources(j, ua, auth="", item_hint=None, caps=None):
         # enforced once, after _filt_obj, right before unpinned PlaybackInfo trimming.
         placed_ids = {id(x) for x in ordered_keep}
         over_tail = []
-        for idx_o, (s_o, info_o) in enumerate(zip(ms, infos)):
+        for idx_o, (s_o, info_o) in enumerate(zip(ms, infos, strict=True)):
             if id(s_o) in placed_ids or info_o.get("is_placeholder") or info_o.get("nsub", 0) <= TIZEN_MAX_TEXT_TRACKS:
                 continue
             ro = _src_rank_info(info_o, cls, orig, prefer_eng, caps, video_only=False, subs_cap=False,
                                 trusted=trusted, bitrate_cap=br_cap)
             if ro is not None:
-                over_tail.append((ro, idx_o, s_o))
-        over_tail.sort(key=lambda t: (-t[0], _tie_key(_inspect_source(t[2]), t[2]), t[1]))
+                over_tail.append((ro, idx_o, s_o, info_o))
+        over_tail.sort(key=lambda t: (-t[0], _tie_key(t[3], t[2]), t[1]))
         ordered_keep = ordered_keep + [t[2] for t in over_tail]
     seen_rel = set()
     dedup_keep = []
@@ -3262,9 +3261,13 @@ def _search_streams(kind, sid):
             conn.request("GET", "/api/v1/search?" + q,
                          headers={"Authorization": auth, "Accept": "application/json"})
             resp = conn.getresponse()
-            raw = resp.read()
-        except Exception:
-            raise _SearchTransient()
+            raw = resp.read(_MAX_UPSTREAM_BYTES + 1)
+            if len(raw) > _MAX_UPSTREAM_BYTES:
+                raise _SearchTransient()
+        except _SearchTransient:
+            raise
+        except Exception as exc:
+            raise _SearchTransient() from exc
         finally:
             conn.close()
         if resp.status != 200:
@@ -3495,7 +3498,7 @@ def _search_pick(item, caps, cls, max_br=0):
 
     def _rank_all(subs_cap=True):
         out = []
-        for i, (m, info) in enumerate(zip(cands, infos)):
+        for i, (m, info) in enumerate(zip(cands, infos, strict=True)):
             r = _src_rank_info(
                 info, cls, orig, prefer_eng, caps,
                 video_only=False, subs_cap=subs_cap, trusted=trusted,
@@ -4120,7 +4123,7 @@ def _stream_msid_fix(path, ua, auth):
         kl = k.lower()
         if kl == "mediasourceid" and not old:
             old = v.strip().lower()
-        elif kl == "api_key" and not api_key:
+        elif kl in ("api_key", "apikey") and not api_key:
             api_key = v
     if not old:
         return None
@@ -4174,7 +4177,9 @@ def _upstream_item_json(prefix, item_id, auth, ua, api_key=""):
         target = prefix + urllib.parse.quote(str(item_id), safe="") + "?" + urllib.parse.urlencode(qs)
         conn.request("GET", target, headers=hdrs)
         resp = conn.getresponse()
-        raw = resp.read()
+        raw = resp.read(_MAX_UPSTREAM_BYTES + 1)
+        if len(raw) > _MAX_UPSTREAM_BYTES:
+            return None
     except Exception:
         return None
     finally:
