@@ -177,6 +177,15 @@ spec:
 {labels('        ')}
     spec:
       automountServiceAccountToken: false
+      tolerations:
+        - key: node.kubernetes.io/not-ready
+          operator: Exists
+          effect: NoExecute
+          tolerationSeconds: 60
+        - key: node.kubernetes.io/unreachable
+          operator: Exists
+          effect: NoExecute
+          tolerationSeconds: 60
       securityContext:
         fsGroup: 1000
       containers:
@@ -202,7 +211,7 @@ spec:
               memory: 128Mi
             limits:
               cpu: 500m
-              memory: 512Mi
+              memory: 1Gi
           volumeMounts:
             - name: data
               mountPath: /home/user
@@ -345,9 +354,7 @@ def main():
         else:
             kubectl("exec", "-i", OWUI_DEPLOY, "--", "python", "-c", WRITE_PY,
                     stdin=json.dumps({"conns": merged, "key": state["conn_key"]}))
-            print("connections rewritten:", [c["id"] for c in merged])
-            print("restarting open-webui so it reloads the connection list")
-            kubectl("rollout", "restart", "deploy/open-webui")
+            print("connections rewritten (live without restart: OWUI 0.14 Config.get reads SQLite per request)")
     else:
         print("connections already current:", [c["id"] for c in merged])
 
@@ -377,8 +384,10 @@ if __name__ == "__main__":
         assert rendered.count(f'api-key: "{key}"') == 1
         for marker in ("storage: 5Gi", "Prune=false", "automountServiceAccountToken: false",
                        'OPEN_TERMINAL_EXECUTE_TIMEOUT', 'value: "300"', 'TOKEN_TTL',
-                       'value: "60m"', "cpu: 500m"):
+                       'value: "60m"', "cpu: 500m", "memory: 1Gi", "tolerationSeconds: 60"):
             assert marker in rendered, marker
+        import inspect
+        assert 'rollout", "restart"' not in inspect.getsource(main), "never restart open-webui for connection updates (0.14 reads DB live)"
         assert slug_for("u1") == slug_for("u1") and slug_for("u1") != slug_for("u2")
         base_c = [{"id": "term-abc12345", "url": "http://t:8000", "key": "k1", "config": {"access_grants": [{"principal_id": "u1"}]}}]
         assert conns_equal(base_c, [{"key": "k1", "config": {"access_grants": [{"principal_id": "u1"}]}, "url": "http://t:8000", "id": "term-abc12345"}])

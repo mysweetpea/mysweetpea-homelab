@@ -57,6 +57,10 @@ controllers:
                 key: WEBUI_SECRET_KEY
           # Branding: replaces "Open WebUI" in the page title, splash, and metadata
           WEBUI_NAME: "MySweetPea AI"
+          # Restrict CORS to our own web origin + Tauri desktop client origins (semicolon-separated, OWUI parser uses ';').
+          # Eliminates OWUI's wildcard CORS warning and blocks cross-origin reads from untrusted sibling sites.
+          CORS_ALLOW_CUSTOM_SCHEME: "tauri"
+          CORS_ALLOW_ORIGIN: "https://ai.mysweetpea.cc;http://tauri.localhost;https://tauri.localhost;tauri://localhost"
           # SSO-only: disable local account creation (Authentik is the only identity source)
           ENABLE_SIGNUP: "false"
           # ── LLM backend: LiteLLM gateway on the VPS (NetBird 100.82.13.16) ──
