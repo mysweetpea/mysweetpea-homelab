@@ -729,6 +729,66 @@ def _qc_session(name):
             return None
 
 
+def _set_profile_avatar_url(target_name, new_url):
+    """Set or restore this persona's native AIOStreams profile.avatar URL.
+
+    AIOStreams derives PrimaryImageTag = hash(profile.avatar) on /Users and
+    /Users/Public, and serves /Users/<uid>/Images/Primary from it. Writing only a
+    file on disk left PrimaryImageTag unchanged, so Moonfin never refetched and
+    kept showing the old identicon. Rotating the URL with ?v=<content-hash> rotates
+    PrimaryImageTag so every client drops its cache immediately. Under _config_lock
+    so persona provisioning cannot race this GET->modify->PUT.
+    -> (ok, error)
+    """
+    try:
+        with _config_lock:
+            user_data = _aios_user_data(_aios_config_request("GET"))
+            plist = _persona_list(user_data)
+            if not isinstance(plist, list):
+                return False, "profiles list missing"
+            low = str(target_name or "").strip().lower()
+            prof = next((p for p in plist if isinstance(p, dict)
+                         and str(p.get("name") or "").strip().lower() == low), None)
+            if prof is None:
+                prof = next((p for p in plist if isinstance(p, dict)
+                             and str(p.get("id") or "").strip().lower() == low), None)
+            if prof is None:
+                return False, "matching profile not found"
+            slug = _avatar_slug(target_name)[:64]
+            mdir = os.path.join(DATA_DIR, "avatars-meta")
+            mp = os.path.join(mdir, slug + ".url") if slug else ""
+            if new_url is None:
+                orig = None
+                if mp and os.path.isfile(mp):
+                    try:
+                        orig = open(mp, encoding="utf-8").read().strip() or None
+                        os.remove(mp)
+                    except OSError:
+                        orig = None
+                if orig:
+                    prof["avatar"] = orig
+                elif prof.get("id"):
+                    prof["avatar"] = ("https://aiostreams.mysweetpea.cc/avatars/"
+                                      + str(prof.get("id")) + ".png")
+                else:
+                    prof.pop("avatar", None)
+            else:
+                cur_av = str(prof.get("avatar") or "")
+                if mp and cur_av and "/member-avatars/" not in cur_av:
+                    try:
+                        os.makedirs(mdir, exist_ok=True)
+                        if not os.path.exists(mp):
+                            with open(mp, "w", encoding="utf-8") as fh:
+                                fh.write(cur_av)
+                    except OSError:
+                        pass
+                prof["avatar"] = new_url
+            _aios_config_request("PUT", {"config": user_data})
+        return True, None
+    except Exception as exc:
+        return False, str(exc)
+
+
 def _avatar_slug(name):
     return re.sub(r"[^a-z0-9_-]+", "_", (name or "").strip().lower()).strip("_")
 
@@ -2540,8 +2600,15 @@ class Handler(BaseHTTPRequestHandler):
                         os.remove(os.path.join(adir, slug + "." + old))
                     except OSError:
                         pass
+            public_url = ("https://aiostreams.mysweetpea.cc/member-avatars/%s.%s?v=%s"
+                          % (slug, ext, hashlib.sha256(raw).hexdigest()[:12]))
+            ok_cfg, err_cfg = _set_profile_avatar_url(resolved or name, public_url)
+            if not ok_cfg:
+                self._send(502, {"ok": False,
+                                 "error": "profile avatar URL update failed: %s" % err_cfg})
+                return
             self._send(200, {"ok": True, "name": resolved or name,
-                             "bytes": len(raw)})
+                             "bytes": len(raw), "profileAvatar": True})
             return
 
         # Dashboard removes a member's custom picture here so TVs fall back to
@@ -2571,7 +2638,14 @@ class Handler(BaseHTTPRequestHandler):
                         removed += 1
                     except OSError:
                         pass
-            self._send(200, {"ok": True, "removed": removed, "slug": slug})
+            if slug and _SAFE_AVATAR_SLUG_RE.match(slug) and (resolved or name):
+                ok_cfg, err_cfg = _set_profile_avatar_url(resolved or name, None)
+                if not ok_cfg:
+                    self._send(502, {"ok": False, "removed": removed,
+                                     "error": "profile avatar restore failed: %s" % err_cfg})
+                    return
+            self._send(200, {"ok": True, "removed": removed, "slug": slug,
+                             "profileAvatar": True})
             return
 
         if rel == "/Web/config.json":
