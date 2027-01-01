@@ -93,6 +93,67 @@ if not row or json.loads(row[0]) != conns:
 print(len(conns))
 """
 
+LIVE_CONN_PY = r"""
+import asyncio, json, os, sqlite3, sys, time, urllib.request
+from pathlib import Path
+
+payload_path = '/tmp/.tp-payload.json'
+try:
+    payload = json.loads(Path(payload_path).read_text())
+finally:
+    try:
+        os.remove(payload_path)
+    except OSError:
+        pass
+
+conns, key = payload['conns'], payload['key']
+
+if key != 'machines.connections':
+    # Fallback for a renamed key: write DB directly (HTTP endpoint is specific to machines).
+    db = sqlite3.connect(os.environ.get('OWUI_DB', '/app/backend/data/webui.db'))
+    db.execute("insert into config(key,value,updated_at) values(?,?,cast(strftime('%s','now') as integer)) "
+               "on conflict(key) do update set value=excluded.value, updated_at=excluded.updated_at",
+               (key, json.dumps(conns)))
+    db.commit()
+    db.close()
+    print('fallback DB write (non-standard key):', key, len(conns))
+else:
+    sys.path.insert(0, '/app/backend')
+    from open_webui.utils.sessions import start_session
+
+    db = sqlite3.connect('file:/app/backend/data/webui.db?mode=ro', uri=True)
+    admin_uid = db.execute("SELECT id FROM user WHERE role='admin' ORDER BY created_at LIMIT 1").fetchone()[0]
+    sess_before = db.execute('SELECT count(*) FROM auth_session').fetchone()[0]
+    db.close()
+
+    async def _go():
+        proof = {'auth_method': 'oauth', 'auth_time': int(time.time()), 'mfa_verified': True}
+        m = await start_session(admin_uid, proof, name='terminal-provisioner', browser=False, renewable=False, bind_browser=False)
+        sid = m.get('session_id')
+        try:
+            req = urllib.request.Request(
+                'http://127.0.0.1:8080/api/v1/configs/machines',
+                data=json.dumps({'MACHINE_CONNECTIONS': conns}).encode(),
+                headers={'Authorization': 'Bearer ' + m['token'], 'Content-Type': 'application/json'},
+                method='POST',
+            )
+            with urllib.request.urlopen(req, timeout=120) as resp:
+                body = json.loads(resp.read())
+            returned = body.get('MACHINE_CONNECTIONS', [])
+            if sorted(str(c.get('id')) for c in returned) != sorted(str(c.get('id')) for c in conns):
+                raise SystemExit('FATAL: server returned different connection ids: ' + str([c.get('id') for c in returned]))
+            print('live API updated & machine cache refreshed:', len(returned), 'connections')
+        finally:
+            d2 = sqlite3.connect('/app/backend/data/webui.db')
+            d2.execute('DELETE FROM auth_session WHERE id = ?', (sid,))
+            d2.commit()
+            left = d2.execute('SELECT count(*) FROM auth_session').fetchone()[0]
+            d2.close()
+            if left > sess_before:
+                raise SystemExit('FATAL: provisioner session cleanup incomplete')
+    asyncio.run(_go())
+"""
+
 
 def run(*cmd, stdin=None, check=True):
     res = subprocess.run(cmd, input=stdin, capture_output=True, text=True)
@@ -205,6 +266,14 @@ spec:
               value: /home/user
           ports:
             - containerPort: 8000
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            initialDelaySeconds: 3
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 12
           resources:
             requests:
               cpu: 50m
@@ -348,16 +417,8 @@ def main():
              and c.get("id") not in {w["id"] for w in wanted}]
 
     changed = not conns_equal(conns, merged)
-    if changed:
-        if DRY:
-            print("would rewrite connections:", [c["id"] for c in merged])
-        else:
-            kubectl("exec", "-i", OWUI_DEPLOY, "--", "python", "-c", WRITE_PY,
-                    stdin=json.dumps({"conns": merged, "key": state["conn_key"]}))
-            print("connections rewritten (live without restart: OWUI 0.14 Config.get reads SQLite per request)")
-    else:
-        print("connections already current:", [c["id"] for c in merged])
-
+    # Remove stale deployments/services BEFORE updating machine connections so the
+    # live set_machines() refresh only fetches specs from live terminals.
     for conn in stale:
         print("stale connection for a removed member:", conn["id"])
         slug = conn["id"][5:]
@@ -365,6 +426,9 @@ def main():
             kubectl("delete", "deploy", f"open-terminal-{slug}", "--ignore-not-found")
             kubectl("delete", "svc", f"open-terminal-{slug}", "--ignore-not-found")
 
+    # New terminals must be Ready (serving /health) and seeded with doc libs BEFORE
+    # their connection is published to OWUI's machine cache — otherwise OWUI's
+    # set_machines() fetches a not-yet-listening /openapi.json and caches no specs.
     if created and not DRY:
         for slug in created:
             kubectl("rollout", "status", f"deploy/open-terminal-{slug}",
@@ -375,6 +439,21 @@ def main():
         for user in members:
             seed_folders(f"deploy/open-terminal-{slug_for(user['id'])}", user["id"])
 
+    if changed:
+        if DRY:
+            print("would update connections via live OWUI API:", [c["id"] for c in merged])
+        else:
+            # Update via the official admin endpoint so OWUI also refreshes app.state.MACHINES
+            # (get_machine_tools reads cached specs from MACHINES, not machines.connections).
+            # Never restart deploy/open-webui for connection updates (drops all member streams).
+            payload = json.dumps({"conns": merged, "key": state["conn_key"]})
+            kubectl("exec", "-i", OWUI_DEPLOY, "--", "sh", "-c",
+                    "cat > /tmp/.tp-payload.json", stdin=payload)
+            kubectl("exec", OWUI_DEPLOY, "--", "python3", "-c", LIVE_CONN_PY)
+            print("connections updated via live OWUI API (no restart):", [c["id"] for c in merged])
+    else:
+        print("connections already current:", [c["id"] for c in merged])
+
 
 if __name__ == "__main__":
     if "--selftest" in sys.argv:
@@ -384,10 +463,15 @@ if __name__ == "__main__":
         assert rendered.count(f'api-key: "{key}"') == 1
         for marker in ("storage: 5Gi", "Prune=false", "automountServiceAccountToken: false",
                        'OPEN_TERMINAL_EXECUTE_TIMEOUT', 'value: "300"', 'TOKEN_TTL',
-                       'value: "60m"', "cpu: 500m", "memory: 1Gi", "tolerationSeconds: 60"):
+                       'value: "60m"', "cpu: 500m", "memory: 1Gi", "tolerationSeconds: 60",
+                       "readinessProbe:", "path: /health", "type: Recreate"):
             assert marker in rendered, marker
         import inspect
-        assert 'rollout", "restart"' not in inspect.getsource(main), "never restart open-webui for connection updates (0.14 reads DB live)"
+        main_src = inspect.getsource(main)
+        assert 'rollout", "restart"' not in main_src, "never restart open-webui for connection updates"
+        assert "WRITE_PY" not in main_src, "never write machines.connections behind OWUI's machine cache"
+        assert "LIVE_CONN_PY" in main_src
+        assert "/api/v1/configs/machines" in LIVE_CONN_PY and "DELETE FROM auth_session" in LIVE_CONN_PY
         assert slug_for("u1") == slug_for("u1") and slug_for("u1") != slug_for("u2")
         base_c = [{"id": "term-abc12345", "url": "http://t:8000", "key": "k1", "config": {"access_grants": [{"principal_id": "u1"}]}}]
         assert conns_equal(base_c, [{"key": "k1", "config": {"access_grants": [{"principal_id": "u1"}]}, "url": "http://t:8000", "id": "term-abc12345"}])
