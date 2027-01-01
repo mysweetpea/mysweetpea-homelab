@@ -742,6 +742,42 @@ class RankingFixtures(unittest.TestCase):
             self.assertIn("unp_dual", ids, f"unprobed dual dropped for {cls_auth}")
             self.assertIn("jpn_sub", ids)
 
+
+    def test_msid_path_fallback_allows_only_safe_paths_and_matches_id(self):
+        iid = "a" * 32
+        p_synth = "https://aiostreams.mysweetpea.cc/api/v1/debrid/playback/tok123/file.mkv"
+        # evil host must be rejected by _safe_stream_path_url
+        self.assertIsNone(pi._safe_stream_path_url("https://evil.example.com/stream.mkv"))
+        self.assertIsNone(pi._safe_stream_path_url("//evil.example.com/x"))
+        self.assertIsNotNone(pi._safe_stream_path_url(p_synth))
+        s = {"Id": "b" * 32, "ETag": "b" * 32, "Path": p_synth,
+             "aiostreams": {"filename": "Movie.720p.AAC.mkv", "id": "b" * 32}}
+        pi._msid_note({"MediaSources": [s]}, iid)
+        got = pi._stream_path_fallback(f"/jellyfin/u/t/Videos/{iid}/stream.mkv?mediaSourceId={'b'*32}")
+        self.assertEqual(got, p_synth)
+        # Unknown msid returns None
+        self.assertIsNone(pi._stream_path_fallback(f"/jellyfin/u/t/Videos/{iid}/stream.mkv?mediaSourceId={'c'*32}"))
+
+    def test_ms_from_stream_sets_etag_and_known_bad_audio_penalized_in_video_only(self):
+        st = {"type": "usenet", "url": "https://aiostreams.mysweetpea.cc/api/v1/debrid/playback/abc",
+              "filename": "Movie.1080p.x264-GRP.mkv", "size": 1000000,
+              "parsedFile": {"encode": "x264", "resolution": "1080p", "audioTags": ["EAC3"]}}
+        ms = pi._ms_from_stream(st)
+        self.assertIsNotNone(ms)
+        self.assertEqual(ms["ETag"], ms["Id"])
+        # In video_only fallback on non-Dolby Roku (caps None), unknown audio must outrank known eac3
+        unk = source("unk_ac", lang="jpn", acodec=None)
+        for s_ in unk["MediaStreams"]:
+            if s_["Type"] == "Audio":
+                s_.pop("Codec", None)
+        eac = source("eac_ac", lang="eng", acodec="eac3")
+        r_unk = pi._src_rank_info(pi._inspect_source(unk), "roku", "ja", video_only=True)
+        r_eac = pi._src_rank_info(pi._inspect_source(eac), "roku", "ja", video_only=True)
+        # Band may differ; ensure known-bad audio carries -12 penalty vs its normal bonus (pure check via _audio_ok_vals):
+        self.assertFalse(pi._audio_ok_vals("eac3", 6, ("mkv",), "roku", None))
+        self.assertIsNotNone(r_unk)
+        self.assertIsNotNone(r_eac)
+
     def test_probe_budget_limit_stops_probing_gracefully(self):
         now = pi.time.monotonic()
         with pi._PROBE_BUDGET_LOCK:

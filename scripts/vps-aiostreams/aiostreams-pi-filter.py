@@ -2217,7 +2217,12 @@ def _src_rank_info(info, cls, orig_lang=None, prefer_eng=False, caps=None,
         else:
             rank += 1
     else:
-        if acodec in ("eac3", "ac3"):
+        if acodec and not _audio_ok_vals(acodec, info.get("ach", 0), info.get("containers") or (), cls, caps):
+            # Known undecodable audio on this class (e.g. EAC3 on non-Dolby Roku, TrueHD on Tizen):
+            # in video_only fallback prefer untagged Codec=None audio (which probing may prove AAC)
+            # over audio we know will be silent on the device.
+            rank -= 12
+        elif acodec in ("eac3", "ac3"):
             rank += 4
         elif acodec in ("aac", "mp3", "opus", "vorbis"):
             rank += 3
@@ -3398,8 +3403,10 @@ def _ms_from_stream(s):
     ext = em.group(1).lower() if em else ""
     cont = _CONT_ALIAS.get(ext, ext) if ext in _RE_KNOWN_CONTS else "mkv"
 
+    _syn_id = hashlib.md5(str(s.get("url")).encode()).hexdigest()
     return {
-        "Id": hashlib.md5(str(s.get("url")).encode()).hexdigest(),
+        "Id": _syn_id,
+        "ETag": _syn_id,
         "Name": fn, "Path": s.get("url"), "Protocol": "Http",
         "Container": cont,
         "Bitrate": bitrate or None, "Size": size or None,
@@ -3865,6 +3872,10 @@ def _pinned_source_id(path, req_body):
 
 
 _MSID_SEEN = OrderedDict()      # msid_low -> (norm_item_id, filename, release hash, ts)
+_MSID_PATH = OrderedDict()       # (norm_item_id, msid_low) -> (safe_path_url, monotonic_ts)
+_MSID_PATH_MAX = 20000
+_MSID_PATH_TTL = 21600.0
+_MSID_PATH_LOCK = threading.Lock()
 _MSID_SEEN_MAX = 20000
 _MSID_SEEN_TTL = 21600.0
 _MSID_SEEN_LOCK = threading.Lock()
@@ -3918,6 +3929,20 @@ def _msid_note(j, item_hint=None):
             # Skip item-id alias so one key cannot collide across releases.
             if msid and (fn or rel) and (not norm_iid or msid != norm_iid):
                 rows.append(((norm_iid, msid), (norm_iid, fn, rel, now)))
+            # Record safe direct Path for EVERY id key this source answers to (ETag, Id, aiostreams.id)
+            # so /Videos?mediaSourceId= requests for synthetic or stale-memo ids can still 302 to a
+            # working AIOStreams stream URL instead of 404ing.
+            raw_p = s.get("Path")
+            sp_ok = _safe_stream_path_url(raw_p)
+            if sp_ok:
+                pkeys = {msid} if msid else set()
+                for cand_k in (s.get("Id"), s.get("ETag"), ex.get("id")):
+                    ck = str(cand_k or "").strip().lower()
+                    if ck and ck != norm_iid:
+                        pkeys.add(ck)
+                with _MSID_PATH_LOCK:
+                    for pk in pkeys:
+                        _lru_put(_MSID_PATH, (norm_iid, pk), (sp_ok, now), _MSID_PATH_MAX)
 
     if isinstance(j.get("MediaSources"), list):
         _take(j, item_hint or j.get("Id"))
@@ -3951,6 +3976,55 @@ def _msid_match(sources, fn, rel):
             if str(ex.get("filename") or "") == fn:
                 return sid
     return None
+
+
+def _safe_stream_path_url(u):
+    """Allowlist Path URLs we permit redirecting stream clients to: relative AIOStreams paths or
+    known AIOStreams loopback/public hosts only (never arbitrary external hosts)."""
+    if not isinstance(u, str) or not u or "\r" in u or "\n" in u:
+        return None
+    if u.startswith("/") and not u.startswith("//"):
+        return u
+    try:
+        sp = urllib.parse.urlsplit(u)
+    except ValueError:
+        return None
+    if sp.scheme not in ("http", "https") or sp.hostname not in ("aiostreams.mysweetpea.cc", "127.0.0.1", "localhost"):
+        return None
+    if sp.scheme == "http" and sp.hostname != "127.0.0.1" and sp.hostname != "localhost":
+        return None
+    # Prefer canonical public HTTPS form for 127.0.0.1/localhost so external clients can also follow
+    if sp.hostname in ("127.0.0.1", "localhost"):
+        return "https://aiostreams.mysweetpea.cc" + (sp.path or "/") + (("?" + sp.query) if sp.query else "")
+    return u
+
+
+def _stream_path_fallback(path):
+    """Last-resort 302 target for a stale/synthetic mediaSourceId: stored Path for that id.
+    Only used after _stream_msid_fix found no replacement msid in a fresh item pool."""
+    p0, _, q = (path or "").partition("?")
+    if not p0.startswith("/") or "\r" in p0 or "\n" in p0:
+        return None
+    m = re.search(r"(?i)/(?:Videos|Items)/(%s)/(?:stream(?:\.[a-z0-9]+)?|original)" % _REM_GUID, p0)
+    if not m:
+        return None
+    url_iid = _norm_gid(m.group(1))
+    old = ""
+    for k, v in urllib.parse.parse_qsl(q, keep_blank_values=True):
+        if k.lower() == "mediasourceid":
+            old = v.strip().lower()
+            break
+    if not old:
+        return None
+    now = time.monotonic()
+    with _MSID_PATH_LOCK:
+        hit = _MSID_PATH.get((url_iid, old))
+        if hit and now - hit[1] >= _MSID_PATH_TTL:
+            _MSID_PATH.pop((url_iid, old), None)
+            hit = None
+    if not hit:
+        return None
+    return _safe_stream_path_url(hit[0])
 
 
 def _stream_msid_fix(path, ua, auth):
@@ -4298,11 +4372,13 @@ class Handler(BaseHTTPRequestHandler):
                     self.wfile.write(chunk)
                 return
             data = b"" if self.command == "HEAD" else resp.read()
-            if (resp.status == 404 and self.command == "GET"
-                    and len(data) <= 65536 and b"no playable stream" in data.lower()):
-                # A memo re-resolve dropped the mediaSourceId this stream URL
-                # still names; point the client at the same release's new id.
-                loc = _stream_msid_fix(self.path, self.headers.get("User-Agent", ""), auth)
+            if resp.status == 404 and self.command == "GET" and len(data) <= 65536 and (
+                    b"no playable stream" in data.lower() or b"stream" in data.lower()
+                    or re.search(r"(?i)/(?:Videos|Items)/[0-9a-f]{32}/(?:stream|original)", p0)):
+                # A memo re-resolve dropped the mediaSourceId (or it is a search-derived id):
+                # 1) point at the same release's fresh msid, 2) else 302 to its stored direct Path.
+                loc = (_stream_msid_fix(self.path, self.headers.get("User-Agent", ""), auth)
+                       or _stream_path_fallback(self.path))
                 if loc:
                     sys.stderr.write("pi-filter: stream msid re-pointed (%s)\n" % loc.split("&mspmsid=")[0][-64:])
                     sent_headers = True
