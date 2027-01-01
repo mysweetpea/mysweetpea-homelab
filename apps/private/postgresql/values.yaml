@@ -37,3 +37,8 @@ primary:
     kubernetes.io/hostname: k3s-master
 volumePermissions:
   enabled: true
+image:
+  repository: bitnami/postgresql
+  tag: ''
+  digest: sha256:ba3a722cc92ac9117df59b3253734667e805fab90b01f4df50368f7964d44567
+  pullPolicy: IfNotPresent
