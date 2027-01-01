@@ -504,6 +504,47 @@ class RankingFixtures(unittest.TestCase):
             pi._PROBE_TRIED.clear()
             pi._PROBE_COOL.clear()
 
+
+    def test_unprobed_dual_probe_runs_on_roku_despite_unknown_audio_codec(self):
+        # Codec=None audio on Roku makes _src_rank return None (RESTRICTED_VIDEO) —
+        # _verify_unpinned_pick must STILL probe a Dual hint and promote it once AAC+eng is found.
+        ud = source("unk_dual", lang=None, meta={"languages": ["Dual Audio"]})
+        ud["Container"] = "mkv"
+        ud["ETag"] = "e" * 32
+        for st in ud["MediaStreams"]:
+            if st["Type"] == "Audio":
+                st.pop("Codec", None)
+        probed = copy.deepcopy(ud)
+        for st in probed["MediaStreams"]:
+            if st["Type"] == "Audio":
+                st["Codec"] = "aac"
+                st["Language"] = "eng"
+                st["Channels"] = 2
+        probed["DefaultAudioStreamIndex"] = 1
+        orig_up = pi._upstream_probe_pi
+        calls = []
+        def fake_up(path, msid, *a, **k):
+            calls.append(msid)
+            return probed, 1.0
+        try:
+            pi._PROBED_TRACKS.clear()
+            pi._PROBE_TRIED.clear()
+            pi._PROBE_COOL.clear()
+            with pi._PROBE_BUDGET_LOCK:
+                pi._PROBE_CALLS.clear()
+            pi._upstream_probe_pi = fake_up
+            pi._orig_lang = lambda j, hint=None: "en"
+            j = {"MediaSources": [copy.deepcopy(ud)]}
+            changed = pi._verify_unpinned_pick(j, "/Items/" + "6" * 32 + "/PlaybackInfo",
+                                              ROKU_UA, 'MediaBrowser Token="rt", Client="Moonfin for Roku"', b'{"EnableDirectPlay":true}', None)
+            self.assertTrue(calls, "expected loopback probe to run on Roku unprobed Dual hint")
+            self.assertEqual(j["MediaSources"][0]["Id"], "unk_dual")
+        finally:
+            pi._upstream_probe_pi = orig_up
+            pi._PROBED_TRACKS.clear()
+            pi._PROBE_TRIED.clear()
+            pi._PROBE_COOL.clear()
+
     def test_probe_budget_limit_stops_probing_gracefully(self):
         now = pi.time.monotonic()
         with pi._PROBE_BUDGET_LOCK:

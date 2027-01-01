@@ -2577,8 +2577,14 @@ def _verify_unpinned_pick(j, path, ua, auth, req_body, caps):
         _pc = _cache_get(_PROBED_TRACKS, msid, _PROBED_TRACKS_LOCK)
         if _pc and any(isinstance(s, dict) and s.get("Language") for s in (_pc.get("streams") or []) if s.get("Type") == "Audio"):
             continue
-        r = _rank(m, subs_cap=True)
-        if r is None:
+        # Probe candidates whose audio is UNKNOWN too — _src_rank returns None for Codec=None
+        # on Roku/browser/phone (RESTRICTED_VIDEO), yet loopback probing is how we learn codecs.
+        # Never probe known-undecodable audio or video we cannot decode.
+        if not _video_ok(info, cls, caps):
+            continue
+        if info["acodec"] and not _audio_playable_for_rank(info, cls, caps):
+            continue
+        if cls == "tizen" and info["nsub"] > TIZEN_MAX_TEXT_TRACKS:
             continue
         is_hint = (info.get("en_audio_hint") or 0) > 0
         clean_unknown = (not info.get("aud_known_lang") and info.get("dflt_lang") not in foreign_auds
