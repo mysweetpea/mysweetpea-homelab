@@ -733,11 +733,12 @@ def _set_profile_avatar_url(target_name, new_url):
     """Set or restore this persona's native AIOStreams profile.avatar URL.
 
     AIOStreams derives PrimaryImageTag = hash(profile.avatar) on /Users and
-    /Users/Public, and serves /Users/<uid>/Images/Primary from it. Writing only a
-    file on disk left PrimaryImageTag unchanged, so Moonfin never refetched and
-    kept showing the old identicon. Rotating the URL with ?v=<content-hash> rotates
-    PrimaryImageTag so every client drops its cache immediately. Under _config_lock
-    so persona provisioning cannot race this GET->modify->PUT.
+    /Users/Public, and serves /Users/<uid>/Images/Primary from it. Rotating the URL
+    with ?v=<content-hash> rotates PrimaryImageTag so every client refetches.
+
+    Default (new_url=None) always lands on this persona's unique generated
+    AIOStreams identicon (make_avatar_png -> /avatars/<id>.png), never a broken
+    URL — even if no backup existed or the PNG file was removed. Under _config_lock.
     -> (ok, error)
     """
     try:
@@ -754,34 +755,54 @@ def _set_profile_avatar_url(target_name, new_url):
                              and str(p.get("id") or "").strip().lower() == low), None)
             if prof is None:
                 return False, "matching profile not found"
-            slug = _avatar_slug(target_name)[:64]
+            id_slug = _avatar_slug(str(prof.get("id") or ""))[:64]
+            name_slug = _avatar_slug(target_name)[:64]
             mdir = os.path.join(DATA_DIR, "avatars-meta")
-            mp = os.path.join(mdir, slug + ".url") if slug else ""
+            meta_paths = []
+            for s in (id_slug, name_slug):
+                if s:
+                    p = os.path.join(mdir, s + ".url")
+                    if p not in meta_paths:
+                        meta_paths.append(p)
             if new_url is None:
                 orig = None
-                if mp and os.path.isfile(mp):
+                for mp in meta_paths:
+                    if orig is None and os.path.isfile(mp):
+                        try:
+                            orig = open(mp, encoding="utf-8").read().strip() or None
+                        except OSError:
+                            orig = None
+                for mp in meta_paths:
                     try:
-                        orig = open(mp, encoding="utf-8").read().strip() or None
                         os.remove(mp)
                     except OSError:
-                        orig = None
+                        pass
+                prof_name = str(prof.get("name") or target_name or prof.get("id") or "")
+                av_dir = str(CFG.get("avatar_dir") or "/var/www/aiostreams/avatars")
+                restored = None
                 if orig:
-                    prof["avatar"] = orig
-                elif prof.get("id"):
-                    prof["avatar"] = ("https://aiostreams.mysweetpea.cc/avatars/"
-                                      + str(prof.get("id")) + ".png")
-                else:
-                    prof.pop("avatar", None)
+                    m_loc = re.search(r"/avatars/([A-Za-z0-9_-]{1,64})\.png$", orig)
+                    if m_loc and not os.path.isfile(os.path.join(av_dir, m_loc.group(1) + ".png")):
+                        restored = make_avatar_png(m_loc.group(1), prof_name)
+                    else:
+                        restored = orig
+                if not restored:
+                    pid_for_av = str(prof.get("id") or target_name)
+                    restored = make_avatar_png(pid_for_av, prof_name)
+                if not restored:
+                    return False, "default avatar generation failed"
+                prof["avatar"] = restored
             else:
                 cur_av = str(prof.get("avatar") or "")
-                if mp and cur_av and "/member-avatars/" not in cur_av:
-                    try:
-                        os.makedirs(mdir, exist_ok=True)
-                        if not os.path.exists(mp):
-                            with open(mp, "w", encoding="utf-8") as fh:
+                if cur_av and "/member-avatars/" not in cur_av:
+                    target_mp = next((p for p in meta_paths if p), None)
+                    if target_mp and not any(os.path.isfile(p) for p in meta_paths):
+                        try:
+                            os.makedirs(mdir, exist_ok=True)
+                            with open(target_mp, "w", encoding="utf-8") as fh:
                                 fh.write(cur_av)
-                    except OSError:
-                        pass
+                        except OSError:
+                            pass
                 prof["avatar"] = new_url
             _aios_config_request("PUT", {"config": user_data})
         return True, None
@@ -1747,13 +1768,28 @@ def make_avatar_png(slug: str, display: str) -> str | None:
         return None
 
 
-def remove_avatar(slug: str) -> None:
+def remove_avatar(slug: str, name: str = "") -> None:
     try:
         _d, path = _safe_avatar_path(slug)
         if path:
             os.remove(path)
     except OSError:
         pass
+    # Also clear custom dashboard avatar + saved default-URL pointer so a future
+    # persona reusing this name never inherits a deleted member's face.
+    adir = os.path.join(DATA_DIR, "avatars")
+    mdir = os.path.join(DATA_DIR, "avatars-meta")
+    for s in {_avatar_slug(slug), _avatar_slug(name)}:
+        if s and _SAFE_AVATAR_SLUG_RE.match(s):
+            for ext in ("png", "jpg", "webp"):
+                try:
+                    os.remove(os.path.join(adir, s + "." + ext))
+                except OSError:
+                    pass
+            try:
+                os.remove(os.path.join(mdir, s + ".url"))
+            except OSError:
+                pass
 
 
 # --------------------------------------------------------------------------
@@ -2065,7 +2101,7 @@ def _aios_persona_op(pid: str, name: str, remove: bool, _valid_pin: str = None, 
                 personas.append(entry)
         _aios_config_request("PUT", {"config": user_data})
         if remove:
-            remove_avatar(pid)
+            remove_avatar(pid, str(existing.get("name") or "") if isinstance(existing, dict) else "")
         out = {"success": True, "persona": pid, "pin": pin,
                "name": (existing.get("name") if existing is not None else entry.get("name")) or pid}
         if renamed is not None:

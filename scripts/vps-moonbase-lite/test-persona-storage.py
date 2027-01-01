@@ -30,6 +30,7 @@ def load_module():
 
 
 m = load_module()
+_REAL_MAKE_AVATAR_PNG = m.make_avatar_png
 
 # --- _persona_list picks the key the running version owns -------------------
 v239 = {"profiles": [{"id": "a", "name": "A"}]}
@@ -119,6 +120,17 @@ m.persona_directory = lambda force=False: {"primary": "primary-uid", "map": {"ui
 m._persona_dir["map"] = {"uid-k": "Komal"}
 m._persona_dir["ts"] = 1e18
 
+orig_real_av_dir = m.CFG.get("avatar_dir")
+orig_real_av_base = m.CFG.get("avatar_base")
+old_av_dir = m.CFG.get("avatar_dir")
+old_av_base = m.CFG.get("avatar_base")
+test_def_dir = os.path.join(m.DATA_DIR, "test-default-av")
+os.makedirs(test_def_dir, exist_ok=True)
+for s in ("komal", "sweetpea"):
+    open(os.path.join(test_def_dir, s + ".png"), "wb").write(b"default-" + s.encode())
+m.CFG["avatar_dir"] = test_def_dir
+m.CFG["avatar_base"] = "https://aiostreams.mysweetpea.cc/avatars"
+
 fake_ud = {
     "profiles": [
         {"id": "", "hidden": False, "avatar": "https://aiostreams.mysweetpea.cc/avatar.png"},
@@ -147,14 +159,14 @@ try:
     pl = fake_ud["profiles"]
     assert pl[1]["avatar"].endswith("faraz.jpg?v=abc123")
     assert pl[0]["avatar"] == "https://aiostreams.mysweetpea.cc/avatar.png" and pl[2]["avatar"].endswith("/komal.png")
-    orig_saved = open(os.path.join(m.DATA_DIR, "avatars-meta", "faraz.url")).read()
+    orig_saved = open(os.path.join(m.DATA_DIR, "avatars-meta", "sweetpea.url")).read()
     assert orig_saved == "https://aiostreams.mysweetpea.cc/avatars/sweetpea.png", orig_saved
 
     ok2, err2 = m._set_profile_avatar_url("faraz", "https://aiostreams.mysweetpea.cc/member-avatars/faraz.jpg?v=def456")
-    assert ok2 and open(os.path.join(m.DATA_DIR, "avatars-meta", "faraz.url")).read() == orig_saved
+    assert ok2 and open(os.path.join(m.DATA_DIR, "avatars-meta", "sweetpea.url")).read() == orig_saved
     ok3, err3 = m._set_profile_avatar_url("faraz", None)
     assert ok3 and fake_ud["profiles"][1]["avatar"] == orig_saved
-    assert not os.path.exists(os.path.join(m.DATA_DIR, "avatars-meta", "faraz.url"))
+    assert not os.path.exists(os.path.join(m.DATA_DIR, "avatars-meta", "sweetpea.url"))
 
     before_puts = len(captured_puts)
     ok4, _ = m._set_profile_avatar_url("nobody-exists-999", "https://example.com/x.jpg")
@@ -197,5 +209,55 @@ try:
 finally:
     m._aios_config_request = orig_cfg_req
 
+
+
+# --- default identicon guarantee: unique per persona, restored even without meta / missing PNG ---
+orig_make_av = m.make_avatar_png
+m.make_avatar_png = _REAL_MAKE_AVATAR_PNG
+m._aios_config_request = fake_cfg_req
+try:
+    fake_ud["profiles"].append({"id": "brandnew", "name": "BrandNew", "avatar": None})
+    ok_a, err_a = m._set_profile_avatar_url("BrandNew", None)
+    assert ok_a and err_a is None, (ok_a, err_a)
+    pa = next(p for p in fake_ud["profiles"] if p.get("id") == "brandnew")["avatar"]
+    assert pa == "https://aiostreams.mysweetpea.cc/avatars/brandnew.png", pa
+    # make_avatar_png wrote a real PNG in our temp avatar_dir
+    assert os.path.isfile(os.path.join(test_def_dir, "brandnew.png")), "default PNG file not generated"
+
+    # Each persona's default URL is unique
+    ok_b, _ = m._set_profile_avatar_url("Komal", None)
+    pb = next(p for p in fake_ud["profiles"] if p.get("id") == "komal")["avatar"]
+    assert pb != pa and pb == "https://aiostreams.mysweetpea.cc/avatars/komal.png"
+
+    # Custom upload -> remove custom with meta missing AND default PNG missing -> regenerates default
+    m._set_profile_avatar_url("BrandNew", "https://aiostreams.mysweetpea.cc/member-avatars/brandnew.jpg?v=1")
+    os.remove(os.path.join(test_def_dir, "brandnew.png"))
+    mp_b = os.path.join(m.DATA_DIR, "avatars-meta", "brandnew.url")
+    if os.path.exists(mp_b):
+        os.remove(mp_b)
+    ok_c, err_c = m._set_profile_avatar_url("BrandNew", None)
+    assert ok_c, err_c
+    assert os.path.isfile(os.path.join(test_def_dir, "brandnew.png")), "missing default PNG not regenerated"
+    assert next(p for p in fake_ud["profiles"] if p.get("id") == "brandnew")["avatar"] == pa
+
+    # Rename-safe meta lookup: save meta under id (brandnew), rename persona display name, restore by new name
+    m._set_profile_avatar_url("BrandNew", "https://aiostreams.mysweetpea.cc/member-avatars/brandnew2.jpg?v=2")
+    next(p for p in fake_ud["profiles"] if p.get("id") == "brandnew")["name"] = "BrandNewRenamed"
+    ok_r, err_r = m._set_profile_avatar_url("BrandNewRenamed", None)
+    assert ok_r and next(p for p in fake_ud["profiles"] if p.get("id") == "brandnew")["avatar"] == pa, (ok_r, err_r)
+
+    # remove_avatar cleans default PNG + custom files + meta
+    open(os.path.join(m.DATA_DIR, "avatars", "brandnew.jpg"), "wb").write(b"custom")
+    open(os.path.join(m.DATA_DIR, "avatars-meta", "brandnew.url"), "w").write("old")
+    m.remove_avatar("brandnew", "BrandNew")
+    assert not os.path.exists(os.path.join(test_def_dir, "brandnew.png"))
+    assert not os.path.exists(os.path.join(m.DATA_DIR, "avatars", "brandnew.jpg"))
+    assert not os.path.exists(os.path.join(m.DATA_DIR, "avatars-meta", "brandnew.url"))
+    print("ok  default identicon guarantee: unique per persona, regenerated if missing, rename-safe, cleaned on removal")
+finally:
+    m.CFG["avatar_dir"] = orig_real_av_dir
+    m.CFG["avatar_base"] = orig_real_av_base
+    m._aios_config_request = orig_cfg_req
+    m.make_avatar_png = orig_make_av
 
 print("PASS persona storage")
