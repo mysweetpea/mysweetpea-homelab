@@ -28,7 +28,7 @@ authentik:
 # `authentik.server.*` are SILENTLY IGNORED (verified against chart 2026.8.0;
 # live pods had no limits before Aug 25 2026).
 server:
-  replicas: 1
+  replicas: 2
   # ⚠️ Gunicorn worker recycling root-caused as login-latency class (Sep 2 audit):
   # default max_requests=1000 recycles workers; the first login after a recycle
   # pays a cold flow-executor (~10-38s measured). 2026.8 (Rust server) REJECTS
@@ -141,13 +141,15 @@ postgresql:
     # on the PVC); mirrored here so the chart re-applies it if the PVC is recreated.
     extendedConfiguration: |
       jit = off
+      shared_buffers = 512MB
+      effective_cache_size = 1536MB
     resources:
       requests:
-        memory: "256Mi"
-        cpu: "100m"
-      limits:
         memory: "512Mi"
-        cpu: "500m"
+        cpu: "250m"
+      limits:
+        memory: "2Gi"
+        cpu: "2000m"
 # NOTE: redis block is DEAD CONFIG — the 2026.8 chart has no redis subchart
 # (authentik now uses Postgres-backed cache + channel layers, verified in
 # Django settings: django_postgres_cache + django_channels_postgres).
@@ -167,6 +169,20 @@ additionalObjects:
     name: authentik-blueprints
     namespace: dmz
   data:
+    groups-mapping.yaml: |
+      version: 1
+      context: {}
+      entries:
+      - attrs:
+          expression: 'return {"groups": [g.name for g in request.user.groups.all()]}'
+          name: MySweetPea OpenID groups
+          scope_name: groups
+        conditions: []
+        identifiers:
+          pk: 5851ec52-f68f-4d64-a351-0c0c615ae786
+        model: authentik_providers_oauth2.scopemapping
+        permissions: []
+        state: present
     dashboard.yaml: |
       context: {}
       entries:

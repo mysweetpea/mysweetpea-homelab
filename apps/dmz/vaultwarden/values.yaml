@@ -70,6 +70,9 @@ probes:
 vaultwarden:
   domain: "https://vault.mysweetpea.cc"
   allowSignups: false
+  orgCreationUsers: none
+  extraEnv:
+    SSO_SIGNUPS_ALLOWED: "false"
   # Invitation links are still SSO-gated; this only lets an owner invite a
   # brand-new email instead of requiring that person to sign in first.
   allowInvitation: true
