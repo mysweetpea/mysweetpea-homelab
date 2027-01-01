@@ -1311,7 +1311,7 @@ class RankingFixtures(unittest.TestCase):
             r_no_ul = self.fix([c0, u0])
             self.assertEqual(r_no_ul, ["u1", "c1"])  # higher bitrate tie-break wins without cache pref
 
-            pi._ul_index = lambda: {"release.cached.1080p.x264-b": {"available"}}
+            pi._ul_index = lambda: {pi._ul_key(c_fn): {"available"}}
             c1 = source("c1", acodec="aac", lang="eng", width=1920, bitrate=4000000, meta={"filename": c_fn})
             u1 = source("u1", acodec="aac", lang="eng", width=1920, bitrate=4300000, meta={"filename": u_fn})
             cinfo, uinfo = pi._inspect_source(c1), pi._inspect_source(u1)
@@ -1319,7 +1319,7 @@ class RankingFixtures(unittest.TestCase):
             pi._MI_DISABLE = False
             pi._ul_index = lambda: {}
             r_base = pi._src_rank(c1, "tizen", "ja") or 0
-            pi._ul_index = lambda: {"release.cached.1080p.x264-b": {"available"}}
+            pi._ul_index = lambda: {pi._ul_key(c_fn): {"available"}}
             r_boost = pi._src_rank(c1, "tizen", "ja") or 0
             self.assertEqual((r_base // 50_000) * 50_000, (r_boost // 50_000) * 50_000)
             self.assertEqual(r_boost - r_base, 6)
@@ -1327,6 +1327,10 @@ class RankingFixtures(unittest.TestCase):
 
             r_ul = self.fix([c1, u1])
             self.assertEqual(r_ul, ["c1", "u1"])
+            # Explicit underscore filename vs space usenet_library name
+            pi._ul_index = lambda: {pi._ul_key("Exiled Group Hell Girl Ep01 Subbed"): {"available"}}
+            ex_u = source("ex1", acodec="aac", lang="eng", meta={"filename": "Exiled_Group_Hell_Girl_Ep01_Subbed.mkv"})
+            self.assertEqual(pi._ul_state(pi._inspect_source(ex_u)), "available")
         finally:
             pi._ul_index = orig_ul
             pi._MI_DISABLE = True
@@ -1334,7 +1338,7 @@ class RankingFixtures(unittest.TestCase):
     def test_ul_cached_non_english_never_beats_uncached_english_or_en_subs(self):
         orig_ul = pi._ul_index
         try:
-            ul = {"anime.show.s01e01.jpn.cached-group": {"available"}}
+            ul = {pi._ul_key("Anime.Show.S01E01.JPN.cached-GROUP"): {"available"}}
             pi._ul_index = lambda: ul
             cached_jpn = source("cached_jpn", lang="jpn", meta={"filename": "Anime.Show.S01E01.JPN.cached-GROUP"})
             en_audio = source("en_audio", lang="jpn", eng_audio=True, meta={"filename": "Anime.Show.S01E01.DUAL.uncached-GROUP"})
@@ -1359,10 +1363,10 @@ class RankingFixtures(unittest.TestCase):
         try:
             # mixed rows: available+failed stem is treated 'available'; failed+degraded is neutral; pure failed is 'failed'
             ul = {
-                "rel.failed.only": {"failed"},
-                "rel.mixed.avail": {"available", "failed"},
-                "rel.mixed.deg": {"failed", "degraded"},
-                "rel.good": {"degraded"},
+                pi._ul_key("Rel.Failed.Only"): {"failed"},
+                pi._ul_key("Rel.Mixed.Avail"): {"available", "failed"},
+                pi._ul_key("Rel.Mixed.Deg"): {"failed", "degraded"},
+                pi._ul_key("Rel.Good"): {"degraded"},
             }
             pi._ul_index = lambda: ul
             pi._MI_DISABLE = False
@@ -1390,7 +1394,7 @@ class RankingFixtures(unittest.TestCase):
             nf_b = source("nb", acodec="dts", lang="eng", width=640, channels=6, meta={"filename": "Failed.Neg.B"})
             rn0 = pi._src_rank_info(pi._inspect_source(nf_a), "phone", "ja", caps=None, video_only=True)
             rb0 = pi._src_rank_info(pi._inspect_source(nf_b), "phone", "ja", caps=None, video_only=True)
-            pi._ul_index = lambda: {"failed.neg.b": {"failed"}}
+            pi._ul_index = lambda: {pi._ul_key("Failed.Neg.B"): {"failed"}}
             rb1 = pi._src_rank_info(pi._inspect_source(nf_b), "phone", "ja", caps=None, video_only=True)
             self.assertIsNotNone(rn0)
             self.assertIsNotNone(rb0)
@@ -1426,7 +1430,7 @@ class RankingFixtures(unittest.TestCase):
 
     def test_ul_media_source_count_and_pin_untouched(self):
         orig_ul = pi._ul_index
-        pi._ul_index = lambda: {"rel.cached.mkv": {"available"}}
+        pi._ul_index = lambda: {pi._ul_key("Rel.Cached.mkv"): {"available"}}
         try:
             c = source("c1", acodec="aac", lang="eng", bitrate=2000000, meta={"filename": "Rel.Cached.mkv"})
             u = source("u1", acodec="aac", lang="eng", bitrate=9000000, meta={"filename": "Rel.Other"})

@@ -1465,6 +1465,11 @@ _UL_INDEX_TS = 0.0
 _UL_INDEX_LOCK = threading.Lock()
 
 
+def _ul_key(name):
+    """Separator-normalized release stem so underscores in filenames match spaces in usenet_library.name."""
+    return re.sub(r"[._\s]+", " ", _mi_stem(name)).strip()
+
+
 def _ul_index():
     """stem -> set(status) from AIOStreams usenet_library (local read-only SQLite, 60s cache, fail-open)."""
     global _UL_INDEX, _UL_INDEX_TS
@@ -1482,7 +1487,7 @@ def _ul_index():
         conn = sqlite3.connect("file:%s?mode=ro" % _MI_DB, uri=True, timeout=2)
         try:
             for nm, st in conn.execute("SELECT name, status FROM usenet_library"):
-                st_n = _mi_stem(nm)
+                st_n = _ul_key(nm)
                 if len(st_n) >= 8:
                     idx.setdefault(st_n, set()).add(str(st or ""))
         finally:
@@ -1976,7 +1981,7 @@ def _inspect_source(ms):
         "dual_only": dual_ok,
         "en_sub_tag": en_sub_tag,
         "msid": _ms_msid(ms),
-        "ul_stem": _mi_stem(fn_src),
+        "ul_stem": _ul_key(fn_src),
         "jpn_only_fn": (bool(re.search(r"(?:^|[._\s\[])jpn(?:$|[._\s\]])", fn_l)) and not dual_ok and "en" not in meta_codes),
     }
 
