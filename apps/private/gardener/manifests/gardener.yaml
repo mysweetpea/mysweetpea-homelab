@@ -384,6 +384,11 @@ data:
                   if st not in (200, 201):
                       raise RuntimeError("create library for %s: %s %s" % (email, st, str(r)[:160]))
                   changes.append("library %s" % email)
+                  # Enqueue an immediate scan so a new member never waits for the next scan cron
+                  if isinstance(r, dict) and r.get("id"):
+                      sst, _ = im("POST", "/api/libraries/%s/scan" % r["id"])
+                      if sst not in (200, 201, 204):
+                          changes.append("scan-deferred %s (%s)" % (email, sst))
               elif sorted(lib.get("importPaths") or []) != [want]:
                   # Exact ownership boundary: drop unexpected paths and repair missing ones.
                   st, r = im("PUT", "/api/libraries/" + lib["id"],
@@ -822,6 +827,27 @@ data:
           assert "Unknown" in dispatch("/family nope", 1)
           assert "Usage" in dispatch("/family new", 1)
           assert "Bad slug" in dispatch("/family new BAD name", 1)
+          # New library creation also enqueues an immediate scan
+          create_calls = []
+          def fake_im_create(method, path, body=None):
+              create_calls.append((method, path))
+              if path == "/api/admin/users":
+                  return 200, [{"id": "u1", "email": "member@example.invalid", "quotaSizeInBytes": 0}]
+              if path == "/api/libraries" and method == "GET":
+                  return 200, []
+              if path == "/api/libraries" and method == "POST":
+                  return 201, {"id": "lnew", "ownerId": "u1", "name": MEDIA_FOLDER}
+              return 200, {}
+          saved2 = (im, nc_members, nc_sh, occ)
+          globals()["im"] = fake_im_create
+          globals()["nc_members"] = lambda: {"abc": "member@example.invalid"}
+          globals()["nc_sh"] = lambda *a, **k: ""
+          globals()["occ"] = lambda *a, **k: ""
+          try:
+              _reconcile_locked()
+          finally:
+              globals()["im"], globals()["nc_members"], globals()["nc_sh"], globals()["occ"] = saved2
+          assert ("POST", "/api/libraries/lnew/scan") in create_calls, create_calls
           # Reconcile removes an unexpected cross-member path and creates the real dir.
           calls = []
           def fake_im(method, path, body=None):
