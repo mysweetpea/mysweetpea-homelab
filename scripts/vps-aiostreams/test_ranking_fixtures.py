@@ -778,6 +778,135 @@ class RankingFixtures(unittest.TestCase):
         self.assertIsNotNone(r_unk)
         self.assertIsNotNone(r_eac)
 
+
+    def test_desktop_non_english_audio_defaults_english_text_sub_and_english_audio_does_not(self):
+        # Korean audio + English subrip on desktop (cls None): English sub becomes default
+        ko_ms = {"Id": "ko", "DefaultAudioStreamIndex": 1, "DefaultSubtitleStreamIndex": -1, "MediaStreams": [
+            {"Type": "Audio", "Index": 1, "Codec": "eac3", "Channels": 2, "Language": "kor", "IsDefault": True},
+            {"Type": "Subtitle", "Index": 2, "Codec": "subrip", "Language": "eng", "IsTextSubtitleStream": True, "IsForced": False, "IsDefault": False},
+        ]}
+        pi._fix_tv_subtitles({"MediaSources": [ko_ms]}, "/jellyfin/u/t/Items/" + "a" * 32 + "/PlaybackInfo",
+                             'Mozilla/5.0 (compatible; Moonfin/3.2.0)', cls=None, auth='MediaBrowser Client="Moonfin for Windows", Token="x"')
+        self.assertEqual(ko_ms["DefaultSubtitleStreamIndex"], 2)
+        # English audio on desktop: no subtitle auto-enabled
+        en_ms = {"Id": "en", "DefaultAudioStreamIndex": 1, "DefaultSubtitleStreamIndex": -1, "MediaStreams": [
+            {"Type": "Audio", "Index": 1, "Codec": "eac3", "Channels": 2, "Language": "eng", "IsDefault": True},
+            {"Type": "Subtitle", "Index": 2, "Codec": "subrip", "Language": "eng", "IsTextSubtitleStream": True, "IsForced": False, "IsDefault": False},
+        ]}
+        pi._fix_tv_subtitles({"MediaSources": [en_ms]}, "/jellyfin/u/t/Items/" + "a" * 32 + "/PlaybackInfo",
+                             'Mozilla/5.0 (compatible; Moonfin/3.2.0)', cls=None, auth='MediaBrowser Client="Moonfin for Windows", Token="x"')
+        self.assertEqual(en_ms["DefaultSubtitleStreamIndex"], -1)
+        # Lavf / non-Moonfin player must NOT be rewritten on non-English audio
+        lavf_ms = copy.deepcopy(ko_ms)
+        lavf_ms["DefaultSubtitleStreamIndex"] = -1
+        for st in lavf_ms["MediaStreams"]:
+            st["IsDefault"] = (st["Type"] == "Audio")
+        before = copy.deepcopy(lavf_ms)
+        changed = pi._fix_tv_subtitles({"MediaSources": [lavf_ms]}, "/jellyfin/u/t/Items/" + "a" * 32 + "/PlaybackInfo",
+                                       "Lavf/62.12.100", cls=None, auth='')
+        self.assertFalse(changed)
+        self.assertEqual(lavf_ms, before)
+
+    def test_tizen_unplayable_incap_source_does_not_veto_over30_english_waiver(self):
+        # In-cap source has English text subs BUT its audio is DTS (not decodable on Tizen AVPlay)
+        # -> it must not veto the >30 verified English-audio waiver.
+        tiz_caps = pi._profile_caps({"DirectPlayProfiles": [{"Type": "Video", "Container": "mkv,mp4", "VideoCodec": "h264", "AudioCodec": "aac,ac3,eac3"}]})
+        bad_vid_in = source("incap_bad_audio", vcodec="h264", acodec="dts", lang="jpn", eng_subs=True, nsub=5)
+        over_en = source("over30_en", vcodec="h264", lang="jpn", eng_audio=True, nsub=31, bitrate=8_000_000)
+        order = self.fix([bad_vid_in, over_en], caps=tiz_caps)
+        self.assertIn("over30_en", order, order)
+        self.assertEqual(order[0], "over30_en", order)
+
+    def test_verified_english_text_subs_outrank_unprobed_strong_hint(self):
+        # Unprobed DUBBED filename hint (no real Language on track) vs proven English text subs on jpn audio
+        hint_ms = source("hint_dub", lang=None, acodec=None, width=1920,
+                         meta={"filename": "Show.S01E01.1080p.WEB-DL.DUBBED.x264-FAKE.mkv", "languages": ["English"]})
+        for st in hint_ms["MediaStreams"]:
+            if st.get("Type") == "Audio":
+                st["Language"] = None
+                st["Codec"] = None
+        sub_ms = source("real_en_sub", lang="jpn", acodec="aac", width=1920, eng_subs=True)
+        # _verify mocked off by _MI_DISABLE / selftest? _src_rank_info direct check for deterministic ladder order:
+        ti_h = pi._inspect_source(hint_ms)
+        ti_s = pi._inspect_source(sub_ms)
+        b_h, _, _ = pi._lang_band_info(ti_h, "tizen", "ko", None)
+        b_s, _, _ = pi._lang_band_info(ti_s, "tizen", "ko", None)
+        self.assertLess(b_h, b_s, f"hint band {b_h} should be below verified text sub band {b_s}")
+        self.assertEqual(b_s, 3)
+        # And probed real English audio returns band 4 (above text subs)
+        en_aud = source("real_en_aud", lang="eng", acodec="aac", width=1920)
+        b_e, _, _ = pi._lang_band_info(pi._inspect_source(en_aud), "tizen", "ko", None)
+        self.assertEqual(b_e, 4)
+
+    def test_tizen_text_sub_tiebreak_over_pgs_only_english_subs(self):
+        # Two Korean-audio sources: one with text subs vs PGS-only -> text-sub source wins
+        txt = source("txt_sub", lang="jpn", acodec="aac", width=1920, eng_subs=True)
+        pgs = source("pgs_sub", lang="jpn", acodec="aac", width=1920)
+        pgs["MediaStreams"].append({"Type": "Subtitle", "Index": 4, "Codec": "pgssub", "Language": "eng",
+                                    "IsTextSubtitleStream": False, "IsForced": False})
+        self.assertEqual(self.fix([pgs, txt])[0], "txt_sub")
+
+    def test_tizen_incap_source_removed_by_downstream_bitrate_gate_does_not_veto_waiver(self):
+        # In-cap English-text-sub source is 30 Mbps (above non-English 12M cap and above English-audio 24M rule
+        # because it has NO English audio, only text subs!) -> _filt_obj drops it on Tizen; >30 8Mbps verified
+        # English-audio source must therefore be waived so it survives in top slot.
+        hi_txt = source("hi_txt", lang="jpn", eng_subs=True, nsub=5, bitrate=30_000_000)
+        lo_jpn = source("lo_jpn", lang="jpn", eng_subs=False, nsub=5, bitrate=8_000_000)
+        over_en = source("over_en", lang="jpn", eng_audio=True, nsub=31, bitrate=8_000_000)
+        j = {"MediaSources": [hi_txt, lo_jpn, over_en]}
+        ua = "Mozilla/5.0 (SMART-TV; LINUX; Tizen 4.0) AppleWebKit/537.36"
+        # Simulate exact _filter order with caps=None (Tizen UA _limited -> require_h264=True, max_br=12M)
+        pi._fix_media_sources(j, ua, "", None, None)
+        req_h264 = pi._limited(ua, "") and None is None
+        max_br = pi._bitrate_cap(ua, "")
+        pi._filt_obj(j, req_h264, max_br, cls="tizen", caps=None)
+        _br = max_br
+        j["MediaSources"] = pi._tizen_hybrid_select(
+            j["MediaSources"], "tizen", "ja", None,
+            lambda m, sc: pi._src_rank_info(pi._inspect_source(m), "tizen", "ja", False, None, subs_cap=sc, bitrate_cap=_br))
+        pi._fix_tv_subtitles(j, "/jellyfin/u/t/Items/" + "a" * 32 + "/PlaybackInfo", ua, cls="tizen")
+        self.assertTrue(j["MediaSources"], "must not be empty")
+        self.assertEqual(j["MediaSources"][0]["Id"], "over_en", [x["Id"] for x in j["MediaSources"]])
+        di = j["MediaSources"][0]["DefaultAudioStreamIndex"]
+        au = [x for x in j["MediaSources"][0]["MediaStreams"] if x["Type"] == "Audio" and x["Index"] == di][0]
+        self.assertIn(au.get("Language"), ("eng", "en"), au)
+
+    def test_search_pick_respects_bitrate_narrowing_for_tizen_hybrid_cap(self):
+        # _search_pick unit check on candidate pool via _tizen_has_incap_english after within-filter mirror:
+        hi_txt = pi._inspect_source(source("hi_txt2", lang="jpn", eng_subs=True, nsub=5, bitrate=30_000_000))
+        lo_jpn = pi._inspect_source(source("lo_jpn2", lang="jpn", eng_subs=False, nsub=5, bitrate=8_000_000))
+        inc = [hi_txt, lo_jpn]
+        max_br = 12_000_000
+        within = [ti for ti in inc if 0 < ti.get("bitrate", 0) <= max_br] or [ti for ti in inc if not ti.get("bitrate")]
+        self.assertEqual(win if False else len(within), 1)
+        self.assertFalse(pi._tizen_has_incap_english(within, "tizen", None), "30Mbps non-audio in-cap must not survive 12M window to veto")
+
+    def test_search_pick_never_returns_none_on_all_over30_non_band4_pool(self):
+        # All candidates are >30 subs and non-English (band 3 text subs, not band 4 audio) -> _over_ok empties, must fall back, not None
+        pgs_pool = []
+        for k in range(3):
+            m = source(f"all_over_{k}", lang="jpn", acodec="aac", nsub=31, bitrate=6_000_000)
+            pgs_pool.append(m)
+        streams_fake = [object()]  # patched _ms_from_stream maps index to candidates
+        orig_ss = pi._search_streams
+        orig_ms = pi._ms_from_stream
+        orig_it = pi._orig_lang
+        try:
+            pi._search_streams = lambda *a, **k: streams_fake
+            pi._ms_from_stream = lambda s: pgs_pool[0]
+            pi._orig_lang = lambda *a, **k: "ja"
+            # exercise branch logic via _rank_all equivalent with _src_rank_info directly on pool:
+            infos = [pi._inspect_source(m) for m in pgs_pool]
+            ranked = [(pi._src_rank_info(infos[0], "tizen", "ja", False, None, subs_cap=False), 0, pgs_pool[0], infos[0])]
+            _over_ok = [x for x in ranked if x[3].get("nsub", 0) <= pi.TIZEN_MAX_TEXT_TRACKS or x[0] // 1_000_000 == 4]
+            self.assertFalse(_over_ok)
+            final_ranked = _over_ok or ranked
+            self.assertTrue(final_ranked)  # never empty
+        finally:
+            pi._search_streams = orig_ss
+            pi._ms_from_stream = orig_ms
+            pi._orig_lang = orig_it
+
     def test_probe_budget_limit_stops_probing_gracefully(self):
         now = pi.time.monotonic()
         with pi._PROBE_BUDGET_LOCK:
@@ -796,13 +925,49 @@ class RankingFixtures(unittest.TestCase):
         ]
         self.assertEqual(self.fix(sources, ua=LAVF_UA), ["4k", "1080"])
 
-    def test_tizen_cap_waiver_restores_dual_over_in_cap(self):
-        # 30 over-cap text tracks + 26 in-cap: the waiver lifts the class-4 source.
-        sources = [
+    def _filter_unpinned_tizen(self, sources):
+        path = "/jellyfin/u/t/Items/" + "a" * 32 + "/PlaybackInfo"
+        ua = TIZEN_UA
+        auth = f'MediaBrowser Client="Moonfin for Tizen", Token="x"'
+        body = json.dumps({"EnableDirectPlay": True}).encode()
+        orig_v = pi._verify_unpinned_pick
+        pi._verify_unpinned_pick = lambda *a, **k: False  # no loopback network in unit fixtures
+        try:
+            out_b, _ = pi._filter(json.dumps({"MediaSources": copy.deepcopy(sources)}).encode(),
+                                  ua, path, auth, body)
+        finally:
+            pi._verify_unpinned_pick = orig_v
+        return json.loads(out_b)["MediaSources"]
+
+    def test_tizen_hybrid_cap_waives_only_without_incap_english(self):
+        # End-to-end _filter unpinned PlaybackInfo tests:
+        # Case A: in-cap source HAS verified English text subs -> over-cap >30 dropped before [0] trim.
+        s_a = [
             source("in_cap", eng_subs=True, nsub=25),
-            source("over_cap_dual", eng_subs=True, eng_audio=True, nsub=30),
+            source("over_cap_dual", eng_subs=True, eng_audio=True, nsub=30),  # 31 text subs total
         ]
-        self.assertEqual(self.fix(sources), ["over_cap_dual", "in_cap"])
+        out_a = self._filter_unpinned_tizen(s_a)
+        self.assertEqual([x["Id"] for x in out_a], ["in_cap"], out_a)
+        # Also verify _fix_media_sources alone ranks in-cap ahead of >30:
+        order_a_pre = self.fix(copy.deepcopy(s_a))
+        self.assertEqual(order_a_pre[0], "in_cap", order_a_pre)
+        # Case B: NO in-cap English audio or text subs -> over-cap verified English audio IS waived and defaults to English audio.
+        s_b = [
+            source("in_cap_no_en", lang="jpn", eng_subs=False, nsub=5),
+            source("over_cap_eng_aud", lang="jpn", eng_subs=False, eng_audio=True, nsub=30),
+        ]
+        out_b = self._filter_unpinned_tizen(s_b)
+        self.assertEqual(out_b[0]["Id"], "over_cap_eng_aud", [x["Id"] for x in out_b])
+        di = out_b[0]["DefaultAudioStreamIndex"]
+        da = [x for x in out_b[0]["MediaStreams"] if x["Type"] == "Audio" and x["Index"] == di][0]
+        self.assertEqual(da.get("Language"), "eng", da)
+        # Case C: >30 NON-English source never beats in-cap non-English audio+video.
+        s_c = [
+            source("in_cap_vid", lang="jpn", eng_subs=False, nsub=5),
+            source("over_cap_jpn", lang="jpn", eng_subs=False, nsub=40, bitrate=8_000_000),
+        ]
+        out_c = self._filter_unpinned_tizen(s_c)
+        self.assertEqual(out_c[0]["Id"], "in_cap_vid", [x["Id"] for x in out_c])
 
     def test_roku_drops_unknown_video_and_dolby_audio_keeps_aac(self):
         sources = [

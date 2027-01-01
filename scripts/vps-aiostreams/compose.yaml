@@ -1,12 +1,15 @@
 services:
   aiostreams:
-    image: ghcr.io/viren070/aiostreams:v2.36.0   # pinned to match the proven cluster version
+    image: ghcr.io/viren070/aiostreams:v2.39.4   # pinned to match the proven cluster version
     container_name: aiostreams
     restart: unless-stopped
     ports:
       - "127.0.0.1:3000:3000"   # loopback only; nginx fronts it with TLS
       - "100.82.13.16:12049:2049" # NFS share for the k3s arr pods (NetBird only)
     env_file: .env
+    environment:
+      # Raise V8 old-space heap above image default (~1.28G) inside the 2560M container cap (2027-01-01 OOM fix)
+      NODE_OPTIONS: "--max-semi-space-size=8 --expose-gc --max-old-space-size=1792"
     volumes:
       - ./data:/app/data
     deploy:

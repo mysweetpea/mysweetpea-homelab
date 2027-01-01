@@ -2147,33 +2147,80 @@ def _audio_playable_for_rank(info, cls, caps):
     return _audio_ok(info, cls, caps) or _best_en_track_in_info(info, cls, caps)
 
 
+def _tizen_has_incap_english(in_cap_infos, cls, caps):
+    """Hybrid Tizen 30-text-track cap predicate: True when at least one playable in-cap source
+    provides playable English audio OR verified full English text subtitles. Unplayable sources
+    (incompatible video or audio for this device) must not veto the >30 English-audio waiver."""
+    for ti in in_cap_infos:
+        if not (_video_ok(ti, cls, caps) and _audio_playable_for_rank(ti, cls, caps)):
+            continue
+        if ti.get("en_text_subs"):
+            return True
+        if _best_en_track_in_info(ti, cls, caps):
+            return True
+    return False
+
+
+def _tizen_hybrid_select(real_pool, cls, orig, caps, rank_fn):
+    """Single source of truth for hybrid Tizen 30-text-track cap on a pool (pass post-_filt_obj pool).
+    In-cap English audio or verified English text subs present (playable) -> only in-cap sources allowed.
+    Otherwise -> in-cap sources plus Band-4 (>30) verified English-audio sources, ranked together.
+    Never returns an empty list when real_pool has non-placeholder items."""
+    if not real_pool or cls != "tizen":
+        return list(real_pool)
+    nonph = [m for m in real_pool if isinstance(m, dict) and not _is_ph_source(m)]
+    phs = [m for m in real_pool if isinstance(m, dict) and _is_ph_source(m)]
+    if not nonph:
+        return list(real_pool)
+    orig_order = {id(m): i for i, m in enumerate(nonph)}
+
+    def _skey(m):
+        r = rank_fn(m, False)
+        return (-r if r is not None else float("inf"), _tie_key(_inspect_source(m), m), orig_order.get(id(m), 0))
+
+    in_cap_ranked = [m for m in nonph if rank_fn(m, True) is not None]
+    in_cap_all = [m for m in nonph if _inspect_source(m).get("nsub", 0) <= TIZEN_MAX_TEXT_TRACKS]
+    if _tizen_has_incap_english([_inspect_source(m) for m in in_cap_all], cls, caps):
+        sel = in_cap_ranked or in_cap_all
+    else:
+        in_ids = {id(m) for m in in_cap_ranked}
+        over_en = [m for m in nonph
+                   if id(m) not in in_ids
+                   and _inspect_source(m).get("nsub", 0) > TIZEN_MAX_TEXT_TRACKS
+                   and rank_fn(m, False) is not None
+                   and _lang_band_info(_inspect_source(m), cls, orig, caps)[0] == 4]
+        sel = (in_cap_ranked + over_en) if (in_cap_ranked or over_en) else nonph
+    return sorted(sel, key=_skey) + phs
+
+
 def _lang_band_info(info, cls, orig_lang=None, caps=None):
     """English-first ladder -> (band, sub_band, bonus).
 
     Band 4: verified English audio track this device can decode.
-    Band 3: strong unprobed English-audio hint (meta English-only / DUBBED tag).
-    Band 2: verified full English subtitles on a real track (text preferred, then PGS).
+    Band 3: verified full English TEXT subtitles on a real track (proven; renders natively,
+            avoids Tizen PGS server-extraction 404s).
+    Band 2: unprobed strong English-audio hints (hint>=2, sb 3) and verified PGS-only English
+            subs (sb 1).
     Band 1: remaining fallbacks — bare Dual/Multi tags (sb 4) then ESub filename / original audio (sb 3).
 
-    Bare 'Dual'/'Multi' tags only carry English ~82-85% of the time (e.g. DUAL-fdx is
-    jpn+por), so when unverified they rank below a source that provably carries full
-    English subtitles; _verify_unpinned_pick still probes them on PlaybackInfo and
-    promotes them to band 4 when a real English audio track is found.
+    Unprobed hints are still probed on PlaybackInfo by _verify_unpinned_pick (which checks hint>0,
+    not band number) and promote to band 4 when a real English audio track is found; they must not
+    outrank a source that provably carries full English text subtitles.
     """
     if _best_en_track_in_info(info, cls, caps):
-        bonus = 6 if info["dflt_lang"] == "en" else 0
+        bonus = (6 if info["dflt_lang"] == "en" else 0) + (3 if (cls == "tizen" and info.get("en_text_subs")) else 0)
         return 4, 0, bonus
+    orig_def = bool(orig_lang) and orig_lang != "en" and (
+        info["dflt_lang"] == orig_lang or (orig_lang == "ja" and info.get("is_orig")))
+    if info["en_subs"] and info.get("en_text_subs"):
+        return 3, 2, ((12 if orig_def else 0) + (4 if cls == "tizen" else 0))
     hint = (info.get("en_audio_hint") or 0) if (not info["en_audio"] and not info.get("aud_known_lang")) else 0
     if hint and info.get("msid") and _cache_get(_PROBE_TRIED, info["msid"], _PROBE_TRIED_LOCK):
         hint = 0  # probe already tested this release and could not confirm English audio
     if hint >= 2 and not info.get("vostfr_fn"):
-        return 3, 2, 0
+        return 2, 3, 0
     if info["en_subs"]:
-        sb = 2
-        orig_def = bool(orig_lang) and orig_lang != "en" and (
-            info["dflt_lang"] == orig_lang or (orig_lang == "ja" and info.get("is_orig")))
-        bonus = (12 if orig_def else 0) + (3 if info.get("en_text_subs") else 0)
-        return 2, sb, bonus
+        return 2, 1, (12 if orig_def else 0)
     if hint == 1 and not info.get("vostfr_fn"):
         return 1, 4, 0
     orig_def = bool(orig_lang) and orig_lang != "en" and (
@@ -2298,18 +2345,8 @@ def _fix_media_sources(j, ua, auth="", item_hint=None, caps=None):
         return out
 
     good = _collect(video_only=False, subs_cap=True)
-
-    # Tizen 30-text-track cap waiver: ONLY for verified playable English audio (band 4)
-    # when no in-cap band-4 exists — never waive >30 text tracks for hints or subs.
-    if cls == "tizen" and good:
-        best_band = max(t[0] // 1_000_000 for t in good)
-        seen_idx = {i for _, i, _, _ in good}
-        if best_band < 4:
-            for entry in _collect(video_only=False, subs_cap=False):
-                if entry[1] not in seen_idx and entry[0] // 1_000_000 == 4:
-                    good.append(entry)
-
-    # Tizen fallback: prefer audio+video playable (>30 subs) BEFORE silent video_only
+    # Hybrid Tizen >30 handling runs once post-_filt_obj; here only rank in-cap first and avoid
+    # letting >30 beat in-cap audio+video. Keep Tizen loud-before-silent + generic fallbacks unchanged.
     if not good and cls == "tizen":
         good = _collect(video_only=False, subs_cap=False)
 
@@ -2341,6 +2378,21 @@ def _fix_media_sources(j, ua, auth="", item_hint=None, caps=None):
         tail_unknown.append((r_vu, idx_u, s_u))
     tail_unknown.sort(key=lambda t: (-t[0], _tie_key(_inspect_source(t[2]), t[2]), t[1]))
     ordered_keep = ordered_keep + [t[2] for t in tail_unknown]
+    if cls == "tizen":
+        # Keep >30 text-track sources at the BOTTOM of the list rather than deleting them here so
+        # downstream _filt_obj evaluates H.264/bitrate survival on the full pool; hybrid cap is
+        # enforced once, after _filt_obj, right before unpinned PlaybackInfo trimming.
+        placed_ids = {id(x) for x in ordered_keep}
+        over_tail = []
+        for idx_o, (s_o, info_o) in enumerate(zip(ms, infos)):
+            if id(s_o) in placed_ids or info_o.get("is_placeholder") or info_o.get("nsub", 0) <= TIZEN_MAX_TEXT_TRACKS:
+                continue
+            ro = _src_rank_info(info_o, cls, orig, prefer_eng, caps, video_only=False, subs_cap=False,
+                                trusted=trusted, bitrate_cap=br_cap)
+            if ro is not None:
+                over_tail.append((ro, idx_o, s_o))
+        over_tail.sort(key=lambda t: (-t[0], _tie_key(_inspect_source(t[2]), t[2]), t[1]))
+        ordered_keep = ordered_keep + [t[2] for t in over_tail]
     seen_rel = set()
     dedup_keep = []
     for _s_k in ordered_keep:
@@ -2364,14 +2416,22 @@ def _fix_media_sources(j, ua, auth="", item_hint=None, caps=None):
 # Tizen default subtitle fix (runs AFTER swap & trim)
 # ==========================================================================
 
-def _fix_tv_subtitles(j, path, ua, cls=None, caps=None):
+def _fix_tv_subtitles(j, path, ua, cls=None, caps=None, auth=""):
     """PlaybackInfo track defaults: point default audio at a playable English track when present;
-    on Tizen also set English text (or PGS) subs default for subbed sources and subs-off/forced for dubs."""
+    on Tizen set English text (or PGS) subs default for subbed sources and subs-off/forced for dubs;
+    on Moonfin desktop clients (cls None) set English text subs default ONLY when default audio is non-English.
+    Generic clients (Lavf probes, non-Moonfin players) are never subtitle-rewritten."""
     if not isinstance(j, dict):
         return False
     if not path.split("?", 1)[0].rstrip("/").lower().endswith("/playbackinfo"):
         return False
     is_tizen = bool(TIZEN_UA.search(ua or ""))
+    is_desktop = (
+        (cls is None and (
+            re.search(r'Client="Moonfin for (?:Windows|Linux|Desktop)"', auth or "", re.I) is not None
+            or (not auth and "Moonfin/" in (ua or ""))))
+        or re.search(r'Client="Moonfin (?:for )?macOS"', auth or "", re.I) is not None
+    )
     changed = False
     for ms in j.get("MediaSources") or []:
         if not isinstance(ms, dict) or ms.get("Type") == "Placeholder":
@@ -2409,7 +2469,7 @@ def _fix_tv_subtitles(j, path, ua, cls=None, caps=None):
                     s["IsDefault"] = s is chosen_a
                 changed = True
 
-        if (not is_tizen and cls is None) or not subs:
+        if not (is_tizen or is_desktop) or not subs:
             continue
 
         dflt_lang = _norm_lang((_pick_default_audio(ms) or {}).get("Language"))
@@ -2911,14 +2971,7 @@ def _verify_unpinned_pick(j, path, ua, auth, req_body, caps):
 
     def _ordered_cap(real_pool):
         if cls == "tizen":
-            in_cap = [m for m in real_pool if _rank(m, subs_cap=True) is not None]
-            if in_cap:
-                base_sorted = sorted(in_cap, key=_sort_key)
-                best_band = (_lang_band_info(_inspect_source(base_sorted[0]), cls, orig, caps)[0]) if base_sorted else 1
-                in_ids = {id(m) for m in in_cap}
-                extra = ([m for m in real_pool if id(m) not in in_ids and _lang_band_info(_inspect_source(m), cls, orig, caps)[0] == 4]
-                         if best_band < 4 else [])
-                return sorted(base_sorted + extra, key=_sort_key)
+            return _tizen_hybrid_select(real_pool, cls, orig, caps, lambda m, sc: _rank(m, subs_cap=sc))
         return sorted(real_pool, key=_sort_key)
 
     ordered_real = _ordered_cap(real_ms)
@@ -3452,25 +3505,26 @@ def _search_pick(item, caps, cls, max_br=0):
                 out.append((r, i, m, info))
         return out
 
-    ranked = _rank_all(subs_cap=True)
-    if cls == "tizen" and ranked:
-        best_band = max(t[0] // 1_000_000 for t in ranked)
-        seen = {i for _, i, _, _ in ranked}
-        if best_band < 4:
-            for entry in _rank_all(subs_cap=False):
-                if entry[1] not in seen and entry[0] // 1_000_000 == 4:
-                    ranked.append(entry)
-    if not ranked and cls == "tizen":
-        ranked = _rank_all(subs_cap=False)
+    # Rank full pool (subs_cap=False), apply max_br narrowing FIRST on full candidates, then hybrid cap.
+    ranked = _rank_all(subs_cap=False)
     if not ranked:
         return None
-
     if max_br:
         within = [x for x in ranked if 0 < x[3]["bitrate"] <= max_br]
         if not within:
             within = [x for x in ranked if not x[3]["bitrate"]]
         if within:
             ranked = within
+
+    if cls == "tizen":
+        in_cap_infos = [x[3] for x in ranked if x[3].get("nsub", 0) <= TIZEN_MAX_TEXT_TRACKS]
+        if _tizen_has_incap_english(in_cap_infos, cls, caps):
+            ranked = [x for x in ranked if x[3].get("nsub", 0) <= TIZEN_MAX_TEXT_TRACKS]
+        else:
+            _over_ok = [x for x in ranked if x[3].get("nsub", 0) <= TIZEN_MAX_TEXT_TRACKS or x[0] // 1_000_000 == 4]
+            ranked = _over_ok or ranked  # never blank _search_pick when >30 non-English pools are all that exist
+    if not ranked:
+        return None
 
     ranked.sort(key=lambda t: (-t[0], _tie_key(t[3], t[2]), t[1]))
     return ranked[0][2]
@@ -3740,11 +3794,25 @@ def _filter(data, ua, path, auth, req_body=None):
         changed = True
     if is_playbackinfo and _verify_unpinned_pick(j, path, ua, auth, req_body, caps):
         changed = True
+    if is_playbackinfo and not _pinned_source_id(path, req_body) and _client_class(ua, auth) == "tizen":
+        _ms_pre = j.get("MediaSources") or []
+        if isinstance(_ms_pre, list) and _ms_pre:
+            _br_t = _bitrate_cap(ua, auth)
+            _orig_t = _orig_lang(j, item_hint)
+            _sel_t = _tizen_hybrid_select(
+                _ms_pre, "tizen", _orig_t, caps,
+                lambda m, sc: _src_rank_info(_inspect_source(m), "tizen", _orig_t, False, caps, subs_cap=sc,
+                                             trusted=_trusted_groups(), bitrate_cap=_br_t))
+            if _sel_t and _sel_t != _ms_pre:
+                j["MediaSources"] = _sel_t
+                if isinstance(j.get("MediaSourceCount"), int):
+                    j["MediaSourceCount"] = len(_sel_t)
+                changed = True
     if _trim_unpinned_playbackinfo(j, path, req_body):
         changed = True
     # Run track-default selection AFTER swap & trim so swapped sources are
     # fixed too and only the surviving source(s) are scanned.
-    if is_playbackinfo and _fix_tv_subtitles(j, path, ua, cls=_client_class(ua, auth), caps=caps):
+    if is_playbackinfo and _fix_tv_subtitles(j, path, ua, cls=_client_class(ua, auth), caps=caps, auth=auth):
         changed = True
 
     _msid_note(j, item_hint)
@@ -4509,9 +4577,17 @@ def _selftest():
     ms = pi["MediaSources"][0]
     assert ms["DefaultSubtitleStreamIndex"] == 7
     assert [bool(s.get("IsDefault")) for s in ms["MediaStreams"]].count(True) == 1
-    # other UAs / other endpoints are untouched
-    assert _fix_tv_subtitles(pi, "/jellyfin/u/t/Items/x/PlaybackInfo", "Mozilla/5.0") is False
-    assert _fix_tv_subtitles(pi, "/jellyfin/u/t/Items", tizen) is False
+    # other UAs / other endpoints are untouched (fresh fixture — never reuse mutated Tizen object)
+    _pi_fresh = {"MediaSources": [{"DefaultAudioStreamIndex": 1, "DefaultSubtitleStreamIndex": -1, "MediaStreams": [
+        {"Type": "Audio", "Index": 1, "Codec": "aac", "Language": "jpn", "IsDefault": True},
+        {"Type": "Subtitle", "Index": 3, "Codec": "subrip", "Language": "eng", "IsDefault": False},
+    ]}]}
+    import copy as _copy
+    _pi_before = _copy.deepcopy(_pi_fresh)
+    assert _fix_tv_subtitles(_pi_fresh, "/jellyfin/u/t/Items/x/PlaybackInfo", "Lavf/62.12.100") is False
+    assert _pi_fresh == _pi_before, "Lavf UA must never be subtitle-rewritten"
+    assert _fix_tv_subtitles(_pi_fresh, "/jellyfin/u/t/Items/x/PlaybackInfo", "Mozilla/5.0") is False
+    assert _fix_tv_subtitles(_pi_fresh, "/jellyfin/u/t/Items", tizen) is False
     # per-platform MediaSources: drop what the class cannot decode, best playable first
     def _src(sid, vcodec, acodec, w=1920, vr="SDR"):
         streams = [{"Type": "Video", "Index": 0, "Codec": vcodec, "Width": w, "VideoRangeType": vr}]
@@ -4667,16 +4743,24 @@ def _selftest():
         _sub_in = _src_lang("in_sub", "jpn")
         _sub_in["MediaStreams"] += [{"Type": "Subtitle", "Index": 2 + i, "Codec": "subrip",
                                      "Language": "eng", "IsTextSubtitleStream": True} for i in range(15)]
-        waive = {"MediaSources": [_sub_in, _dual_src("capped4", 31)]}
-        assert _fix_media_sources(waive, tizen) is True
-        assert waive["MediaSources"][0]["Id"] == "capped4", [s["Id"] for s in waive["MediaSources"]]
-        waive2 = {"MediaSources": [_src_subs("in_eng15", 15), _dual_src("capped_en", 31)]}
-        assert _fix_media_sources(waive2, tizen) is True
-        assert waive2["MediaSources"][0]["Id"] == "in_eng15", [s["Id"] for s in waive2["MediaSources"]]
-        keepcap = {"MediaSources": [_dual_src("capped4b", 31),
-                                     _dual_src("incap4", 15, br=20_000_000)]}
-        assert _fix_media_sources(keepcap, tizen) is True
-        assert keepcap["MediaSources"][0]["Id"] == "incap4", [s["Id"] for s in keepcap["MediaSources"]]
+        # Hybrid Tizen 30-sub smart cap (pre-order + post-_filt_obj hybrid select):
+        def _hyb(pool):
+            _d = {"MediaSources": list(pool)}
+            _fix_media_sources(_d, tizen)
+            _pre = [x["Id"] for x in _d["MediaSources"]]
+            _post = [x["Id"] for x in _tizen_hybrid_select(
+                _d["MediaSources"], "tizen", "ja", None,
+                lambda m, sc: _src_rank(m, "tizen", "ja", False, None, subs_cap=sc))]
+            return _pre, _post
+        _pre1, _post1 = _hyb([_sub_in, _dual_src("capped4", 31)])
+        assert _pre1[0] == "in_sub" and "capped4" in _pre1, _pre1
+        assert _post1 == ["in_sub"], _post1
+        _pre2, _post2 = _hyb([_src_subs("in_eng15", 15), _dual_src("capped_en", 31)])
+        assert _post2 == ["in_eng15"], _post2
+        _pre3, _post3 = _hyb([_src_lang("no_en_in", "jpn"), _dual_src("only_en_over", 31)])
+        assert _post3[0] == "only_en_over", _post3
+        _pre4, _post4 = _hyb([_dual_src("capped4b", 31), _dual_src("incap4", 15, br=20_000_000)])
+        assert _pre4[0] == "incap4" and _post4[0] == "incap4", (_pre4, _post4)
     finally:
         globals()["_orig_lang"] = _so
     # PlaybackInfo with no MediaSourceId returns only the ranked [0]; a
