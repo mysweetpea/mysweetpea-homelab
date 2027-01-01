@@ -1319,16 +1319,13 @@ def _trusted_groups():
 # ==========================================================================
 
 def _is_text_sub_stream(s):
-    """True when a Subtitle stream is text (codec or IsTextSubtitleStream)."""
+    """True only for a Subtitle stream with a known text codec (indexer stubs have Codec=None)."""
     if not isinstance(s, dict):
         return False
-    flag = s.get("IsTextSubtitleStream")
-    if flag is False:
+    if s.get("IsTextSubtitleStream") is False:
         return False
     codec = str(s.get("Codec") or "").strip().lower()
-    if codec:
-        return codec not in IMAGE_SUB_CODECS and codec in TEXT_SUB_CODECS
-    return flag is True
+    return bool(codec) and codec in TEXT_SUB_CODECS
 
 
 def _is_full_text_sub(s):
@@ -1683,6 +1680,10 @@ def _is_full_sub_stream(s, pgs=True):
 _VF_SUB_FN = re.compile(r"\bvostfr\b|\bsubfrench\b|\bsubfr\b|\btruefrench\b", re.I)
 _EN_IN_SUBS_FN = re.compile(r"(?:\b[a-z]{2,4}[ ._-]){1,4}(?:subtitles?|subs)\b|\b(?:eng|en|english)[ ._-]+sub(?:s|titles?)?\b", re.I)
 _DUAL_FN = re.compile(r"\bdual\b", re.I)
+_BILINGUAL_EN_FN = re.compile(
+    r"\b(?:ger|deu|fre|fra|fr|spa|esp|ita|por|pol|rus|jpn|jap|kor|chi|zho)[ ._-]+eng(?:lish)?\b"
+    r"|\beng(?:lish)?[ ._-]+(?:ger|deu|fre|fra|fr|spa|esp|ita|por|pol|rus|jpn|jap|kor|chi|zho)\b", re.I)
+_VF_ONLY_FN = re.compile(r"\b(?:vff|vfq|vfi)\b", re.I)
 _FOREIGN_LANG_FN = re.compile(
     r"\b(?:german|deutsch|ger|french|francais|français|fre|spanish|espanol|spa|"
     r"castellano|portuguese|por|italian|ita|russian|rus|turkish|tur|hindi|"
@@ -1701,6 +1702,7 @@ def _inspect_source(ms):
     en_text_subs = False
     nsub = 0
     n_aud = 0
+    en_sub_tag = False
 
     for s in streams:
         if not isinstance(s, dict):
@@ -1728,7 +1730,9 @@ def _inspect_source(ms):
         elif stype == "Subtitle":
             if _is_text_sub_stream(s):
                 nsub += 1
-            if _norm_lang(s.get("Language")) == "en" and not s.get("IsForced"):
+            slang = _norm_lang(s.get("Language"))
+            if slang == "en" and not s.get("IsForced"):
+                en_sub_tag = True
                 if _is_full_text_sub(s):
                     en_text_subs = True
                     en_subs = True
@@ -1861,15 +1865,25 @@ def _inspect_source(ms):
 
     dub_fn_ok = (not foreign_fn and not vostfr_fn and bool(re.search(r"\bdubbed\b|english[ ._\[]+dub\b|\[english[ ._-]+dub\]", fn_l)))
     meta_dub_ok = "dubbed" in langs and not foreign_fn and not vostfr_fn
+    en_in_fn = bool(re.search(r"\b(?:eng|english)\b", fn_l))
+    bilingual_fn = bool(_BILINGUAL_EN_FN.search(fn_l))
+    strong_vf_only = bool(_VF_ONLY_FN.search(fn_l))
+    # Strong unprobed EN-audio hint: explicit DUBBED tag, explicit bilingual pair (GER-ENG), or a
+    # 2-language metadata list naming English (incl. indexer 'en' not from filename). 3+ language
+    # Multi lists (['English','French','Japanese']) stay weak hints (hint 1) — often multi-sub only.
+    strong_en_hint = (
+        dub_fn_ok or meta_dub_ok or bilingual_fn
+        or ("en" in meta_codes and len(meta_codes) <= 2 and (not foreign_fn or bilingual_fn or not en_in_fn))
+    )
     en_audio_hint = 0
-    if not vostfr_fn and not in_subs_fn and not (esub_tok and not (dual_ok or dub_fn_ok or meta_dub_ok)):
-        if ((("en" in meta_codes) and not foreign_fn) or dub_fn_ok or meta_dub_ok) and not any_audio_lang:
+    if not en_audio and not vostfr_fn and not in_subs_fn and not strong_vf_only:
+        if not esub_tok and strong_en_hint and not any_audio_lang:
             en_audio_hint = 2
-        elif dual_ok:
+        elif not any_audio_lang and (dual_ok or ("en" in meta_codes and not foreign_fn) or ("multi" in langs and not foreign_fn)):
             en_audio_hint = 1
-        elif "multi" in langs and not foreign_fn and not any_audio_lang:
-            en_audio_hint = 1
-    elif dual_ok and en_audio_hint == 0 and not esub_tok and not in_subs_fn:
+        elif esub_tok and bilingual_fn and (dual_ok or dub_fn_ok):
+            en_audio_hint = 2
+    elif dual_ok and en_audio_hint == 0 and not esub_tok and not in_subs_fn and not vostfr_fn and not strong_vf_only:
         en_audio_hint = 1
     en_subs_hint = (not en_subs) and en_sub_fn_any and not vostfr_fn
 
@@ -1910,6 +1924,7 @@ def _inspect_source(ms):
         "group": group,
         "quality": quality,
         "dual_only": dual_ok,
+        "en_sub_tag": en_sub_tag,
         "msid": _ms_msid(ms),
         "jpn_only_fn": (bool(re.search(r"(?:^|[._\s\[])jpn(?:$|[._\s\]])", fn_l)) and not dual_ok and "en" not in meta_codes),
     }
@@ -2195,12 +2210,18 @@ def _tizen_hybrid_select(real_pool, cls, orig, caps, rank_fn):
 def _lang_band_info(info, cls, orig_lang=None, caps=None):
     """English-first ladder -> (band, sub_band, bonus).
 
-    Band 4: verified English audio track this device can decode.
-    Band 3: verified full English TEXT subtitles on a real track (proven; renders natively,
-            avoids Tizen PGS server-extraction 404s).
-    Band 2: unprobed strong English-audio hints (hint>=2, sb 3) and verified PGS-only English
+    Band 4: pointable English audio track on MediaStreams (tagged Language=en; bonus +10 on
+            English-originals). On English-originals (non-Roku) strong unprobed English-audio
+            hints (hint>=2) share Band 4 with bonus 0 so resolution/bitrate break ties against
+            lower-tier claims (1080p GER-ENG hint beats starved 576p claim; tagged EN still wins
+            same-tier ties via its bonus).
+    Band 3: full English TEXT subtitles on a real track (Codec required; Codec=None indexer stubs
+            never count here).
+    Band 2: unprobed strong English-audio hints on non-English originals (hint>=2, sb 3, +4 small
+            tie-break when an EN subtitle tag row is also present) and real PGS/image-only English
             subs (sb 1).
-    Band 1: remaining fallbacks — bare Dual/Multi tags (sb 4) then ESub filename / original audio (sb 3).
+    Band 1: remaining fallbacks — bare Dual/Multi hints (sb 4), English default / original default /
+            ESub hints (sb 3), unknown audio (sb 2), known foreign default (sb 1).
 
     Unprobed hints are still probed on PlaybackInfo by _verify_unpinned_pick (which checks hint>0,
     not band number) and promote to band 4 when a real English audio track is found; they must not
@@ -2208,7 +2229,9 @@ def _lang_band_info(info, cls, orig_lang=None, caps=None):
     """
     if _best_en_track_in_info(info, cls, caps):
         bonus = (6 if info["dflt_lang"] == "en" else 0) + (3 if (cls == "tizen" and info.get("en_text_subs")) else 0)
-        return 4, 0, bonus
+        # On English originals, claimed-EN shares Band 4 with strong hints below it (tiny +10 tie-break),
+        # so a 1080p bilingual hint beats a starved 576p claim while tagged EN wins same-tier ties.
+        return 4, 0, (bonus + 10 if orig_lang == "en" else bonus)
     orig_def = bool(orig_lang) and orig_lang != "en" and (
         info["dflt_lang"] == orig_lang or (orig_lang == "ja" and info.get("is_orig")))
     if info["en_subs"] and info.get("en_text_subs"):
@@ -2217,14 +2240,22 @@ def _lang_band_info(info, cls, orig_lang=None, caps=None):
     if hint and info.get("msid") and _cache_get(_PROBE_TRIED, info["msid"], _PROBE_TRIED_LOCK):
         hint = 0  # probe already tested this release and could not confirm English audio
     if hint >= 2 and not info.get("vostfr_fn"):
-        return 2, 3, 0
+        # +4 small tie-break for sources that also carry an EN subtitle row tag (correlates with real dual rips)
+        sub_b = 4 if info.get("en_sub_tag") else 0
+        if orig_lang == "en" and cls != "roku":
+            return 4, 0, sub_b
+        return 2, 3, sub_b
+    # Unprobed eng sub tag on an explicitly original-language-tagged audio track (jpn audio + eng sub tag):
+    # place with PGS/image sub tier (Band 2 sb 1) so it stays above bare original-audio rips lacking EN subs.
+    if orig_def and info["dflt_lang"] == orig_lang and info.get("en_sub_tag") and not info.get("en_text_subs"):
+        return 2, 1, 12
     if info["en_subs"]:
         return 2, 1, (12 if orig_def else 0)
     if hint == 1 and not info.get("vostfr_fn"):
         return 1, 4, 0
     orig_def = bool(orig_lang) and orig_lang != "en" and (
         info["dflt_lang"] == orig_lang or (orig_lang == "ja" and info.get("is_orig")))
-    if orig_def or info.get("en_subs_hint"):
+    if info["dflt_lang"] == "en" or orig_def or info.get("en_subs_hint"):
         sb = 3
     elif not orig_lang or not info["dflt_lang"]:
         sb = 2
@@ -2843,7 +2874,9 @@ def _verify_unpinned_pick(j, path, ua, auth, req_body, caps):
     im = _RE_ITEM_HINT.search(path or "")
     orig = _orig_lang(j, im.group(1) if im else None)
     info0 = _inspect_source(real_ms[0])
-    if _lang_band_info(info0, cls, orig, caps)[0] == 4:
+    # Early-return when Band 4 rests on an explicit English audio track; do NOT short-circuit
+    # when Band 4 was reached only via an unprobed English-audio hint (en_tracks empty).
+    if info0["en_tracks"] and _lang_band_info(info0, cls, orig, caps)[0] == 4:
         return False
 
     def _rank(m, subs_cap=True):

@@ -1109,5 +1109,153 @@ class RankingFixtures(unittest.TestCase):
         self.assertEqual(pi._inspect_source(dual)["dflt_lang"], "")
 
 
+
+    def test_en_original_hint_beats_lower_res_claim_and_stub_subs(self):
+        orig_orig = pi._orig_lang
+        pi._orig_lang = lambda j, hint=None: "en"
+        try:
+            s576 = source("s576", vcodec="h264", acodec="aac", width=720, lang="eng", channels=2,
+                          bitrate=1143224, meta={"filename": "Danny.Phantom.S01E04.Attack.of.the.Killer.Garage.Sale.576p.PMTP.WEB-DL.AAC2.0.x264-AndreMor", "languages": ["English"], "mediaInfoQuality": "indexer"})
+            s576["MediaStreams"][0]["Height"] = 576
+            s576["Container"] = "mkv"
+            s1080 = source("s1080", vcodec="h264", acodec="aac", width=1920, lang=None, channels=None,
+                           bitrate=6841322, meta={"filename": "Danny.Phantom.S01E04.GER-ENG.1080p.H264.AAC", "languages": ["English", "German"], "mediaInfoQuality": "indexer"})
+            s1080["MediaStreams"] = [
+                {"Type": "Video", "Index": 0, "Codec": "h264", "Width": 1920, "Height": 1080},
+                {"Type": "Audio", "Index": 1, "Codec": "aac", "Language": None, "Channels": None, "IsDefault": True},
+            ]
+            s1080["Container"] = "mkv"
+            # same-res claim beats hint; 1080p claim beats 720p hint
+            s1080c = source("s1080c", vcodec="h264", acodec="aac", width=1920, lang="eng", channels=2,
+                            bitrate=6800000, meta={"filename": "Movie.1080p.WEB-DL.AAC2.0-GRP", "languages": ["English"]})
+            s1080c["Container"] = "mkv"
+            s720h = source("s720h", vcodec="h264", acodec="aac", width=1280, lang=None, channels=None,
+                           bitrate=4000000, meta={"filename": "Movie.DUBBED.720p.WEB-DL.mkv", "languages": ["English"]})
+            s720h["Container"] = "mkv"
+            ip_ua = "Mozilla/5.0 (iPhone) Moonfin/3.1.1"
+            ip_au = 'Client="Moonfin for iOS"'
+            eid = "b" * 32
+            def order(pool):
+                raw = json.dumps({"Id": eid, "Type": "Episode", "MediaSources": pool}).encode()
+                out, _ = pi._filter(raw, ip_ua, f"/jellyfin/u/t/Items/{eid}", ip_au, None)
+                return [m["Id"] for m in json.loads(out)["MediaSources"]]
+            self.assertEqual(order([s576, s1080])[0], "s1080")
+            self.assertEqual(order([s1080c, s1080])[0], "s1080c")
+            self.assertEqual(order([s720h, s1080c])[0], "s1080c")
+        finally:
+            pi._orig_lang = orig_orig
+
+    def test_multi_language_hint_strength_and_en_sub_tag_tiebreak(self):
+        m2 = source("m2", lang=None, acodec="eac3", meta={"filename": "The.Show.S01E01.1080p.NF.WEB-DL-GRP", "languages": ["English", "Korean"]})
+        m2["MediaStreams"] = [
+            {"Type": "Video", "Index": 0, "Codec": "h264", "Width": 1920, "Height": 1080},
+            {"Type": "Audio", "Index": 1, "Codec": "eac3", "Language": None},
+            {"Type": "Audio", "Index": 2, "Codec": "eac3", "Language": None},
+        ]
+        m3 = source("m3", lang=None, acodec="eac3", meta={"filename": "Show.BDRip.1080p.Multi-GRP", "languages": ["English", "French", "Japanese"]})
+        m3["MediaStreams"] = [
+            {"Type": "Video", "Index": 0, "Codec": "h264", "Width": 1920, "Height": 1080},
+            {"Type": "Audio", "Index": 1, "Codec": "aac", "Language": None},
+            {"Type": "Audio", "Index": 2, "Codec": "aac", "Language": None},
+            {"Type": "Audio", "Index": 3, "Codec": "aac", "Language": None},
+        ]
+        self.assertEqual(pi._inspect_source(m2)["en_audio_hint"], 2)
+        self.assertEqual(pi._inspect_source(m3)["en_audio_hint"], 1)
+        # On non-English original, m2 (hint 2) ranks above m3 (hint 1)
+        self.assertLess(pi._lang_band_info(pi._inspect_source(m3), "tizen", "ja", None)[0],
+                        pi._lang_band_info(pi._inspect_source(m2), "tizen", "ko", None)[0])
+        # en_sub_tag gives only a small in-band bonus (not Band 3 promotion)
+        m2s = copy.deepcopy(m2)
+        m2s["MediaStreams"].append({"Type": "Subtitle", "Index": 3, "Codec": None, "Language": "eng", "IsForced": False})
+        b0 = pi._src_rank_info(pi._inspect_source(m2), "tizen", "ko", False, None)
+        b1 = pi._src_rank_info(pi._inspect_source(m2s), "tizen", "ko", False, None)
+        self.assertEqual(b1 - b0, 4)
+        self.assertEqual(pi._lang_band_info(pi._inspect_source(m2s), "tizen", "ko", None)[0], 2)
+        # Stub Codec=None sub never sets en_text_subs or nsub
+        self.assertFalse(pi._inspect_source(m2s)["en_text_subs"])
+        self.assertEqual(pi._inspect_source(m2s)["nsub"], 0)
+        # VOSTFR still vetoes hint
+        v = source("v", lang="jpn", acodec="aac", meta={"filename": "Show.VOSTFR.1080p.mkv", "languages": ["English", "Japanese"]})
+        self.assertEqual(pi._inspect_source(v)["en_audio_hint"], 0)
+
+
+
+    def test_english_default_audio_not_classified_as_foreign_sb1(self):
+        m = source("en_unk_ch", width=1280, lang="eng", acodec="aac", channels=0,
+                   meta={"filename": "Show.720p.WEB-DL.AAC2.0-GRP", "languages": ["English"]})
+        inf = pi._inspect_source(m)
+        # Force _best_en_track_in_info False via stereo maxch cap + unknown channels
+        caps = {"containers": {"mkv": {"video": {"h264"}, "audio": {"aac"}}, "*": {"video": None, "audio": None}},
+                "maxch": {"aac": 2, "*": 2}, "maxw": {}, "maxh": {}, "disabled_video": set(), "disabled_ranges": {}}
+        self.assertFalse(pi._best_en_track_in_info(inf, "roku", caps))
+        band = pi._lang_band_info(inf, "roku", "en", caps)
+        self.assertEqual(band[:2], (1, 3), band)
+
+
+
+    def test_verify_unpinned_pick_probes_unprobed_band4_hint(self):
+        src = source("h1", width=1920, lang=None, acodec="aac",
+                     meta={"filename": "Show.GER-ENG.1080p.H264.AAC", "languages": ["English", "German"]})
+        src["ETag"] = "msidh1"
+        src["aiostreams"]["id"] = "msidh1"
+        src["aiostreams"]["mediaInfoQuality"] = "indexer"
+        orig_fn, orig_up, orig_bud = pi._orig_lang, pi._upstream_probe_pi, pi._probe_budget_take
+        pi._orig_lang = lambda j, hint=None: "en"
+        pi._probe_budget_take = lambda: True
+        calls = []
+        def fake_up(path, msid, *a, **k):
+            calls.append(msid)
+            pms = copy.deepcopy(src)
+            pms["aiostreams"]["mediaInfoQuality"] = "probe"
+            pms["MediaStreams"] = [
+                {"Type": "Video", "Index": 0, "Codec": "h264", "Width": 1920, "Height": 1080},
+                {"Type": "Audio", "Index": 1, "Codec": "aac", "Language": "eng", "Channels": 2, "IsDefault": True},
+                {"Type": "Audio", "Index": 2, "Codec": "aac", "Language": "deu", "Channels": 2, "IsDefault": False},
+            ]
+            return pms, 0.05
+        pi._upstream_probe_pi = fake_up
+        try:
+            j = {"Id": "e" * 32, "MediaSources": [src], "MediaSourceCount": 1}
+            pi._verify_unpinned_pick(j, f"/jellyfin/Items/{'e'*32}/PlaybackInfo",
+                                     "Mozilla/5.0 (iPhone) Moonfin/3.1.1",
+                                     'Client="Moonfin for iOS"', {}, None)
+            self.assertIn("msidh1", calls, "unprobed Band-4 hint must be probed, not early-returned")
+
+            # Positive control: genuinely probed Band-4 real_ms[0] -> skip probing
+            src_p = copy.deepcopy(src)
+            src_p["aiostreams"]["mediaInfoQuality"] = "probe"
+            src_p["MediaStreams"] = copy.deepcopy(fake_up("", "")[0]["MediaStreams"])
+            calls.clear()
+            j2 = {"Id": "e" * 32, "MediaSources": [src_p], "MediaSourceCount": 1}
+            self.assertFalse(pi._verify_unpinned_pick(j2, f"/jellyfin/Items/{'e'*32}/PlaybackInfo",
+                                                      "Mozilla/5.0 (iPhone) Moonfin/3.1.1",
+                                                      'Client="Moonfin for iOS"', {}, None))
+            self.assertEqual(calls, [])
+        finally:
+            pi._orig_lang, pi._upstream_probe_pi, pi._probe_budget_take = orig_fn, orig_up, orig_bud
+
+
+
+    def test_orig_def_with_unprobed_en_sub_tag_beats_bare_orig_audio(self):
+        caps = pi._caps_from_body(json.dumps({"DeviceProfile": {"DirectPlayProfiles": [
+            {"Type": "Video", "Container": "mkv,mp4", "VideoCodec": "h264,hevc", "AudioCodec": "aac,ac3,eac3,flac"}]}}).encode())
+        ja_sub = source("jas", width=1920, lang="jpn", acodec="flac",
+                        meta={"filename": "Show.S01E07.1080p.BluRay.FLAC2.0.x265-GRP", "languages": ["Japanese"]})
+        ja_sub["Container"] = "mkv"
+        ja_sub["MediaStreams"].append({"Type": "Subtitle", "Index": 2, "Codec": None, "Language": "eng", "IsTextSubtitleStream": True, "IsForced": False})
+        ja_bare = source("jab", width=1920, lang="jpn", acodec="flac",
+                         meta={"filename": "Show - 07 (BD 1920x1080 FLAC)-GRP", "languages": ["Japanese"]})
+        ja_bare["Container"] = "mkv"
+        r_sub = pi._src_rank_info(pi._inspect_source(ja_sub), "phone", "ja", False, caps)
+        r_bare = pi._src_rank_info(pi._inspect_source(ja_bare), "phone", "ja", False, caps)
+        self.assertIsNotNone(r_sub, pi._inspect_source(ja_sub))
+        self.assertIsNotNone(r_bare, pi._inspect_source(ja_bare))
+        self.assertLess(r_bare, r_sub, (r_sub, r_bare))
+        dub = source("dub", lang=None, acodec="aac", meta={"filename": "Show.DUBBED.1080p.WEB-DL.mkv", "languages": ["English"]})
+        dub["Container"] = "mkv"
+        r_dub = pi._src_rank_info(pi._inspect_source(dub), "phone", "ja", False, caps)
+        self.assertLess(r_sub, r_dub, (r_sub, r_dub))  # hint>=2 still above unprobed sub-tag tier
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
